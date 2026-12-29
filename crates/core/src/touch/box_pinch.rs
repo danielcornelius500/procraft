@@ -179,14 +179,15 @@ mod tests {
     #[test]
     fn a_move_a_second_finger_joins_is_kept_and_a_node_s_drag_goes_back() {
         let s = open(TransformMode::Uniform);
-        s.touch_down(1, PointerKind::Finger, at(300.0, 250.0, 0.0));
-        s.touch_move(1, at(340.0, 250.0, 16.0));
-        s.touch_move(1, at(360.0, 250.0, 32.0));
-        s.touch_down(2, PointerKind::Finger, at(400.0, 250.0, 40.0));
+        // (clear of the pivot at the box's centre)
+        s.touch_down(1, PointerKind::Finger, at(300.0, 300.0, 0.0));
+        s.touch_move(1, at(340.0, 300.0, 16.0));
+        s.touch_move(1, at(360.0, 300.0, 32.0));
+        s.touch_down(2, PointerKind::Finger, at(400.0, 300.0, 40.0));
         let moved = corners(&s);
         assert_eq!(moved[0], 120.0, "{moved:?}");
-        s.touch_up(1, at(360.0, 250.0, 60.0));
-        s.touch_up(2, at(400.0, 250.0, 64.0));
+        s.touch_up(1, at(360.0, 300.0, 60.0));
+        s.touch_up(2, at(400.0, 300.0, 64.0));
 
         let s = open(TransformMode::Uniform);
         s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 0.0));

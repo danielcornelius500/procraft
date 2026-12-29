@@ -32,7 +32,7 @@ pub enum Handle {
     Corner(u8),
     /// The node in the middle of an edge: 0 top, 1 right, 2 bottom, 3 left.
     Edge(u8),
-    /// The node above the box: turns the content about the box's centre.
+    /// The node above the box: turns the content about the pivot (the box's centre until moved).
     Rotate,
     /// The node below the box: turns the box alone, which then fits the content again.
     TurnBox,
@@ -40,6 +40,8 @@ pub enum Handle {
     Move,
     /// One of a warp's 16 control points, row by row.
     Mesh(u8),
+    /// The pivot: the point turns, scales and flips are about. Dragged, the content stays.
+    Pivot,
 }
 
 /// Four corners: top left, top right, bottom right, bottom left.
@@ -50,6 +52,10 @@ struct Placement {
     content: Quad,
     frame: Quad,
     warp: Option<Mesh>,
+    /// The point turns, scales and flips are about, once moved (canvas pixels): it goes with the
+    /// content. None until then: turns are about the box's centre, and a handle scales about the
+    /// one across from it.
+    pivot: Option<Vec2>,
 }
 
 /// An open transform.
@@ -81,10 +87,18 @@ pub struct Guides {
     pub snap: Option<f32>,
     /// The canvas's size.
     pub canvas: Vec2,
+    /// The pivot held this near (canvas pixels) the box's centre, a corner or the middle of an
+    /// edge goes onto it.
+    pub pivot_reach: f32,
 }
 
 /// Smallest scale a handle can bring the box to.
 const MIN_SCALE: f32 = 0.01;
+
+/// How near a handle the pivot may be (as a part of the box's side) and still be scaled about:
+/// nearer, the least drag would scale without end, so the handle scales about the one across from
+/// it, as with no pivot.
+const PIVOT_CLEAR: f32 = 0.02;
 
 /// How much one pinch can scale what the box holds, from where the fingers took it: down to
 /// 1/1024 and up to 1024 times.
@@ -99,7 +113,7 @@ impl Transform {
     pub fn new(x: f32, y: f32, width: f32, height: f32, hull: Vec<Vec2>) -> Transform {
         let source =
             [Vec2::new(x, y), Vec2::new(x + width, y), Vec2::new(x + width, y + height), Vec2::new(x, y + height)];
-        let now = Placement { content: source, frame: source, warp: None };
+        let now = Placement { content: source, frame: source, warp: None, pivot: None };
         Transform {
             source,
             hull,
@@ -148,6 +162,21 @@ impl Transform {
         self.now.frame
     }
 
+    /// The point turns, scales and flips are about: where the pivot was put, else the box's centre.
+    pub fn pivot(&self) -> Vec2 {
+        pivot_of(&self.now)
+    }
+
+    /// Whether the pivot was moved from the box's centre.
+    pub fn pivot_moved(&self) -> bool {
+        self.now.pivot.is_some()
+    }
+
+    /// Puts the pivot back at the box's centre.
+    pub fn centre_pivot(&mut self) {
+        self.change(|p| Some(Placement { pivot: None, ..*p }));
+    }
+
     /// The warp's mesh, once there is one.
     pub fn warp(&self) -> Option<Mesh> {
         self.now.warp
@@ -158,8 +187,9 @@ impl Transform {
     }
 
     /// Lays a warp's mesh evenly over the content, unless there is one already (not a step of its
-    /// own: nothing moves).
+    /// own: nothing moves). A warp has no pivot: one moved before goes back to the centre.
     pub fn start_warp(&mut self) {
+        self.now.pivot = None;
         if self.now.warp.is_none() {
             self.now.warp = Some(warp::over_quad(self.now.content));
             self.now.frame = self.now.content;
@@ -221,7 +251,8 @@ impl Transform {
     /// and its pixels found again from where they go (the map from the source to its place
     /// undoes).
     fn drawable(&self, p: &Placement) -> bool {
-        let finite = p.content.iter().chain(&p.frame).chain(p.warp.iter().flatten()).all(|v| v.is_finite());
+        let finite =
+            p.content.iter().chain(&p.frame).chain(p.warp.iter().flatten()).chain(&p.pivot).all(|v| v.is_finite());
         let [a, b, _, d] = p.frame;
         finite
             && a.distance(b).is_finite()
@@ -253,7 +284,8 @@ impl Transform {
         }
     }
 
-    /// Mirrors the content across the box's upright axis.
+    /// Mirrors the content across the box's upright axis, through the pivot (a moved one takes the
+    /// box to its other side).
     pub fn flip_horizontal(&mut self) {
         let [a, b, c, d] = self.now.frame;
         self.change(|p| {
@@ -261,24 +293,24 @@ impl Transform {
             // a mesh mirrors by taking its columns in the other order
             let warp =
                 p.warp.map(|m| std::array::from_fn(|k| m.get(k / 4 * 4 + 3 - k % 4).copied().unwrap_or_default()));
-            Some(Placement { content, frame: p.frame, warp })
+            Some(flipped_about_pivot(&Placement { content, warp, ..*p }, true))
         });
     }
 
-    /// Mirrors the content across the box's level axis.
+    /// Mirrors the content across the box's level axis, through the pivot.
     pub fn flip_vertical(&mut self) {
         let [a, b, c, d] = self.now.frame;
         self.change(|p| {
             let content = carry(p, [d, c, b, a])?;
             let warp =
                 p.warp.map(|m| std::array::from_fn(|k| m.get((3 - k / 4) * 4 + k % 4).copied().unwrap_or_default()));
-            Some(Placement { content, frame: p.frame, warp })
+            Some(flipped_about_pivot(&Placement { content, warp, ..*p }, false))
         });
     }
 
-    /// Turns the box and content by `radians` (clockwise on screen) about the box's centre.
+    /// Turns the box and content by `radians` (clockwise on screen) about the pivot.
     pub fn rotate(&mut self, radians: f32) {
-        let c = centre(self.now.frame);
+        let c = self.pivot();
         let m = Affine::translate(Vec2::ZERO - c).then(Affine::rotate(radians)).then(Affine::translate(c));
         self.change(|p| Some(map_placement(p, m)));
     }
@@ -295,7 +327,7 @@ impl Transform {
         angle(b - a)
     }
 
-    /// Makes the box `width` × `height` (canvas pixels) about its centre, turned as it is: a
+    /// Makes the box `width` × `height` (canvas pixels) about the pivot, turned as it is: a
     /// size typed in. A negative size mirrors the content that way.
     pub fn set_size(&mut self, width: f32, height: f32) {
         let (w, h) = self.size();
@@ -303,7 +335,7 @@ impl Transform {
         {
             return;
         }
-        let c = centre(self.now.frame);
+        let c = self.pivot();
         let turn = self.angle();
         let stretch = Affine { a: width.abs() / w, d: height.abs() / h, ..Affine::IDENTITY };
         let m = Affine::translate(Vec2::ZERO - c)
@@ -320,7 +352,7 @@ impl Transform {
         }
     }
 
-    /// Turns the box to `radians` from upright (clockwise on screen) about its centre: an angle
+    /// Turns the box to `radians` from upright (clockwise on screen) about the pivot: an angle
     /// typed in.
     pub fn set_angle(&mut self, radians: f32) {
         if radians.is_finite() {
@@ -364,7 +396,7 @@ impl Transform {
     /// Puts the content back where it started.
     pub fn reset(&mut self) {
         let source = self.source;
-        self.change(|_| Some(Placement { content: source, frame: source, warp: None }));
+        self.change(|_| Some(Placement { content: source, frame: source, warp: None, pivot: None }));
     }
 
     /// Takes back the last change. Returns whether there was one.
@@ -382,8 +414,9 @@ impl Transform {
     /// Applies `f` to the placement, kept as an undo step when it changes anything.
     fn change(&mut self, f: impl FnOnce(&Placement) -> Option<Placement>) {
         self.drag = None;
-        let finite =
-            |n: &Placement| n.content.iter().chain(&n.frame).chain(n.warp.iter().flatten()).all(|v| v.is_finite());
+        let finite = |n: &Placement| {
+            n.content.iter().chain(&n.frame).chain(n.warp.iter().flatten()).chain(&n.pivot).all(|v| v.is_finite())
+        };
         if let Some(next) = f(&self.now).filter(finite)
             && next != self.now
         {
@@ -406,7 +439,7 @@ impl Transform {
         if mode == TransformMode::Warp
             && let Some(mesh) = start.warp
         {
-            return Some(warped(mesh, handle, from, delta));
+            return Some(if handle == Handle::Pivot { start } else { warped(mesh, handle, from, delta) });
         }
         let distort = mode == TransformMode::Distort;
         let next = match handle {
@@ -425,7 +458,7 @@ impl Transform {
                 map_placement(&start, Affine::translate(delta))
             }
             Handle::Rotate => {
-                let c = centre(f);
+                let c = pivot_of(&start);
                 let mut turn = angle(to - c) - angle(from - c);
                 if guides.magnetics {
                     let [a, b, ..] = f;
@@ -445,6 +478,10 @@ impl Transform {
                 Placement { frame, ..start }
             }
             Handle::Mesh(_) => start,
+            Handle::Pivot => {
+                let pivot = snapped_pivot(f, pivot_of(&start) + delta, guides.pivot_reach);
+                Placement { pivot, ..start }
+            }
             Handle::Corner(i) => {
                 let i = usize::from(i % 4);
                 let (corner, anchor) = (at(f, i), at(f, i + 2));
@@ -454,8 +491,14 @@ impl Transform {
                     return carry_all(&start, frame);
                 }
                 let target = corner + delta;
+                // about the pivot, once moved: along each side it is clear of the corner on
+                let anchor = start.pivot.and_then(|p| pivot_anchor(f, p, corner, anchor)).unwrap_or(anchor);
                 let m = if mode == TransformMode::Uniform {
-                    scale_about(anchor, projected_scale(target, corner, anchor))
+                    let about = match start.pivot {
+                        Some(p) if clear_of(f, p, corner) => p,
+                        _ => at(f, i + 2),
+                    };
+                    scale_about(about, projected_scale(target, corner, about))
                 } else {
                     // the target in the box's own axes, against the corner's
                     let basis = basis(f)?.inverse()?;
@@ -476,6 +519,25 @@ impl Transform {
                 }
                 let mid = at(f, k).lerp(at(f, k + 1), 0.5);
                 let anchor = at(f, k + 2).lerp(at(f, k + 3), 0.5);
+                // about the pivot, once moved, unless it is on the edge's own line
+                if let Some(p) = start.pivot
+                    && let Some(inverse) = basis(f).and_then(|b| b.inverse())
+                {
+                    let across = |v: Vec2| {
+                        let v = inverse.apply(v);
+                        if k % 2 == 0 { v.y } else { v.x }
+                    };
+                    let reach = across(mid - p);
+                    if reach.abs() > PIVOT_CLEAR {
+                        let s = (across(mid + delta - p) / reach).max(MIN_SCALE);
+                        let m = match (mode == TransformMode::Uniform, k % 2 == 0) {
+                            (true, _) => scale_about(p, s),
+                            (false, true) => axes_scale_about(f, p, 1.0, s)?,
+                            (false, false) => axes_scale_about(f, p, s, 1.0)?,
+                        };
+                        return Some(map_placement(&start, m));
+                    }
+                }
                 let s = projected_scale(mid + delta, mid, anchor);
                 let m = if mode == TransformMode::Uniform {
                     scale_about(anchor, s)
@@ -600,6 +662,55 @@ fn centre(q: Quad) -> Vec2 {
     (a + b + c + d) * 0.25
 }
 
+fn pivot_of(p: &Placement) -> Vec2 {
+    p.pivot.unwrap_or_else(|| centre(p.frame))
+}
+
+/// The pivot put at `to`: onto the nearest of the box's corners and its edges' middles within
+/// `reach`; none, as it began, at the box's centre.
+fn snapped_pivot(f: Quad, to: Vec2, reach: f32) -> Option<Vec2> {
+    let middle = |i: usize| at(f, i).lerp(at(f, i + 1), 0.5);
+    let nodes = (0..4).map(|i| at(f, i)).chain((0..4).map(middle));
+    let near = std::iter::once((None, centre(f)))
+        .chain(nodes.map(|n| (Some(n), n)))
+        .map(|(put, n)| (put, n.distance(to)))
+        .filter(|&(_, d)| d <= reach)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    near.map_or(Some(to), |(put, _)| put)
+}
+
+/// How far `corner` is from pivot `p` along the box's two sides, each as a part of that side.
+fn off_pivot(f: Quad, p: Vec2, corner: Vec2) -> Option<Vec2> {
+    Some(basis(f)?.inverse()?.apply(corner - p))
+}
+
+/// Whether pivot `p` is clear enough of `corner` for the corner to scale about it.
+fn clear_of(f: Quad, p: Vec2, corner: Vec2) -> bool {
+    off_pivot(f, p, corner).is_some_and(|c| c.x.abs().max(c.y.abs()) > PIVOT_CLEAR)
+}
+
+/// What `corner` stretches about with the pivot at `p`: the pivot, but along a side it isn't clear
+/// of the corner on, the `opposite` corner.
+fn pivot_anchor(f: Quad, p: Vec2, corner: Vec2, opposite: Vec2) -> Option<Vec2> {
+    let (near, far) = (off_pivot(f, p, corner)?, off_pivot(f, opposite, corner)?);
+    let pick = |n: f32, o: f32| if n.abs() > PIVOT_CLEAR { n } else { o };
+    Some(corner - basis(f)?.apply(Vec2::new(pick(near.x, far.x), pick(near.y, far.y))))
+}
+
+/// `p`, just mirrored within its box (`across`: left and right swapped), as it is mirrored about
+/// its pivot: a moved one has the box go to its other side, as far from it.
+fn flipped_about_pivot(p: &Placement, across: bool) -> Placement {
+    let shift = p.pivot.and_then(|pivot| {
+        let [a, b, _, d] = p.frame;
+        let at = off_pivot(p.frame, a, pivot)?;
+        Some(if across { (b - a) * (2.0 * at.x - 1.0) } else { (d - a) * (2.0 * at.y - 1.0) })
+    });
+    match shift {
+        Some(shift) => Placement { pivot: p.pivot, ..map_placement(p, Affine::translate(shift)) },
+        None => *p,
+    }
+}
+
 fn angle(v: Vec2) -> f32 {
     v.y.atan2(v.x)
 }
@@ -638,6 +749,7 @@ fn map_placement(p: &Placement, m: Affine) -> Placement {
         content: p.content.map(|v| m.apply(v)),
         frame: p.frame.map(|v| m.apply(v)),
         warp: p.warp.map(|w| w.map(|v| m.apply(v))),
+        pivot: p.pivot.map(|v| m.apply(v)),
     }
 }
 
@@ -655,7 +767,8 @@ fn carry_all(p: &Placement, frame: Quad) -> Option<Placement> {
         }
         None => None,
     };
-    Some(Placement { content, frame, warp })
+    let pivot = p.pivot.map(|v| h.apply(v).unwrap_or(v));
+    Some(Placement { content, frame, warp, pivot })
 }
 
 /// A drag in a warp: a control point (a corner node is its control point), or the surface under the
@@ -680,7 +793,7 @@ fn warped(mesh: Mesh, handle: Handle, from: Vec2, delta: Vec2) -> Placement {
         },
     };
     let corners = [next[0], next[3], next[15], next[12]];
-    Placement { content: corners, frame: corners, warp: Some(next) }
+    Placement { content: corners, frame: corners, warp: Some(next), pivot: None }
 }
 
 /// How far (canvas pixels) each corner may be from an exact move, quarter turn or mirror and still
@@ -738,7 +851,7 @@ mod tests {
         [Vec2::new(x, y), Vec2::new(x + w, y), Vec2::new(x + w, y + h), Vec2::new(x, y + h)]
     }
 
-    const NONE: Guides = Guides { magnetics: false, lock_after: 0.0, snap: None, canvas: Vec2::ZERO };
+    const NONE: Guides = Guides { magnetics: false, lock_after: 0.0, snap: None, canvas: Vec2::ZERO, pivot_reach: 0.0 };
 
     fn box_100x200() -> Transform {
         Transform::new(100.0, 100.0, 100.0, 200.0, Vec::new())
@@ -1211,5 +1324,174 @@ mod tests {
         t.drag(TransformMode::Warp, Vec2::new(-49.5, -50.0), &NONE);
         assert!(quad_close(t.content(), rect(100.5, 100.0, 100.0, 200.0)), "{:?}", t.content());
         assert_eq!(t.placed(), t.content());
+    }
+
+    /// [`box_100x200`] with its pivot dragged from the centre to `to`.
+    fn pivoted(to: Vec2) -> Transform {
+        let mut t = box_100x200();
+        t.grab(Handle::Pivot, Vec2::new(150.0, 200.0));
+        t.drag(TransformMode::Freeform, to, &NONE);
+        t.release();
+        t
+    }
+
+    fn dragged(t: &mut Transform, mode: TransformMode, handle: Handle, from: Vec2, to: Vec2) {
+        t.grab(handle, from);
+        t.drag(mode, to, &NONE);
+        t.release();
+    }
+
+    #[test]
+    fn the_pivot_moves_alone_and_undoes() {
+        let mut t = box_100x200();
+        assert!(!t.pivot_moved() && close(t.pivot(), Vec2::new(150.0, 200.0)));
+        // well outside the box, held a little off its middle: it goes as far as the touch did
+        t.grab(Handle::Pivot, Vec2::new(153.0, 201.0));
+        assert!(t.drag(TransformMode::Freeform, Vec2::new(403.0, 51.0), &NONE));
+        t.release();
+        assert!(t.pivot_moved() && close(t.pivot(), Vec2::new(400.0, 50.0)));
+        assert!(quad_close(t.content(), rect(100.0, 100.0, 100.0, 200.0)));
+        assert_eq!(t.placed(), t.source());
+        t.centre_pivot();
+        assert!(!t.pivot_moved());
+        assert!(t.undo() && t.pivot_moved());
+        assert!(t.undo() && !t.pivot_moved() && !t.undo());
+    }
+
+    #[test]
+    fn the_pivot_snaps_onto_the_box_s_nodes_and_centre() {
+        let near = Guides { pivot_reach: 8.0, ..NONE };
+        let mut t = box_100x200();
+        t.grab(Handle::Pivot, Vec2::new(150.0, 200.0));
+        t.drag(TransformMode::Freeform, Vec2::new(195.0, 104.0), &near);
+        assert_eq!(t.pivot(), Vec2::new(200.0, 100.0));
+        t.drag(TransformMode::Freeform, Vec2::new(103.0, 198.0), &near);
+        assert_eq!(t.pivot(), Vec2::new(100.0, 200.0));
+        t.drag(TransformMode::Freeform, Vec2::new(120.0, 150.0), &near);
+        assert_eq!(t.pivot(), Vec2::new(120.0, 150.0));
+        // brought back to the centre it is as it began
+        t.drag(TransformMode::Freeform, Vec2::new(152.0, 203.0), &near);
+        assert!(!t.pivot_moved());
+        t.release();
+        assert!(!t.can_undo());
+    }
+
+    #[test]
+    fn turns_are_about_the_pivot() {
+        let p = Vec2::new(100.0, 100.0);
+        let quarter = [p, Vec2::new(100.0, 200.0), Vec2::new(-100.0, 200.0), Vec2::new(-100.0, 100.0)];
+        let mut t = pivoted(p);
+        dragged(&mut t, TransformMode::Uniform, Handle::Rotate, Vec2::new(150.0, 100.0), Vec2::new(100.0, 150.0));
+        assert!(quad_close(t.content(), quarter), "{:?}", t.content());
+        assert!(close(t.pivot(), p));
+        // the toolbar's turn and an angle typed in too
+        let mut t = pivoted(p);
+        t.rotate(std::f32::consts::FRAC_PI_2);
+        assert!(quad_close(t.content(), quarter));
+        let mut t = pivoted(p);
+        t.set_angle(std::f32::consts::FRAC_PI_2);
+        assert!(quad_close(t.content(), quarter));
+    }
+
+    #[test]
+    fn handles_scale_about_the_pivot_and_leave_it_where_it_is() {
+        use TransformMode::{Freeform, Uniform};
+        let centre = Vec2::new(150.0, 200.0);
+        // a hair off the centre, so the pivot counts as moved
+        let nearly = Vec2::new(150.001, 200.0);
+        let corner = (Handle::Corner(2), Vec2::new(200.0, 300.0));
+        for mode in [Uniform, Freeform] {
+            let mut t = pivoted(nearly);
+            dragged(&mut t, mode, corner.0, corner.1, Vec2::new(250.0, 400.0));
+            let [a, _, c, _] = t.content();
+            assert!(
+                a.distance(Vec2::new(50.0, 0.0)) < 0.01 && c.distance(Vec2::new(250.0, 400.0)) < 0.01,
+                "{a:?} {c:?}"
+            );
+            assert!(t.pivot().distance(centre) < 0.01);
+        }
+        // the right edge about a pivot a quarter across: 75 from it to 150, twice as wide
+        let p = Vec2::new(125.0, 120.0);
+        let (from, to) = (Vec2::new(200.0, 200.0), Vec2::new(275.0, 200.0));
+        let mut t = pivoted(p);
+        dragged(&mut t, Freeform, Handle::Edge(1), from, to);
+        assert!(quad_close(t.content(), rect(75.0, 100.0, 200.0, 200.0)), "{:?}", t.content());
+        let mut t = pivoted(p);
+        dragged(&mut t, Uniform, Handle::Edge(1), from, to);
+        assert!(quad_close(t.content(), rect(75.0, 80.0, 200.0, 400.0)), "{:?}", t.content());
+        assert!(close(t.pivot(), p));
+        // outside the box, past the edge dragged: the edge still follows the touch
+        let mut t = pivoted(Vec2::new(300.0, 200.0));
+        dragged(&mut t, Freeform, Handle::Edge(1), from, Vec2::new(250.0, 200.0));
+        assert!(quad_close(t.content(), rect(200.0, 100.0, 50.0, 200.0)), "{:?}", t.content());
+        // a size typed in
+        let mut t = pivoted(Vec2::new(100.0, 100.0));
+        t.set_size(50.0, 400.0);
+        assert!(quad_close(t.content(), rect(100.0, 100.0, 50.0, 400.0)), "{:?}", t.content());
+    }
+
+    #[test]
+    fn a_turned_box_scales_about_its_pivot_along_its_own_sides() {
+        let mut t = pivoted(Vec2::new(120.0, 260.0));
+        t.rotate(0.5);
+        let (p, before, (w, h)) = (t.pivot(), t.frame(), t.size());
+        let corner = before[2];
+        let to = corner + (before[1] - before[0]) * 0.8;
+        dragged(&mut t, TransformMode::Freeform, Handle::Corner(2), corner, to);
+        assert!(close(t.pivot(), p) && close(t.frame()[2], to), "{:?}", t.frame());
+        assert!((t.angle() - 0.5).abs() < 1e-4);
+        // the corner is 0.8 of the width from the pivot, and went as far again: twice as wide
+        assert!((t.size().0 - 2.0 * w).abs() < 1e-2 && (t.size().1 - h).abs() < 1e-2, "{:?}", t.size());
+    }
+
+    #[test]
+    fn a_handle_the_pivot_is_on_scales_as_with_none() {
+        let corner = Vec2::new(200.0, 300.0);
+        for mode in [TransformMode::Uniform, TransformMode::Freeform] {
+            let mut t = pivoted(corner);
+            dragged(&mut t, mode, Handle::Corner(2), corner, Vec2::new(250.0, 400.0));
+            assert!(quad_close(t.content(), rect(100.0, 100.0, 150.0, 300.0)), "{:?}", t.content());
+            // the edge it is on, about the edge across
+            let mut t = pivoted(corner);
+            dragged(&mut t, mode, Handle::Edge(1), Vec2::new(200.0, 200.0), Vec2::new(250.0, 200.0));
+            assert!(
+                (t.size().0 - 150.0).abs() < 1e-3
+                    && close(t.content()[0].lerp(t.content()[3], 0.5), Vec2::new(100.0, 200.0))
+            );
+        }
+        // on the corner's side only: up and down about the pivot, across about the far side
+        let mut t = pivoted(Vec2::new(200.0, 200.0));
+        dragged(&mut t, TransformMode::Freeform, Handle::Corner(2), corner, Vec2::new(250.0, 400.0));
+        assert!(quad_close(t.content(), rect(100.0, 0.0, 150.0, 400.0)), "{:?}", t.content());
+    }
+
+    #[test]
+    fn flips_are_across_the_pivot() {
+        let mut t = pivoted(Vec2::new(200.0, 250.0));
+        t.flip_horizontal();
+        let [a, b, ..] = t.content();
+        assert!(close(a, Vec2::new(300.0, 100.0)) && close(b, Vec2::new(200.0, 100.0)), "{a:?} {b:?}");
+        assert!(quad_close(t.frame(), rect(200.0, 100.0, 100.0, 200.0)));
+        assert!(close(t.pivot(), Vec2::new(200.0, 250.0)));
+        t.flip_horizontal();
+        assert!(quad_close(t.content(), rect(100.0, 100.0, 100.0, 200.0)));
+        t.flip_vertical();
+        assert!(quad_close(t.frame(), rect(100.0, 200.0, 100.0, 200.0)));
+        assert!(close(t.content()[0], Vec2::new(100.0, 400.0)));
+    }
+
+    #[test]
+    fn the_pivot_goes_with_the_content_and_a_reset_or_a_warp_centres_it() {
+        let mut t = pivoted(Vec2::new(100.0, 100.0));
+        dragged(&mut t, TransformMode::Freeform, Handle::Move, Vec2::new(150.0, 150.0), Vec2::new(180.0, 140.0));
+        assert!(close(t.pivot(), Vec2::new(130.0, 90.0)));
+        // a corner distorted takes a pivot on it along
+        dragged(&mut t, TransformMode::Distort, Handle::Corner(0), Vec2::new(130.0, 90.0), Vec2::new(110.0, 80.0));
+        assert!(close(t.pivot(), Vec2::new(110.0, 80.0)));
+        t.reset();
+        assert!(!t.pivot_moved() && close(t.pivot(), Vec2::new(150.0, 200.0)));
+        let mut t = pivoted(Vec2::new(100.0, 100.0));
+        t.start_warp();
+        assert!(!t.pivot_moved());
     }
 }

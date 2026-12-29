@@ -127,7 +127,8 @@ mod tests {
         // that: the second counts whole
         let s = transforming(1.25);
         let before = corners(&s);
-        drag(&s, (300.0, 300.0), &[34.0, 10.0]);
+        // (from clear of the pivot at the box's centre)
+        drag(&s, (300.0, 360.0), &[34.0, 10.0]);
         assert_eq!(corners(&s)[0] - before[0], 10.0);
     }
 

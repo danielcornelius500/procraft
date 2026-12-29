@@ -308,7 +308,7 @@ impl Transform {
         for &[x0, y0, x1, y1] in b.snap_lines.as_chunks::<4>().0 {
             painter.line_segment([point(x0, y0), point(x1, y1)], Stroke::new(1.0, argb(SNAP_GUIDE)));
         }
-        let Some(s) = procraft_core::screen_box(b.corners, view, ppp) else { return };
+        let Some(s) = procraft_core::screen_box(b.corners, b.pivot, b.pivot_moved, view, ppp) else { return };
         let at = |v: &[f32], i: usize| match (v.get(2 * i), v.get(2 * i + 1)) {
             (Some(&x), Some(&y)) => pos2(x, y) / ppp,
             _ => Pos2::ZERO,
@@ -362,6 +362,9 @@ impl Transform {
         painter.circle_filled(turn, 5.5 * k + 0.5, argb(NODE_SHADOW));
         painter.add(Shape::convex_polygon(square(11.0 * k), Color32::WHITE, Stroke::NONE));
         painter.add(Shape::convex_polygon(square(8.0 * k), argb(TURN_ORANGE), Stroke::NONE));
+        if !s.pivot.is_empty() {
+            pivot_mark(&painter, at(&s.pivot, 0), scale(TransformHandle::Pivot));
+        }
     }
 
     /// The floating toolbar: the four kinds in a pill over the buttons. Returns what was asked.
@@ -549,6 +552,23 @@ impl Transform {
                 }
             }
         });
+    }
+}
+
+/// The pivot (what turns, scales and flips are about): a ring with a dot in it and four
+/// short arms out of it, blue edged in white, so that it shows on any artwork and is told from the
+/// nodes; `scale` times its size.
+fn pivot_mark(painter: &egui::Painter, at: Pos2, scale: f32) {
+    let (dot, ring, arm) = (1.25 * scale, 6.0 * scale, 10.0 * scale);
+    for (width, colour) in [(3.5, Color32::WHITE), (1.5, argb(NODE_BLUE))] {
+        let stroke = Stroke::new(width, colour);
+        // the white a little past the blue's ends
+        let past = (width - 1.5) / 2.0;
+        painter.circle_filled(at, dot + past, colour);
+        painter.circle_stroke(at, ring, stroke);
+        for way in [vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0), vec2(0.0, -1.0)] {
+            painter.line_segment([at + way * ring, at + way * (arm + past)], stroke);
+        }
     }
 }
 

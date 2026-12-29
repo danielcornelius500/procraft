@@ -183,6 +183,9 @@ pub(crate) const POUR_SLIDE_GENTLER: f32 = 2.7;
 
 /// A transform's touch moved this far (points) drags what it took (a selection's too).
 const TRANSFORM_SLOP: f32 = 15.0;
+/// The pivot's, which is put just where it is wanted: less, and counted from where it was taken, so
+/// that it is under the touch.
+const PIVOT_SLOP: f32 = 4.0;
 /// A touch on perspective blur's puck moved this far (points) drags it.
 const PUCK_SLOP: f32 = 10.0;
 /// A touch on the guide editor's canvas moved this far (points) drags the handle it took; less,
@@ -2610,10 +2613,13 @@ impl CanvasSession {
             }
             Mode::Transform if id == t.stroke_pointer => {
                 let handle = t.transform_handle;
-                if !t.transform_grabbed && dist(at, t.down_at) > TRANSFORM_SLOP * t.scale {
+                let pivot = handle == crate::TransformHandle::Pivot;
+                let slop = if pivot { PIVOT_SLOP } else { TRANSFORM_SLOP };
+                if !t.transform_grabbed && dist(at, t.down_at) > slop * t.scale {
                     // the drag counts from where it was recognised, as the slop is used up
                     t.transform_grabbed = true;
-                    self.transform_grab(handle, at.0, at.1);
+                    let from = if pivot { t.down_at } else { at };
+                    self.transform_grab(handle, from.0, from.1);
                 }
                 if t.transform_grabbed {
                     drop(t);
@@ -3747,6 +3753,9 @@ impl CanvasSession {
                 } else if tapped && handle == crate::TransformHandle::Move {
                     // a tap off the nodes nudges the content a pixel towards it
                     out.push(TouchCommand::TransformMoved { transform: self.transform_nudge(at.0, at.1) });
+                } else if tapped && handle == crate::TransformHandle::Pivot {
+                    // a tap on the pivot puts it back at the box's centre
+                    out.push(TouchCommand::TransformMoved { transform: self.transform_centre_pivot() });
                 } else if tapped && how.is_some() {
                     // a tap on a node types its numbers beside it: the rotate node its angle, the
                     // others the size
@@ -4147,7 +4156,7 @@ impl CanvasSession {
         if warping && !b.mesh.is_empty() {
             return crate::mesh_handle_at(b.mesh, view, at.0, at.1, density, how.advanced_mesh);
         }
-        crate::screen_box(b.corners, view, density)
+        crate::screen_box(b.corners, b.pivot, b.pivot_moved, view, density)
             .map_or(crate::TransformHandle::Move, |s| crate::handle_at(s, at.0, at.1, density))
     }
 
@@ -4157,7 +4166,7 @@ impl CanvasSession {
             let st = self.shared.lock();
             (st.transform_box()?, st.view?.to_screen(), st.interface_scale())
         };
-        let s = crate::screen_box(b.corners, vec![m.a, m.b, m.c, m.d, m.e, m.f], density)?;
+        let s = crate::screen_box(b.corners, b.pivot, b.pivot_moved, vec![m.a, m.b, m.c, m.d, m.e, m.f], density)?;
         let point = |v: &[f32], i: usize| Some((*v.get(2 * i)?, *v.get(2 * i + 1)?));
         let node = match handle {
             crate::TransformHandle::Rotate => point(&s.rotate, 0)?,
@@ -7887,6 +7896,42 @@ mod tests {
         s.touch_move(1, at(50.0, 60.0, 32.0));
         s.touch_up(1, at(50.0, 60.0, 48.0));
         assert_eq!(corner(&s), (Some(80.0), Some(80.0)));
+        s.set_touch_transforming(None);
+    }
+
+    #[test]
+    fn a_transform_s_pivot_is_dragged_alone_turned_about_and_tapped_back() {
+        use procraft_engine::transform::{Transform, TransformMode};
+        let s = session();
+        {
+            let mut st = s.shared.lock();
+            st.view = Some(procraft_engine::view::View::from_affine(procraft_engine::geom::Affine::IDENTITY));
+            st.transform = Some(Transform::new(100.0, 100.0, 200.0, 200.0, Vec::new()));
+            st.transform_mode = TransformMode::Freeform;
+        }
+        s.set_touch_transforming(Some(TransformTouch { advanced_mesh: false }));
+        let shown = |s: &CanvasSession| s.shared.lock().transform_box().unwrap();
+        // from the centre to near the top left corner: onto it, the box as it was
+        let was = shown(&s).corners;
+        s.touch_down(1, PointerKind::Finger, at(200.0, 200.0, 0.0));
+        s.touch_move(1, at(150.0, 150.0, 16.0));
+        assert_eq!(shown(&s).pivot, vec![150.0, 150.0], "under the finger at once");
+        s.touch_move(1, at(103.0, 102.0, 32.0));
+        let out = s.touch_up(1, at(103.0, 102.0, 300.0));
+        let handle = crate::TransformHandle::Pivot;
+        assert!(out.contains(&TouchCommand::TransformLetGo { handle, x: 103.0, y: 102.0 }), "{out:?}");
+        let now = shown(&s);
+        assert_eq!((now.corners, now.pivot, now.pivot_moved), (was, vec![100.0, 100.0], true));
+        // the toolbar's turn is about it
+        let turned = s.transform_apply(crate::TransformAction::Rotate45).unwrap();
+        assert!((turned.corners[0] - 100.0).abs() < 1e-3 && (turned.corners[1] - 100.0).abs() < 1e-3, "{turned:?}");
+        assert!((turned.corners[4] - 100.0).abs() < 1e-2, "the far corner right below it: {turned:?}");
+        // a tap on it: back at the centre, nothing else moved
+        s.touch_down(1, PointerKind::Finger, at(101.0, 101.0, 400.0));
+        s.touch_up(1, at(101.0, 101.0, 440.0));
+        let tapped = shown(&s);
+        assert!(!tapped.pivot_moved);
+        assert_eq!(tapped.corners, turned.corners);
         s.set_touch_transforming(None);
     }
 

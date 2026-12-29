@@ -29,6 +29,7 @@ import io.github.artcraftandroid.procraft.ui.DashGap
 import io.github.artcraftandroid.procraft.ui.NodeBlue
 import io.github.artcraftandroid.procraft.ui.node
 import io.github.artcraftandroid.procraft.ui.nodeShadow
+import io.github.artcraftandroid.procraft.ui.pivotMark
 import kotlin.math.atan2
 
 /** Canvas point ([x], [y]) through the view [m] (`[a, b, c, d, e, f]`), in window pixels. */
@@ -122,7 +123,7 @@ fun TransformOverlay(vm: PocketViewModel) {
         }
     }
     val held = vm.transformHeld
-    val around = if (shown.warp) null else screenBox(box.corners, m, density)
+    val around = if (shown.warp) null else screenBox(box.corners, box.pivot, box.pivotMoved, m, density)
     // the rotate and box-turning nodes follow the touch while held
     fun placed(handle: TransformHandle, rest: Offset): Offset = when {
         held?.first == handle -> held.second
@@ -192,5 +193,6 @@ fun TransformOverlay(vm: PocketViewModel) {
         } else {
             for ((handle, p) in shown.nodes) node(p, NodeBlue, scale(handle))
         }
+        if (around != null && around.pivot.size >= 2) pivotMark(Offset(around.pivot[0], around.pivot[1]), scale(TransformHandle.Pivot))
     }
 }

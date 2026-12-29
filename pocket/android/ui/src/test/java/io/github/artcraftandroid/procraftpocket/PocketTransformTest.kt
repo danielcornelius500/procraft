@@ -15,7 +15,7 @@ import org.junit.Test
 /** Transform's box over the canvas: where its nodes land through the view, and how many each kind shows. */
 class PocketTransformTest {
     private fun box(corners: List<Float>, mesh: List<Float> = emptyList()) =
-        TransformBox(corners = corners, canUndo = false, mesh = mesh, grid = emptyList(), width = 0f, height = 0f, angle = 0f, snapLines = emptyList())
+        TransformBox(corners = corners, canUndo = false, mesh = mesh, grid = emptyList(), width = 0f, height = 0f, angle = 0f, snapLines = emptyList(), pivot = emptyList(), pivotMoved = false)
 
     /** A 100 × 50 box from the canvas's top left. */
     private val corners = listOf(0f, 0f, 100f, 0f, 100f, 50f, 0f, 50f)
@@ -95,7 +95,7 @@ class PocketTransformTest {
             assertEquals(name, want, colour.find(pocket)?.groupValues?.get(1))
         }
         // its nodes and dashes are the tablet's own drawing (SelectionMarks.kt)
-        for (name in listOf("Dash", "DashGap", "NodeBlue", "node", "nodeShadow")) assertTrue(name, pocket.contains("import io.github.artcraftandroid.procraft.ui.$name\n"))
+        for (name in listOf("Dash", "DashGap", "NodeBlue", "node", "nodeShadow", "pivotMark")) assertTrue(name, pocket.contains("import io.github.artcraftandroid.procraft.ui.$name\n"))
     }
 
     @Test

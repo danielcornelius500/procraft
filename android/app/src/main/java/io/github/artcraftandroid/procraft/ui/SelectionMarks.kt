@@ -127,3 +127,24 @@ internal fun DrawScope.nodeShadow(at: Offset, radius: Float) {
 
 /** What is said while a colour selection's [threshold] (0..1) is slid. */
 internal fun selectionThresholdText(threshold: Float): String = tr("Selection Threshold {0}", "${(threshold * 1000).roundToInt() / 10f}%")
+
+/**
+ * A transform's pivot at [at] (what turns, scales and flips are about): a ring with a dot in it and
+ * four short arms out of it, blue edged in white, so that it shows on any artwork and is told from
+ * the nodes; [scale] times its size.
+ */
+internal fun DrawScope.pivotMark(at: Offset, scale: Float) {
+    val dot = 1.25.dp.toPx() * scale
+    val ring = 6.dp.toPx() * scale
+    val arm = 10.dp.toPx() * scale
+    val thin = 1.5.dp.toPx()
+    for ((width, colour) in listOf(3.5.dp.toPx() to Color.White, thin to NodeBlue)) {
+        // the white a little past the blue's ends
+        val past = (width - thin) / 2
+        drawCircle(colour, dot + past, at)
+        drawCircle(colour, ring, at, style = Stroke(width))
+        for (way in listOf(Offset(1f, 0f), Offset(0f, 1f), Offset(-1f, 0f), Offset(0f, -1f))) {
+            drawLine(colour, at + way * ring, at + way * (arm + past), width)
+        }
+    }
+}

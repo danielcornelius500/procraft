@@ -197,6 +197,7 @@ fun TransformOverlay(vm: CanvasViewModel) {
             val inner = 8.dp.toPx() * k
             drawRoundRect(TurnOrange, turn - Offset(inner / 2, inner / 2), Size(inner, inner), CornerRadius(1.dp.toPx() * k))
         }
+        shown.pivot?.let { pivotMark(it, scale(TransformHandle.Pivot)) }
     }
 }
 

@@ -232,16 +232,19 @@ final class TransformTool {
 
 /// The transform box on screen, in window points: its corners (top left, top right, bottom right,
 /// bottom left), the middles of its edges (top, right, bottom, left), the rotate node above it, the
-/// node below it that turns the box alone, and the box's up direction.
+/// node below it that turns the box alone, the box's up direction, and the pivot turns and scales
+/// are about (none where it doesn't show).
 private struct BoxOnScreen {
     let corners: [CGPoint]
     let edges: [CGPoint]
     let rotate: CGPoint
     let turn: CGPoint
     let up: CGPoint
+    let pivot: CGPoint?
 
     init?(_ box: TransformBox, view: [Float], pixels: CGFloat) {
-        guard let s = screenBox(corners: box.corners, view: view, density: Float(pixels)),
+        guard let s = screenBox(corners: box.corners, pivot: box.pivot, pivotMoved: box.pivotMoved,
+                                view: view, density: Float(pixels)),
               s.rotate.count >= 2, s.turn.count >= 2, s.up.count >= 2 else { return nil }
         func points(_ v: [Float]) -> [CGPoint] {
             stride(from: 0, to: v.count - 1, by: 2).map {
@@ -253,6 +256,7 @@ private struct BoxOnScreen {
         rotate = points(s.rotate)[0]
         turn = points(s.turn)[0]
         up = CGPoint(x: CGFloat(s.up[0]), y: CGFloat(s.up[1]))
+        pivot = points(s.pivot).first
     }
 }
 
@@ -265,6 +269,30 @@ func node(_ context: GraphicsContext, at p: CGPoint, color: Color, scale: CGFloa
     blurred(context, disc(5.5 * scale + 0.5))
     context.fill(disc(5.5 * scale), with: .color(.white))
     context.fill(disc(3.5 * scale), with: .color(color))
+}
+
+/// The pivot (what turns, scales and flips are about): a ring with a dot in it and four
+/// short arms out of it, blue edged in white, so that it shows on any artwork and is told from the
+/// nodes; `scale` times its size.
+private func pivotMark(_ context: GraphicsContext, at p: CGPoint, scale: CGFloat) {
+    let dot: CGFloat = 1.25 * scale
+    let ring: CGFloat = 6 * scale
+    let arm: CGFloat = 10 * scale
+    for (width, color) in [(CGFloat(3.5), Color.white), (CGFloat(1.5), nodeBlue)] {
+        // the white a little past the blue's ends
+        let past = (width - 1.5) / 2
+        let middle = dot + past
+        context.fill(
+            Path(ellipseIn: CGRect(x: p.x - middle, y: p.y - middle, width: middle * 2, height: middle * 2)),
+            with: .color(color)
+        )
+        var mark = Path(ellipseIn: CGRect(x: p.x - ring, y: p.y - ring, width: ring * 2, height: ring * 2))
+        for (dx, dy) in [(CGFloat(1), CGFloat(0)), (0, 1), (-1, 0), (0, -1)] {
+            mark.move(to: CGPoint(x: p.x + dx * ring, y: p.y + dy * ring))
+            mark.addLine(to: CGPoint(x: p.x + dx * (arm + past), y: p.y + dy * (arm + past)))
+        }
+        context.stroke(mark, with: .color(color), lineWidth: width)
+    }
 }
 
 private func blurred(_ context: GraphicsContext, _ path: Path) {
@@ -367,6 +395,9 @@ private struct BoxOverlay: View {
             Path(roundedRect: CGRect(x: -inner / 2, y: -inner / 2, width: inner, height: inner), cornerRadius: k),
             with: .color(turnOrange)
         )
+        if let pivot = shown.pivot {
+            pivotMark(context, at: pivot, scale: scale(.pivot))
+        }
     }
 
     var body: some View {
