@@ -208,6 +208,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/release.p12"
 
   desktop:
+    if: ${{ false }} # Android alone on this branch
     needs: stock-quick-looks
     name: Desktop (${{ matrix.name }})
     strategy:
@@ -289,10 +290,10 @@ jobs:
           if-no-files-found: error
 
   macos:
+    if: ${{ false }} # Android alone on this branch
     needs: stock-quick-looks
     name: Desktop (macos-universal)
     # only once the Mac app is to ship: the repository's variable RELEASE_MAC set to true
-    if: ${{ !github.event.repository.private && vars.RELEASE_MAC == 'true' }}
     continue-on-error: true
     # (an Intel Mac makes the same app, and is free when the Apple silicon ones are all taken)
     runs-on: macos-15-intel
@@ -353,10 +354,10 @@ jobs:
 
   # the iPad app: unsigned for sideloading tools; on manual runs also signed for testers
   ipados:
+    if: ${{ false }} # Android alone on this branch
     needs: stock-quick-looks
     name: iPadOS (IPA)
     # released once the repository's variable RELEASE_IPAD is true; built on manual runs always
-    if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || vars.RELEASE_IPAD == 'true') }}
     continue-on-error: true
     # (an Intel Mac makes the same app, and is free when the Apple silicon ones are all taken)
     runs-on: macos-15-intel
@@ -434,6 +435,7 @@ jobs:
 
   # Windows on ARM: cross-built on the x64 runner, which has Visual Studio's ARM64 build tools
   windows-arm64:
+    if: ${{ false }} # Android alone on this branch
     needs: stock-quick-looks
     name: Desktop (windows-arm64)
     runs-on: windows-2025
@@ -493,9 +495,9 @@ jobs:
   # Linux on 64-bit ARM: built on GitHub's ARM runner, on the public repository alone (a private
   # one has no ARM runners on its plan); an older Ubuntu, as for x86_64, for glibc 2.35 or newer
   linux-aarch64:
+    if: ${{ false }} # Android alone on this branch
     needs: stock-quick-looks
     name: Desktop (linux-aarch64)
-    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-22.04-arm
     continue-on-error: true
     env:
