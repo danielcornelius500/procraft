@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Los complementos de la comunidad están desactivados. Desactiva el modo restringido para usarlos.",
     ),
+    ("Keep Undo History", "Conservar historial de deshacer"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "El modo restringido está activado, así que los complementos de la comunidad no se ejecutan. Desactívalo en la parte superior de esta página para usar este.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "Activa el modo restringido para usar la app sin complementos de la comunidad.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "Deshacer sigue funcionando después de cerrar y volver a abrir una obra. Si se desactiva, sus pasos se eliminan la próxima vez que se guarde.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

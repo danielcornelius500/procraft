@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Programu jalizi za jumuiya zimezimwa. Zima hali yenye vizuizi ili uzitumie.",
     ),
+    ("Keep Undo History", "Hifadhi historia ya kutendua"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "Hali yenye vizuizi imewashwa, kwa hivyo programu jalizi za jumuiya haziendeshwi. Izime juu ya ukurasa huu ili utumie hii.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "Washa hali yenye vizuizi ili utumie programu bila programu jalizi za jumuiya.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "Kutendua kunaendelea kufanya kazi baada ya mchoro kufungwa na kufunguliwa tena. Ikizimwa, hatua zake huondolewa mchoro unapohifadhiwa tena.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

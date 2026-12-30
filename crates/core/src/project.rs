@@ -529,10 +529,11 @@ struct ReadLayer {
 
 impl LayersAhead {
     /// For a save into `dir`, with what the saves before it `saved` there.
-    fn new(dir: &Path, saved: &mut Saved) -> LayersAhead {
+    /// `forgets`: the undo history isn't kept with it.
+    fn new(dir: &Path, saved: &mut Saved, forgets: bool) -> LayersAhead {
         saved.history_read();
         let none = HistoryFiles::default();
-        let history = HistoryAhead::new(dir, if saved.dir == dir { &saved.history } else { &none });
+        let history = HistoryAhead::new(dir, if saved.dir == dir { &saved.history } else { &none }, forgets);
         LayersAhead { layers: std::collections::HashMap::new(), history }
     }
 
@@ -1342,7 +1343,8 @@ impl CanvasSession {
         let now = self.shared.lock().apart_from_tool();
         let Some(now) = now.filter(|now| saved.apart.as_ref() != Some(now)) else { return Ok(false) };
         let known = saved.known(dir);
-        let mut ahead = LayersAhead::new(dir, saved);
+        let forgets = self.shared.lock().forgets_history;
+        let mut ahead = LayersAhead::new(dir, saved, forgets);
         self.read_layers_ahead(&mut ahead, dir, &known)?;
         let (snapshot, edits) = {
             let mut st = self.shared.lock();
@@ -1379,7 +1381,8 @@ impl CanvasSession {
         let overdue = due.is_some_and(|due| due <= std::time::Instant::now());
         let dir = Path::new(dir);
         let known = saved.known(dir);
-        let mut ahead = LayersAhead::new(dir, saved);
+        let forgets = self.shared.lock().forgets_history;
+        let mut ahead = LayersAhead::new(dir, saved, forgets);
         // with no frame drawn to lay what strokes have left (the studio or the gallery over the
         // canvas), that is laid first, a share at a time: read before it, the layers would be read
         // again after
@@ -2650,7 +2653,8 @@ impl CanvasSession {
         // the layers that changed read ahead first, the canvas held only a moment at a time (as
         // the autosave reads them); after a few rounds, whatever is still left is read in the
         // snapshot's hold
-        let mut ahead = LayersAhead::new(dir, &mut saved);
+        let forgets = self.shared.lock().forgets_history;
+        let mut ahead = LayersAhead::new(dir, &mut saved, forgets);
         let mut round = 0;
         let (snapshot, edits, apart) = loop {
             // (a model's layers are its colour's only while the snapshot is taken: read in its hold)

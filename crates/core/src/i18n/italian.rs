@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "I plugin della community sono disattivati. Disattiva la modalità con restrizioni per usarli.",
     ),
+    ("Keep Undo History", "Conserva cronologia annullamenti"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "La modalità con restrizioni è attiva, quindi i plugin della community non vengono eseguiti. Disattivala nella parte superiore di questa pagina per usare questo.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "Attiva la modalità con restrizioni per usare l'app senza i plugin della community.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "Annulla continua a funzionare dopo aver chiuso e riaperto un'opera. Se disattivato, i passaggi vengono eliminati al salvataggio successivo.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

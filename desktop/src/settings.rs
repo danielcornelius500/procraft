@@ -30,6 +30,7 @@ enum Setting {
     FitInside,
     NoTimeLapse,
     SimplifiedUndos,
+    KeepHistory,
     KeepOffCanvas,
     TouchCompanion,
     ColourNames,
@@ -44,6 +45,7 @@ impl Setting {
             Setting::FitInside => &mut p.fit_inside,
             Setting::NoTimeLapse => &mut p.no_time_lapse,
             Setting::SimplifiedUndos => &mut p.simplified_undos,
+            Setting::KeepHistory => &mut p.keep_history,
             Setting::KeepOffCanvas => &mut p.keep_off_canvas,
             Setting::TouchCompanion => &mut p.touch_companion,
             Setting::ColourNames => &mut p.colour_names,
@@ -113,6 +115,13 @@ const GROUPS: [(&str, &[Row]); 5] = [
                 Setting::SimplifiedUndos,
                 procraft_core::message!("Simplified Undos"),
                 procraft_core::message!("Strokes made in an adjustment undo together once it is left."),
+            ),
+            Row::Toggle(
+                Setting::KeepHistory,
+                procraft_core::message!("Keep Undo History"),
+                procraft_core::message!(
+                    "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved."
+                ),
             ),
             Row::Toggle(
                 Setting::KeepOffCanvas,

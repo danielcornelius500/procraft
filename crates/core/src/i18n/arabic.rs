@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "إضافات المجتمع متوقفة. أوقف الوضع المقيّد لاستخدامها.",
     ),
+    ("Keep Undo History", "الاحتفاظ بسجل التراجع"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "الوضع المقيّد مُشغّل، لذا لا تعمل إضافات المجتمع. أوقفه في أعلى هذه الصفحة لاستخدام هذه الإضافة.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "شغّل الوضع المقيّد لاستخدام التطبيق بدون إضافات المجتمع.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "يستمر التراجع في العمل بعد إغلاق العمل الفني وفتحه مجددًا. عند الإيقاف، تُحذف خطواته في المرة التالية التي يُحفظ فيها.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

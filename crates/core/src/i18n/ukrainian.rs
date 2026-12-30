@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Плагіни спільноти вимкнено. Щоб користуватися ними, вимкніть обмежений режим.",
     ),
+    ("Keep Undo History", "Зберігати історію скасування"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "Увімкнено обмежений режим, тому плагіни спільноти не працюють. Щоб скористатися цим плагіном, вимкніть режим угорі цієї сторінки.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "Увімкніть обмежений режим, щоб користуватися програмою без плагінів спільноти.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "Скасування працює й після закриття та повторного відкриття роботи. Якщо вимкнено, кроки видаляються під час наступного збереження.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

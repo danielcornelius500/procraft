@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "コミュニティプラグインはオフです。使うには制限モードを無効にしてください。",
     ),
+    ("Keep Undo History", "取り消し履歴を保持"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "制限モードが有効なため、コミュニティプラグインは実行されません。このプラグインを使うには、このページの上部で制限モードを無効にしてください。",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "コミュニティプラグインなしでアプリを使うには、制限モードを有効にしてください。",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "作品を閉じて開き直した後も取り消しができます。オフにすると、次に保存するときに履歴が削除されます。",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

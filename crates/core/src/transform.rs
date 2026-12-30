@@ -1000,6 +1000,12 @@ impl CanvasSession {
         self.shared.lock().keep_off_canvas = on;
     }
 
+    /// Whether saves keep the undo history with the artwork, to undo on once it is opened again (as
+    /// at first). Off, the next save leaves it out, and what was kept goes; undo works on meanwhile.
+    pub fn set_keep_history(&self, on: bool) {
+        self.shared.lock().forgets_history = !on;
+    }
+
     /// How the transformed pixels are resampled; redrawn at once.
     pub fn transform_set_interpolation(&self, interpolation: Interpolation) {
         let mut guard = self.shared.lock();

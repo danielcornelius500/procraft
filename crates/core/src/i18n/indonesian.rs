@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Plugin komunitas nonaktif. Matikan mode terbatas untuk menggunakannya.",
     ),
+    ("Keep Undo History", "Simpan riwayat urungkan"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "Mode terbatas aktif, jadi plugin komunitas tidak berjalan. Matikan di bagian atas halaman ini untuk menggunakan plugin ini.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "Aktifkan mode terbatas untuk menggunakan aplikasi tanpa plugin komunitas.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "Urungkan tetap berfungsi setelah karya ditutup dan dibuka lagi. Jika nonaktif, langkahnya dihapus saat karya disimpan berikutnya.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

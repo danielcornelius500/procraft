@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Community-Plugins sind aus. Deaktivieren Sie den eingeschränkten Modus, um sie zu verwenden.",
     ),
+    ("Keep Undo History", "Rückgängig-Verlauf behalten"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "Der eingeschränkte Modus ist aktiviert, daher werden Community-Plugins nicht ausgeführt. Deaktivieren Sie ihn oben auf dieser Seite, um dieses Plugin zu verwenden.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "Aktivieren Sie den eingeschränkten Modus, um die App ohne Community-Plugins zu verwenden.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "Rückgängig funktioniert auch, nachdem ein Kunstwerk geschlossen und wieder geöffnet wurde. Aus: Die Schritte entfallen beim nächsten Speichern.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

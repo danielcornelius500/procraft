@@ -1279,6 +1279,8 @@ pub(crate) struct State {
     transform_visible: procraft_engine::geom::IRect,
     /// Paint a transform moves off the canvas is kept with its layer (a setting, off: cut off).
     keep_off_canvas: bool,
+    /// Saves leave the undo history out ([`CanvasSession::set_keep_history`]).
+    forgets_history: bool,
     /// A plugin's layer being transformed: the layer and the ids of the items moving, which are
     /// moved as items as it ends; and whether its pixels were as its items were last laid as it
     /// began (the transform puts them back so before they move).
@@ -4002,6 +4004,7 @@ impl CanvasSession {
             transform: None,
             transform_visible: procraft_engine::geom::IRect::EMPTY,
             keep_off_canvas: false,
+            forgets_history: false,
             transform_items: None,
             transform_texts: transform::TextMoved::default(),
             transform_told: false,

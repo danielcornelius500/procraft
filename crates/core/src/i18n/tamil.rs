@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "சமூகச் செருகுநிரல்கள் அணைக்கப்பட்டுள்ளன. அவற்றைப் பயன்படுத்த, கட்டுப்படுத்தப்பட்ட பயன்முறையை அணைக்கவும்.",
     ),
+    ("Keep Undo History", "செயல்தவிர்ப்பு வரலாற்றை வைத்திரு"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "கட்டுப்படுத்தப்பட்ட பயன்முறை இயக்கத்தில் உள்ளதால் சமூகச் செருகுநிரல்கள் இயங்காது. இதைப் பயன்படுத்த, இந்தப் பக்கத்தின் மேலே அதை அணைக்கவும்.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "சமூகச் செருகுநிரல்கள் இல்லாமல் செயலியைப் பயன்படுத்த, கட்டுப்படுத்தப்பட்ட பயன்முறையை இயக்கவும்.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "படைப்பை மூடி மீண்டும் திறந்த பிறகும் செயல்தவிர்க்கலாம். முடக்கினால், அடுத்த முறை சேமிக்கும்போது படிகள் நீக்கப்படும்.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

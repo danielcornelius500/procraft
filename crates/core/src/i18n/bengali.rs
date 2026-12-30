@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "কমিউনিটি প্লাগইন বন্ধ আছে। এগুলি ব্যবহার করতে সীমিত মোড নিষ্ক্রিয় করুন।",
     ),
+    ("Keep Undo History", "পূর্বাবস্থার ইতিহাস রাখুন"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "সীমিত মোড সক্রিয়, তাই কমিউনিটি প্লাগইন চলে না। এটি ব্যবহার করতে এই পৃষ্ঠার উপরে মোডটি নিষ্ক্রিয় করুন।",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "কমিউনিটি প্লাগইন ছাড়া অ্যাপটি ব্যবহার করতে সীমিত মোড সক্রিয় করুন।",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "আর্টওয়ার্ক বন্ধ করে আবার খুললেও আগের ধাপে ফেরা যায়। বন্ধ থাকলে পরের বার সংরক্ষণের সময় ধাপগুলো বাদ যায়।",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

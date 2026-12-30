@@ -1156,14 +1156,15 @@ fn writing_failed(e: impl std::fmt::Display) -> MobileError {
 pub(super) struct HistoryAhead {
     files: HistoryFiles,
     pieces: HashMap<u64, HistoryPiece>,
-    /// This save keeps no history: the storage is nearly full.
+    /// This save keeps no history: it isn't to be kept, or the storage is nearly full.
     none: bool,
 }
 
 impl HistoryAhead {
-    /// For a save into `dir`, where the saves before it left `files`.
-    pub(super) fn new(dir: &Path, files: &HistoryFiles) -> HistoryAhead {
-        let none = files.full.is_some_and(|at| at.elapsed() < FULL_WAIT)
+    /// For a save into `dir`, where the saves before it left `files`; `forgets`: with no history.
+    pub(super) fn new(dir: &Path, files: &HistoryFiles, forgets: bool) -> HistoryAhead {
+        let none = forgets
+            || files.full.is_some_and(|at| at.elapsed() < FULL_WAIT)
             || crate::storage::free_at(dir).is_some_and(|free| free < ROOM_LEFT);
         let mut files = files.clone();
         #[cfg(test)]

@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Tiện ích cộng đồng đang tắt. Hãy tắt chế độ hạn chế để dùng chúng.",
     ),
+    ("Keep Undo History", "Giữ lịch sử hoàn tác"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "Chế độ hạn chế đang bật nên tiện ích cộng đồng không chạy. Hãy tắt chế độ này ở đầu trang này để dùng tiện ích này.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "Bật chế độ hạn chế để dùng ứng dụng mà không có tiện ích cộng đồng.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "Vẫn hoàn tác được sau khi đóng và mở lại tác phẩm. Khi tắt, các bước sẽ bị xóa ở lần lưu tiếp theo.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

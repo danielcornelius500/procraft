@@ -1,5 +1,6 @@
 pub(super) const MESSAGES: &super::Messages = &[
     ("Community plugins are off. Turn off Restricted mode to use them.", "社群外掛已關閉。關閉受限模式即可使用。"),
+    ("Keep Undo History", "保留復原記錄"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "受限模式已開啟，因此社群外掛不會執行。請在此頁面頂部關閉受限模式以使用此外掛。",
@@ -11,6 +12,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "開啟受限模式，即可在不使用社群外掛的情況下使用本 App。",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "作品關閉並重新開啟後仍可復原。關閉此項後，下次儲存時會刪除這些步驟。",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

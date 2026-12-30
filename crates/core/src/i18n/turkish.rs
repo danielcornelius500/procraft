@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Topluluk eklentileri kapalı. Kullanmak için kısıtlı modu kapatın.",
     ),
+    ("Keep Undo History", "Geri alma geçmişini sakla"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "Kısıtlı mod açık olduğundan topluluk eklentileri çalışmıyor. Bunu kullanmak için bu sayfanın üst kısmında modu kapatın.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "Uygulamayı topluluk eklentileri olmadan kullanmak için kısıtlı modu açın.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "Bir çalışma kapatılıp yeniden açıldıktan sonra da geri alma çalışır. Kapalıyken adımlar bir sonraki kayıtta silinir.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

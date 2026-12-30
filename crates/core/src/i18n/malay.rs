@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Pemalam komuniti dimatikan. Matikan mod terhad untuk menggunakannya.",
     ),
+    ("Keep Undo History", "Simpan sejarah buat asal"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "Mod terhad dihidupkan, jadi pemalam komuniti tidak berjalan. Matikannya di bahagian atas halaman ini untuk menggunakan yang ini.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "Hidupkan mod terhad untuk menggunakan aplikasi tanpa pemalam komuniti.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "Buat asal masih berfungsi selepas karya ditutup dan dibuka semula. Jika dimatikan, langkahnya dibuang apabila karya disimpan seterusnya.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

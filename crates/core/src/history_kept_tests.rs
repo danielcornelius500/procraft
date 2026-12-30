@@ -417,6 +417,36 @@ fn a_save_cut_short_anywhere_leaves_the_old_history_or_the_new() {
     }
 }
 
+/// Not to be kept, the undo history is left out of a save and what was kept goes, the art as painted;
+/// undo goes on meanwhile, and kept again it is all saved, what was made in between too.
+#[test]
+fn a_history_not_to_be_kept_goes_with_the_next_save_and_undo_goes_on() {
+    let _one = simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    simulated::fresh();
+    let Some(gpu) = gpu() else { return };
+    let dir = folder("not-kept");
+    small_artwork(&gpu, &dir);
+    let before = trail(&opened(&dir, &gpu)).len();
+    assert!(before > 1, "kept at first");
+    let s = opened(&dir, &gpu);
+    s.set_keep_history(false);
+    go_on(&s);
+    let painted = look(&s);
+    s.save(text(&dir)).unwrap();
+    let got = trail(&opened(&dir, &gpu));
+    assert_eq!(got.len(), 1, "nothing to undo once opened again");
+    assert_eq!(got[0], art(&painted));
+    // still open, it undoes and is redone; kept again, the whole of it is saved
+    s.undo();
+    assert_ne!(look(&s), painted);
+    s.redo();
+    assert_eq!(look(&s), painted);
+    s.set_keep_history(true);
+    go_on(&s);
+    s.save(text(&dir)).unwrap();
+    assert!(trail(&opened(&dir, &gpu)).len() > before);
+}
+
 /// The storage full at any byte of a save: a save that works has the art as painted, with its history
 /// or (there being no room for that) none; one that fails leaves the last save and its history. And
 /// on a device nearly full, as the system tells, no history is written at all until there is room.

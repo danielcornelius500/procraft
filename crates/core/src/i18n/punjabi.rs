@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "ਭਾਈਚਾਰਕ ਪਲੱਗਇਨ ਬੰਦ ਹਨ। ਇਹਨਾਂ ਨੂੰ ਵਰਤਣ ਲਈ ਪਾਬੰਦੀ ਵਾਲਾ ਮੋਡ ਬੰਦ ਕਰੋ।",
     ),
+    ("Keep Undo History", "ਵਾਪਸ ਕਰਨ ਦਾ ਇਤਿਹਾਸ ਰੱਖੋ"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "ਪਾਬੰਦੀ ਵਾਲਾ ਮੋਡ ਚਾਲੂ ਹੈ, ਇਸ ਲਈ ਭਾਈਚਾਰਕ ਪਲੱਗਇਨ ਨਹੀਂ ਚੱਲਦੇ। ਇਸ ਨੂੰ ਵਰਤਣ ਲਈ ਇਸ ਪੇਜ ਦੇ ਉੱਪਰ ਮੋਡ ਬੰਦ ਕਰੋ।",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "ਐਪ ਨੂੰ ਭਾਈਚਾਰਕ ਪਲੱਗਇਨਾਂ ਤੋਂ ਬਿਨਾਂ ਵਰਤਣ ਲਈ ਪਾਬੰਦੀ ਵਾਲਾ ਮੋਡ ਚਾਲੂ ਕਰੋ।",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "ਆਰਟਵਰਕ ਬੰਦ ਕਰਕੇ ਮੁੜ ਖੋਲ੍ਹਣ ਤੋਂ ਬਾਅਦ ਵੀ ਵਾਪਸ ਕਰਨਾ ਕੰਮ ਕਰਦਾ ਹੈ। ਬੰਦ ਹੋਣ 'ਤੇ, ਅਗਲੀ ਵਾਰ ਸੰਭਾਲਣ ਵੇਲੇ ਕਦਮ ਹਟਾ ਦਿੱਤੇ ਜਾਂਦੇ ਹਨ।",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

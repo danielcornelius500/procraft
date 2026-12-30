@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "समुदाय प्लगइन बंद आहेत. ते वापरण्यासाठी प्रतिबंधित मोड बंद करा.",
     ),
+    ("Keep Undo History", "पूर्ववत इतिहास ठेवा"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "प्रतिबंधित मोड चालू आहे, त्यामुळे समुदाय प्लगइन चालत नाहीत. हे वापरण्यासाठी या पानाच्या वरच्या बाजूला तो बंद करा.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "समुदाय प्लगइनशिवाय अ‍ॅप वापरण्यासाठी प्रतिबंधित मोड चालू करा.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "कलाकृती बंद करून पुन्हा उघडल्यावरही पूर्ववत करता येते. बंद असल्यास, पुढच्या वेळी जतन करताना टप्पे काढले जातात.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "커뮤니티 플러그인이 꺼져 있습니다. 사용하려면 제한 모드를 끄십시오.",
     ),
+    ("Keep Undo History", "실행 취소 기록 유지"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "제한 모드가 켜져 있으므로 커뮤니티 플러그인은 실행되지 않습니다. 이 플러그인을 사용하려면 이 페이지 상단에서 제한 모드를 끄십시오.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "커뮤니티 플러그인 없이 앱을 사용하려면 제한 모드를 켜십시오.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "작품을 닫았다가 다시 열어도 실행 취소를 할 수 있습니다. 끄면 다음에 저장할 때 기록이 삭제됩니다.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

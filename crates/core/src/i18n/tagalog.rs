@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Naka-off ang mga plugin ng komunidad. I-off ang Limitadong mode para magamit ang mga ito.",
     ),
+    ("Keep Undo History", "Panatilihin ang history ng undo"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "Naka-on ang Limitadong mode, kaya hindi gumagana ang mga plugin ng komunidad. I-off ito sa itaas ng pahinang ito para magamit ang isang ito.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "I-on ang Limitadong mode para gamitin ang app nang walang mga plugin ng komunidad.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "Gumagana pa rin ang undo matapos isara at buksang muli ang isang artwork. Kapag naka-off, aalisin ang mga hakbang sa susunod na pag-save.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

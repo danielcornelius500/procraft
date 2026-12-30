@@ -3,6 +3,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Wtyczki społeczności są wyłączone. Wyłącz tryb ograniczony, aby ich używać.",
     ),
+    ("Keep Undo History", "Zachowuj historię cofania"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "Tryb ograniczony jest włączony, więc wtyczki społeczności nie są uruchamiane. Wyłącz go na górze tej strony, aby użyć tej.",
@@ -14,6 +15,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     (
         "Turn on Restricted mode to use the app without community plugins.",
         "Włącz tryb ograniczony, aby używać aplikacji bez wtyczek społeczności.",
+    ),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "Cofanie działa także po zamknięciu i ponownym otwarciu pracy. Gdy wyłączone, kroki są usuwane przy następnym zapisie.",
     ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

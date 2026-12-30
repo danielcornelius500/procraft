@@ -1,5 +1,6 @@
 pub(super) const MESSAGES: &super::Messages = &[
     ("Community plugins are off. Turn off Restricted mode to use them.", "ปลั๊กอินจากชุมชนปิดอยู่ ปิดโหมดจำกัดเพื่อใช้ปลั๊กอินเหล่านี้"),
+    ("Keep Undo History", "เก็บประวัติการเลิกทำ"),
     (
         "Restricted mode is on, so community plugins don't run. Turn it off at the top of this page to use this one.",
         "โหมดจำกัดเปิดอยู่ ปลั๊กอินจากชุมชนจึงไม่ทำงาน ปิดโหมดนี้ที่ด้านบนของหน้านี้เพื่อใช้ปลั๊กอินนี้",
@@ -10,6 +11,10 @@ pub(super) const MESSAGES: &super::Messages = &[
     ),
     ("Same for all tools", "เหมือนกันทุกเครื่องมือ"),
     ("Turn on Restricted mode to use the app without community plugins.", "เปิดโหมดจำกัดเพื่อใช้แอปโดยไม่มีปลั๊กอินจากชุมชน"),
+    (
+        "Undo goes on working after an artwork is closed and opened again. Off, its steps are left out the next time it is saved.",
+        "ยังเลิกทำได้หลังจากปิดและเปิดงานอีกครั้ง หากปิดไว้ ขั้นตอนจะถูกลบในการบันทึกครั้งถัดไป",
+    ),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",
         "\n\nลองใช้ระบบกราฟิกทุกแบบแล้ว ลองอัปเดตไดรเวอร์กราฟิก",
