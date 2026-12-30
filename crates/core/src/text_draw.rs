@@ -1677,7 +1677,7 @@ fn chosen_text(info: TextInfo, start: u32, end: u32, ring: u32, rule: ChosenRing
     if Bend::of(&info, &laid).is_some() {
         drop(guard);
         let reach = text_reach(&info);
-        if i64::from(reach.width()) * i64::from(reach.height()) > CHOSEN_MOST {
+        if reach.is_empty() || i64::from(reach.width()) * i64::from(reach.height()) > CHOSEN_MOST {
             return None;
         }
         let ringed = draw_bent(&info, Affine::IDENTITY, reach, chosen, Some((ring, rule)));

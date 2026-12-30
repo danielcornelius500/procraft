@@ -97,6 +97,8 @@ pub struct Prefs {
     pub keep_off_canvas: bool,
     /// Undo goes on once an artwork is opened again.
     pub keep_history: bool,
+    /// How many artworks the gallery shows side by side; 0 as many as suit the window.
+    pub gallery_columns: u32,
     pub speed_distance: f32,
     pub colour_names: bool,
     /// A floating bar of undo, redo, zoom, move and fit for one finger; a tap landing where the
@@ -159,6 +161,7 @@ impl Default for Prefs {
             simplified_undos: true,
             keep_off_canvas: false,
             keep_history: true,
+            gallery_columns: 0,
             speed_distance: 1.0,
             colour_names: false,
             touch_companion: false,
@@ -333,6 +336,7 @@ impl Prefs {
                 "no_time_lapse" => p.no_time_lapse = on,
                 "simplified_undos" => p.simplified_undos = on,
                 "keep_history" => p.keep_history = on,
+                "gallery_columns" => p.gallery_columns = value.parse().unwrap_or(0),
                 "keep_off_canvas" => p.keep_off_canvas = on,
                 "speed_distance" => p.speed_distance = number.map_or(1.0, |v| v.clamp(0.25, 1.0)),
                 "color_names" => p.colour_names = on,
@@ -419,6 +423,7 @@ impl Prefs {
             format!("no_time_lapse {}", self.no_time_lapse),
             format!("simplified_undos {}", self.simplified_undos),
             format!("keep_history {}", self.keep_history),
+            format!("gallery_columns {}", self.gallery_columns),
             format!("keep_off_canvas {}", self.keep_off_canvas),
             format!("speed_distance {}", self.speed_distance),
             format!("color_names {}", self.colour_names),

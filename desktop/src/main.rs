@@ -1416,7 +1416,13 @@ impl App {
             }
             // the New canvas list offers the kinds of artwork the plugins on make
             gallery.kinds = interface.plugins().kinds();
+            gallery.columns = interface.prefs.gallery_columns;
             asked = gallery.show(ui.ctx(), &mut interface.look, &interface.colours);
+            // (kept once a drag of its slider ends)
+            if gallery.columns != interface.prefs.gallery_columns {
+                interface.prefs.gallery_columns = gallery.columns;
+                interface.prefs.keep();
+            }
             // layers held out of an artwork: held a moment over another, it opens; let go here,
             // they go nowhere
             if let Some(held) = interface.held.as_mut() {

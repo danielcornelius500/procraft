@@ -286,7 +286,7 @@ pub struct Interface {
     brushes_were_open: bool,
     /// The Prefs tab's settings (kept between runs), whether the side bar shows, and the licences
     /// while they show.
-    prefs: crate::prefs::Prefs,
+    pub(crate) prefs: crate::prefs::Prefs,
     side_bar_shown: bool,
     licences: bool,
     /// The keyboard shortcuts' list, from Help or while Ctrl (⌘) is held.
@@ -6203,6 +6203,42 @@ mod tests {
         (plugins, dir)
     }
 
+    /// A pen lifted (its pointer gone with it in the same frame) lets go of what it held: shapes,
+    /// gradients and arrays are set out, changed and painted with it as with the mouse.
+    #[test]
+    fn a_pen_sets_out_shapes_gradients_and_arrays() {
+        use crate::draw_tool::Tool;
+        let Some(mut w) = Window::open_canvas(vec2(1000.0, 750.0), (1000, 750), Default::default()) else { return };
+        let layers = |w: &Window| w.session.layers().len();
+        let begin = |w: &mut Window, tool: Tool| {
+            let (ctx, session) = (w.ctx.clone(), Arc::clone(&w.session));
+            w.ui.begin_drawing(&ctx, &session, tool);
+            w.frame();
+        };
+        let start = layers(&w);
+        begin(&mut w, Tool::Shapes);
+        w.pen_stroke(pos2(300.0, 200.0), pos2(400.0, 300.0), 8);
+        assert!(w.ui.draw_tool.idle(), "let go of");
+        // a second one begun elsewhere paints the first, and stands where it was drawn
+        w.pen_stroke(pos2(600.0, 200.0), pos2(700.0, 300.0), 8);
+        assert_eq!(layers(&w), start + 1);
+        assert!(w.ui.draw_tool.idle() && w.ui.draw_tool.pending());
+        let done = pos2(1000.0 - 42.0, 42.0);
+        w.pen_tap(done);
+        assert!(!w.ui.draw_tool.open && layers(&w) == start + 2);
+        begin(&mut w, Tool::Array);
+        w.pen_stroke(pos2(500.0, 400.0), pos2(420.0, 420.0), 8);
+        assert!(w.ui.draw_tool.idle());
+        w.pen_tap(done);
+        assert!(!w.ui.draw_tool.open);
+        let one = w.painted();
+        begin(&mut w, Tool::Gradient);
+        w.pen_stroke(pos2(300.0, 200.0), pos2(600.0, 400.0), 8);
+        assert!(w.ui.draw_tool.idle() && w.ui.draw_tool.pending());
+        w.pen_tap(done);
+        assert!(w.painted() > one * 4, "the whole layer filled");
+    }
+
     /// Collapse to edge: the side bar's collapse button slides it into its side (0.2 seconds), giving
     /// its room back, and a tap on the tab left there brings it back out; neither press paints.
     #[test]
@@ -6542,6 +6578,7 @@ mod tests {
             y,
             width: 0.0,
             runs: Vec::new(),
+            curve: 0.0,
         };
         // two text layers, the upper one current
         let open = || -> Option<(Window, u64, u64)> {

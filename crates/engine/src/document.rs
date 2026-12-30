@@ -428,7 +428,8 @@ impl LayerText {
         self.leading = within(self.leading, text_offset_most(self.size));
         self.baseline = within(self.baseline, text_offset_most(self.size));
         self.opacity = if self.opacity.is_finite() { self.opacity.clamp(0.0, 1.0) } else { 1.0 };
-        self.curve = within(self.curve, 1.0);
+        // (hardly bent, it is straight)
+        self.curve = Some(within(self.curve, 1.0)).filter(|c| c.abs() >= 0.001).unwrap_or(0.0);
         self.color = self.color.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
         self.origin = self.origin.map(|c| if c.is_finite() { c.clamp(-1.0e6, 1.0e6) } else { 0.0 });
         self.width = if self.width.is_finite() { self.width.clamp(0.0, 1.0e6) } else { 0.0 };

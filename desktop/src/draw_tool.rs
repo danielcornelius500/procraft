@@ -272,6 +272,8 @@ pub struct DrawTool {
     array: ArrayTool,
     // the interface
     hold: Option<Hold>,
+    /// Where the pointer was last.
+    last: Option<Pos2>,
     popup: Option<Popup>,
     picking: Option<(Picks, CompactColours)>,
     size: Point,
@@ -304,6 +306,7 @@ impl Default for DrawTool {
             own_layer: false,
             array: ArrayTool::default(),
             hold: None,
+            last: None,
             popup: None,
             picking: None,
             size: Point::new(1.0, 1.0),
@@ -440,6 +443,12 @@ impl DrawTool {
     /// A shape or a gradient's line is on the canvas.
     fn set_out(&self) -> bool {
         self.figure.is_some() || self.line.is_some()
+    }
+
+    /// Nothing on the canvas is held.
+    #[cfg(test)]
+    pub fn idle(&self) -> bool {
+        self.hold.is_none()
     }
 
     fn new_layer(&self) -> bool {
@@ -610,7 +619,10 @@ impl DrawTool {
                     p.middle_down() || p.secondary_down(),
                 )
             });
-            let at = ui.input(|i| i.pointer.latest_pos());
+            // (a pen or a finger lifted takes its pointer with it, in the same frame: what it held is
+            // let go of where it last was)
+            let at = ui.input(|i| i.pointer.latest_pos()).or(self.last.filter(|_| self.hold.is_some()));
+            self.last = at;
             let Some(at) = at else { return };
             let p = view.back(at);
             if self.hold.is_none() {

@@ -32082,7 +32082,7 @@ fn a_seamless_tile_s_strokes_come_in_at_the_other_side() {
     stroke((-60.0, 40.0), (-30.0, 40.0));
     assert!(red(80, 40) && !red(20, 40));
     s.undo();
-    stroke((128.0, 100.0), (128.0, 128.0));
+    stroke((128.0, 100.0), (128.0, 156.0));
     assert!(red(1, 126) && red(126, 1) && red(1, 1) && red(126, 126), "a corner");
     s.set_seamless(false);
 }
@@ -32096,11 +32096,12 @@ fn linked_layers_are_painted_together_wherever_each_was_moved() {
     let Ok(gpu) = Gpu::headless() else { return };
     let s = session_on(gpu, 128, 128);
     no_streamline(&s);
-    s.set_brush_size(0.1);
+    s.set_brush_size(0.2);
     s.set_color(1.0, 0.0, 0.0);
     let dab = |x: f32, y: f32| {
-        s.stroke_begin(PointerKind::Stylus, vec![sample(x, y, 0.0)]);
-        s.stroke_end(vec![sample(x + 1.0, y, 20.0)]);
+        s.stroke_begin(PointerKind::Stylus, vec![sample(x - 6.0, y, 0.0)]);
+        s.stroke_add((1..12).map(|k| sample(x - 6.0 + k as f32, y, f64::from(k) * 10.0)).collect());
+        s.stroke_end(vec![sample(x + 6.0, y, 120.0)]);
         s.sync_linked();
     };
     let on = |id: u64, x: usize, y: usize| {
@@ -32148,10 +32149,11 @@ fn an_array_is_painted_as_one_step() {
     let Ok(gpu) = Gpu::headless() else { return };
     let s = session_on(gpu, 128, 128);
     no_streamline(&s);
-    s.set_brush_size(0.1);
+    s.set_brush_size(0.2);
     assert!(s.array_of().is_none(), "nothing painted");
-    s.stroke_begin(PointerKind::Stylus, vec![sample(20.0, 20.0, 0.0)]);
-    s.stroke_end(vec![sample(21.0, 20.0, 20.0)]);
+    s.stroke_begin(PointerKind::Stylus, vec![sample(14.0, 20.0, 0.0)]);
+    s.stroke_add((1..12).map(|k| sample(14.0 + k as f32, 20.0, f64::from(k) * 10.0)).collect());
+    s.stroke_end(vec![sample(26.0, 20.0, 120.0)]);
     let id = s.layers().iter().find(|l| l.current).unwrap().id;
     let of = s.array_of().unwrap();
     let step = Vec2::new(30.0, 0.0);
@@ -32185,4 +32187,27 @@ fn an_array_is_painted_as_one_step() {
     assert_eq!(s.layers().len(), layers + 2);
     s.undo();
     assert_eq!(s.layers().len(), layers);
+}
+
+/// Saved as WebP, a picture opens again the same to the pixel, its clear parts clear.
+#[test]
+fn a_webp_opens_again_as_it_was_saved() {
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 48, 32);
+    s.set_background_visible(false);
+    let mut rgba = Vec::new();
+    for i in 0..48u32 * 48 {
+        let a = if i % 5 == 0 { 0 } else { 255 };
+        rgba.extend([(i % 256) as u8 & a, (i / 9 % 256) as u8 & a, 40 & a, a]);
+    }
+    s.paste(crate::ThumbnailImage { width: 48, height: 48, rgba }).unwrap();
+    let (webp, png) = (std::env::temp_dir().join("procraft-test.webp"), std::env::temp_dir().join("procraft-test.png"));
+    s.export_webp(webp.to_string_lossy().into_owned()).unwrap();
+    s.export_png(png.to_string_lossy().into_owned()).unwrap();
+    let read = |p: &std::path::Path| image::load_from_memory(&std::fs::read(p).unwrap()).unwrap().to_rgba8();
+    let (a, b) = (read(&webp), read(&png));
+    assert_eq!(a.dimensions(), b.dimensions());
+    let seen = |i: &image::RgbaImage| i.pixels().map(|p| if p[3] == 0 { [0; 4] } else { p.0 }).collect::<Vec<_>>();
+    assert_eq!(seen(&a), seen(&b));
+    assert!(a.pixels().any(|p| p[3] == 0) && a.pixels().any(|p| p[3] == 255));
 }
