@@ -1276,7 +1276,7 @@ impl State {
             seen_at: self.view.map_or(1.0, |v| v.zoom()) / self.display_scale,
             whole_pixels,
             alpha_lock: self.doc.layer(layer).is_some_and(|l| l.alpha_lock),
-            input: self.input.clone(),
+            input: self.stroke_input(tool),
             symmetry: Symmetry::of(&self.doc.stroke_guide()),
             batches: Vec::new(),
             started: 0.0,

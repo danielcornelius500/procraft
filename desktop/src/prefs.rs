@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use procraft_core::{CanvasSession, Plugins};
+use procraft_core::{CanvasSession, Plugins, ToolKind};
 
 /// When the brush cursor shows: while the pointer hovers, while painting, or both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,13 +60,13 @@ pub struct Prefs {
     pub rapid_undo_delay: f32,
     /// How strongly what isn't selected is banded, 0..1.
     pub selection_visibility: f32,
-    /// The app's own smoothing for every stroke, each 0..1, and its pressure curve.
-    pub stabilization: f32,
-    pub motion_filtering: f32,
-    pub motion_expression: f32,
-    pub pressure_smoothing: f32,
-    pub tip_attached: bool,
-    pub curve: Vec<[f32; 2]>,
+    /// The app's own smoothing and pressure: every stroke's, or painting's alone while
+    /// `smoothing_per_tool`.
+    pub smoothing: Smoothing,
+    /// Painting, smudging and erasing each have their own.
+    pub smoothing_per_tool: bool,
+    /// Smudging's and erasing's: none until they are first told apart, then as last set.
+    pub own_smoothing: Option<[Smoothing; 2]>,
     /// The Actions panel's tab open.
     pub actions_tab: usize,
     /// The Layers panel's and the brush library's windows as last left, while a plugin let them
@@ -140,12 +140,9 @@ impl Default for Prefs {
             colour_model: procraft_core::ColourModel::Hsb,
             rapid_undo_delay: 0.65,
             selection_visibility: 0.25,
-            stabilization: 0.0,
-            motion_filtering: 0.0,
-            motion_expression: 0.0,
-            pressure_smoothing: 0.0,
-            tip_attached: true,
-            curve: straight(),
+            smoothing: Smoothing::default(),
+            smoothing_per_tool: false,
+            own_smoothing: None,
             actions_tab: 0,
             floating: [None, None],
             panel_layout: None,
@@ -206,6 +203,89 @@ pub fn straight() -> Vec<[f32; 2]> {
     vec![[0.0, 0.0], [1.0, 1.0]]
 }
 
+/// The tools with smoothing and pressure of their own to set, as Pressure and Smoothing names them.
+pub const SMOOTHED: [&str; 3] =
+    [procraft_core::message!("Paint"), procraft_core::message!("Smudge"), procraft_core::message!("Erase")];
+
+/// What the kept lines of smudging's and erasing's own begin with.
+const OWN_SMOOTHING: [&str; 2] = ["smudge_", "erase_"];
+
+/// The app's own smoothing for strokes, each 0..1, and their pressure curve.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Smoothing {
+    pub stabilization: f32,
+    pub motion_filtering: f32,
+    pub motion_expression: f32,
+    pub pressure_smoothing: f32,
+    pub tip_attached: bool,
+    pub curve: Vec<[f32; 2]>,
+}
+
+impl Default for Smoothing {
+    fn default() -> Smoothing {
+        Smoothing {
+            stabilization: 0.0,
+            motion_filtering: 0.0,
+            motion_expression: 0.0,
+            pressure_smoothing: 0.0,
+            tip_attached: true,
+            curve: straight(),
+        }
+    }
+}
+
+impl Smoothing {
+    /// As they start (Tip Attachment stays as it is).
+    pub fn reset(&mut self) {
+        *self = Smoothing { tip_attached: self.tip_attached, ..Smoothing::default() };
+    }
+
+    /// As the settings keep them, a name and its value each, the names after `tool`.
+    fn lines(&self, tool: &str) -> Vec<String> {
+        let curve: Vec<String> = self.curve.iter().map(|[x, y]| format!("{x},{y}")).collect();
+        vec![
+            format!("{tool}stabilization {}", self.stabilization),
+            format!("{tool}motion_filtering {}", self.motion_filtering),
+            format!("{tool}motion_expression {}", self.motion_expression),
+            format!("{tool}pressure_smoothing {}", self.pressure_smoothing),
+            format!("{tool}tip_attached {}", self.tip_attached),
+            format!("{tool}curve {}", curve.join(",")),
+        ]
+    }
+
+    /// Reads the kept setting `name`: whether it is one of these.
+    fn read(&mut self, name: &str, value: &str) -> bool {
+        let unit = value.parse::<f32>().ok().filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(0.0, 1.0));
+        match name {
+            "stabilization" => self.stabilization = unit,
+            "motion_filtering" => self.motion_filtering = unit,
+            "motion_expression" => self.motion_expression = unit,
+            "pressure_smoothing" => self.pressure_smoothing = unit,
+            "tip_attached" => self.tip_attached = value == "true",
+            "curve" => {
+                let numbers: Vec<f32> = value.split(',').filter_map(|v| v.parse().ok()).collect();
+                let points: Vec<[f32; 2]> = numbers.as_chunks::<2>().0.to_vec();
+                if points.len() >= 2 {
+                    self.curve = points;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn stroke_input(&self) -> procraft_core::StrokeInput {
+        procraft_core::StrokeInput {
+            stabilization: self.stabilization,
+            motion_filtering: self.motion_filtering,
+            motion_expression: self.motion_expression,
+            pressure_smoothing: self.pressure_smoothing,
+            tip_attached: self.tip_attached,
+            curve: self.curve.iter().flatten().copied().collect(),
+        }
+    }
+}
+
 const SHOWS: [CursorShows; 3] = [CursorShows::Hovering, CursorShows::Painting, CursorShows::Both];
 const STYLES: [CursorStyle; 3] = [CursorStyle::Contrast, CursorStyle::Colour, CursorStyle::Brush];
 
@@ -242,11 +322,7 @@ impl Prefs {
                     }
                 }
                 "selection_visibility" => p.selection_visibility = unit.unwrap_or(p.selection_visibility),
-                "stabilization" => p.stabilization = unit.unwrap_or(0.0),
-                "motion_filtering" => p.motion_filtering = unit.unwrap_or(0.0),
-                "motion_expression" => p.motion_expression = unit.unwrap_or(0.0),
-                "pressure_smoothing" => p.pressure_smoothing = unit.unwrap_or(0.0),
-                "tip_attached" => p.tip_attached = on,
+                "smoothing_per_tool" => p.smoothing_per_tool = on,
                 "pad_3d" => p.pad_3d = on,
                 "project_canvas" => p.project_canvas = on,
                 "orientation_memory" => p.orientation_memory = on,
@@ -288,13 +364,7 @@ impl Prefs {
                         *slot = procraft_core::floating_read(value.to_owned());
                     }
                 }
-                "curve" => {
-                    let numbers: Vec<f32> = value.split(',').filter_map(|v| v.parse().ok()).collect();
-                    let points: Vec<[f32; 2]> = numbers.as_chunks::<2>().0.to_vec();
-                    if points.len() >= 2 {
-                        p.curve = points;
-                    }
-                }
+                _ if p.read_smoothing(name, value) => {}
                 _ => p.plugins.read_kept(name.to_owned(), value.to_owned()),
             }
         }
@@ -323,7 +393,6 @@ impl Prefs {
 
     /// The settings that are a name and a value each, as [`Prefs::keep`] writes them.
     fn setting_lines(&self) -> Vec<String> {
-        let curve: Vec<String> = self.curve.iter().map(|[x, y]| format!("{x},{y}")).collect();
         let lines = [
             format!("light_interface {}", self.light_interface),
             format!("selection_x_ray {}", self.selection_x_ray),
@@ -337,12 +406,7 @@ impl Prefs {
             format!("colour_model {}", self.colour_model.key()),
             format!("rapid_undo_delay {}", self.rapid_undo_delay),
             format!("selection_visibility {}", self.selection_visibility),
-            format!("stabilization {}", self.stabilization),
-            format!("motion_filtering {}", self.motion_filtering),
-            format!("motion_expression {}", self.motion_expression),
-            format!("pressure_smoothing {}", self.pressure_smoothing),
-            format!("tip_attached {}", self.tip_attached),
-            format!("curve {}", curve.join(",")),
+            format!("smoothing_per_tool {}", self.smoothing_per_tool),
             format!("actions_tab {}", self.actions_tab),
             format!("pad_3d {}", self.pad_3d),
             format!("project_canvas {}", self.project_canvas),
@@ -365,7 +429,51 @@ impl Prefs {
                 procraft_core::pen_buttons_saved(self.pen_buttons.clone(), self.pen_button_plugins.clone())
             ),
         ];
-        lines.into()
+        let own = self.own_smoothing.iter().flatten().zip(OWN_SMOOTHING);
+        let smoothing = self.smoothing.lines("").into_iter().chain(own.flat_map(|(s, tool)| s.lines(tool)));
+        lines.into_iter().chain(smoothing).collect()
+    }
+
+    /// Reads a kept line of [`Smoothing::lines`], any tool's: whether it was one.
+    fn read_smoothing(&mut self, name: &str, value: &str) -> bool {
+        if self.smoothing.read(name, value) {
+            return true;
+        }
+        let Some((tool, name)) = OWN_SMOOTHING.iter().enumerate().find_map(|(i, t)| Some((i, name.strip_prefix(t)?)))
+        else {
+            return false;
+        };
+        let mut read = Smoothing::default();
+        if !read.read(name, value) {
+            return false;
+        }
+        let own = self.own_smoothing.get_or_insert_with(Default::default);
+        own.get_mut(tool).is_some_and(|s| s.read(name, value))
+    }
+
+    /// The smoothing and pressure of the tool `at` ([`SMOOTHED`]), or every tool's while they are
+    /// the same.
+    pub fn smoothing_of(&mut self, at: usize) -> &mut Smoothing {
+        let own = self.own_smoothing.as_mut().filter(|_| self.smoothing_per_tool);
+        match (at.checked_sub(1), own) {
+            (Some(at), Some([smudge, erase])) => {
+                if at == 0 {
+                    smudge
+                } else {
+                    erase
+                }
+            }
+            _ => &mut self.smoothing,
+        }
+    }
+
+    /// Tells the tools' smoothing and pressure apart, or has them all go by painting's. Told apart
+    /// first, each starts as they all were; again, as it was left.
+    pub fn set_smoothing_per_tool(&mut self, on: bool) {
+        self.smoothing_per_tool = on;
+        if on && self.own_smoothing.is_none() {
+            self.own_smoothing = Some([self.smoothing.clone(), self.smoothing.clone()]);
+        }
     }
 
     pub fn keep(&self) {
@@ -406,13 +514,17 @@ impl Prefs {
         // the turn an artwork is kept at follows its canvas's (Canvas Orientation Memory), or stays
         session.set_orientation_memory(self.orientation_memory);
         session.set_input_settings(
-            self.stabilization,
-            self.motion_filtering,
-            self.motion_expression,
-            self.pressure_smoothing,
-            self.tip_attached,
-            self.curve.iter().flatten().copied().collect(),
+            self.smoothing.stabilization,
+            self.smoothing.motion_filtering,
+            self.smoothing.motion_expression,
+            self.smoothing.pressure_smoothing,
+            self.smoothing.tip_attached,
+            self.smoothing.curve.iter().flatten().copied().collect(),
         );
+        for (i, tool) in [ToolKind::Smudge, ToolKind::Erase].into_iter().enumerate() {
+            let own = self.own_smoothing.as_ref().filter(|_| self.smoothing_per_tool).and_then(|own| own.get(i));
+            session.set_tool_input_settings(tool, own.map(Smoothing::stroke_input));
+        }
     }
 
     /// The gesture settings as the canvas's touches take them, with the pen's buttons as Pen
@@ -443,15 +555,6 @@ impl Prefs {
             } else {
                 self.cursor_shows != CursorShows::Hovering
             }
-    }
-
-    /// Pressure and Smoothing as they start.
-    pub fn reset_input(&mut self) {
-        self.stabilization = 0.0;
-        self.motion_filtering = 0.0;
-        self.motion_expression = 0.0;
-        self.pressure_smoothing = 0.0;
-        self.curve = straight();
     }
 }
 
@@ -508,6 +611,50 @@ mod tests {
         assert_eq!(language_in("light_interface true\nlanguage zh-Hant\n"), Some("zh-Hant".to_owned()));
         assert_eq!(language_in("language \n"), None);
         assert_eq!(language_in("language ../../etc\n"), None);
+    }
+
+    /// Every tool goes by the same smoothing and pressure until they are told apart: each then
+    /// starts as they were, is set alone, and is kept and read back; the same again, all go by
+    /// painting's, and told apart once more each is as it was left. Settings kept before there
+    /// were any apart read as every tool's.
+    #[test]
+    fn each_tool_s_smoothing_is_its_own_once_told_apart_and_kept() {
+        let read = |text: &str| {
+            let mut p = Prefs::default();
+            for (name, value) in text.lines().filter_map(|line| line.split_once(' ')) {
+                match name {
+                    "smoothing_per_tool" => p.smoothing_per_tool = value == "true",
+                    _ => {
+                        p.read_smoothing(name, value);
+                    }
+                }
+            }
+            p
+        };
+        let mut p = read("stabilization 0.173\nmotion_filtering 0.18\ntip_attached true\ncurve 0,0,0.5,0.7,1,1\n");
+        assert!(!p.smoothing_per_tool);
+        let all = p.smoothing.clone();
+        assert_eq!((all.stabilization, all.motion_filtering, all.curve.len()), (0.173, 0.18, 3));
+        for at in 0..3 {
+            assert_eq!(*p.smoothing_of(at), all);
+        }
+        p.set_smoothing_per_tool(true);
+        for at in 0..3 {
+            assert_eq!(*p.smoothing_of(at), all, "tool {at} starts as they all were");
+        }
+        p.smoothing_of(1).stabilization = 0.0;
+        p.smoothing_of(2).tip_attached = false;
+        assert_eq!(p.smoothing_of(0).stabilization, 0.173);
+        assert_eq!(p.smoothing_of(2).stabilization, 0.173);
+        let mut back = read(&p.setting_lines().join("\n"));
+        assert!(back.smoothing_per_tool);
+        for at in 0..3 {
+            assert_eq!(back.smoothing_of(at), p.smoothing_of(at), "tool {at} read back");
+        }
+        p.set_smoothing_per_tool(false);
+        assert_eq!(*p.smoothing_of(1), all);
+        p.set_smoothing_per_tool(true);
+        assert_eq!(p.smoothing_of(1).stabilization, 0.0, "as it was left");
     }
 
     #[test]

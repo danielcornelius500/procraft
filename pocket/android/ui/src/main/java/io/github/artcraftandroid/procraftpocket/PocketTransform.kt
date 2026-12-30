@@ -82,8 +82,6 @@ fun meshTethers(mesh: List<Float>, m: List<Float>): List<Pair<Offset, Offset>> {
 }
 
 // the box's colours, as the tablet draws them (its nodes and dashes are drawn by the same code)
-private val RotateGreen = Color(0xFF00E607)
-private val RotateLine = Color(0xFF00E400)
 private val TurnOrange = Color(0xFFFEB800)
 private val TurnLine = Color(0xFFFEBF00)
 private val MeshLine = Color(0xFF8B8B8B)
@@ -123,8 +121,8 @@ fun TransformOverlay(vm: PocketViewModel) {
         }
     }
     val held = vm.transformHeld
-    val around = if (shown.warp) null else screenBox(box.corners, box.pivot, box.pivotMoved, m, density)
-    // the rotate and box-turning nodes follow the touch while held
+    val around = if (shown.warp) null else screenBox(box.corners, box.pivot, box.pinned, m, density)
+    // the box-turning node follows the touch while held
     fun placed(handle: TransformHandle, rest: Offset): Offset = when {
         held?.first == handle -> held.second
         letGo?.first == handle -> lerp(letGo.second, rest, back.value)
@@ -174,13 +172,10 @@ fun TransformOverlay(vm: PocketViewModel) {
         drawPath(edge, DashGap, style = Stroke(width, pathEffect = PathEffect.dashPathEffect(floatArrayOf(dash, dash), dash)))
         drawPath(edge, Dash, style = Stroke(width, pathEffect = PathEffect.dashPathEffect(floatArrayOf(dash, dash), 0f)))
         val edges = shown.nodes.filter { it.first is TransformHandle.Edge }.map { it.second }
-        if (around != null && around.rotate.size >= 2 && around.turn.size >= 2 && around.up.size >= 2 && edges.size == 4) {
-            val rotate = placed(TransformHandle.Rotate, Offset(around.rotate[0], around.rotate[1]))
+        if (around != null && around.turn.size >= 2 && around.up.size >= 2 && edges.size == 4) {
             val turn = placed(TransformHandle.TurnBox, Offset(around.turn[0], around.turn[1]))
-            drawLine(RotateLine, edges[0], rotate, width)
             drawLine(TurnLine, edges[2], turn, width)
             for ((handle, p) in shown.nodes) node(p, NodeBlue, scale(handle))
-            node(rotate, RotateGreen, scale(TransformHandle.Rotate))
             // the box-turning node is a square, turned with the box
             val k = scale(TransformHandle.TurnBox)
             rotateRad(atan2(around.up[0], -around.up[1]), turn) {

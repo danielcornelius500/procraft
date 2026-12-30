@@ -34,6 +34,12 @@ const SIZE: Themed = Themed(0xFF666666, 0xFF6A6A6A);
 const CAPSULE: Themed = Themed(0xFF1C1C1C, 0xF0F7F7F7);
 const CAPSULE_EDGE: Themed = Themed(0xFF393939, 0x0F000000);
 const HEADER: f32 = 55.0;
+/// The search: how tall it is, how wide at most and at least in the title row, and the gap over it
+/// and under it on a row of its own.
+const SEARCH_HEIGHT: f32 = 37.0;
+const SEARCH_WIDTH: f32 = 300.0;
+const SEARCH_LEAST: f32 = 150.0;
+const SEARCH_GAP: f32 = 6.0;
 /// The New canvas list: light, hanging from +.
 const NEW_WIDTH: f32 = 347.0;
 const LIGHT_PANEL: u32 = 0xFFD5D5D5;
@@ -233,7 +239,14 @@ pub struct Gallery {
     pub store: Arc<ArtworkStore>,
     /// What a plugin brings in from its folder as the gallery opens, brought on a thread of its own.
     bringing: Option<std::thread::JoinHandle<procraft_core::FolderBroughtIn>>,
+    /// What shows: `listed`, or while a search is typed what it finds.
     entries: Vec<GalleryEntry>,
+    /// What is in the gallery (or the stack open).
+    listed: Vec<GalleryEntry>,
+    /// What is typed in the search, looked for in the artworks' and stacks' names.
+    query: String,
+    /// How far across the title goes, as last laid out.
+    title_end: f32,
     /// The stack open: its folder and name.
     stack: Option<(String, String)>,
     /// Each artwork's thumbnail (by folder), and when the artwork was changed when it was read.
@@ -439,6 +452,9 @@ impl Gallery {
             store,
             bringing: None,
             entries: Vec::new(),
+            listed: Vec::new(),
+            query: String::new(),
+            title_end: 0.0,
             stack: None,
             thumbs: HashMap::new(),
             reading: Default::default(),
@@ -545,12 +561,29 @@ impl Gallery {
 
     /// Reads what is in the gallery (or the stack open) again.
     pub fn refresh(&mut self) {
-        self.entries = self.store.list(self.stack.as_ref().map(|s| s.0.clone()));
+        self.listed = self.store.list(self.stack.as_ref().map(|s| s.0.clone()));
         // the stack open is gone (its last artwork taken out): back to the gallery
-        if self.stack.is_some() && self.entries.is_empty() {
+        if self.stack.is_some() && self.listed.is_empty() {
             self.stack = None;
-            self.entries = self.store.list(None);
+            self.listed = self.store.list(None);
         }
+        self.find();
+    }
+
+    /// Whether a search is typed: only what it finds shows.
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// Shows what the search finds of what is listed, all of it with nothing typed.
+    fn find(&mut self) {
+        self.entries = if self.searching() { found(&self.listed, &self.query) } else { self.listed.clone() };
+    }
+
+    /// The search emptied: everything shows again.
+    fn stop_searching(&mut self) {
+        self.query.clear();
+        self.find();
     }
 
     /// Keeps the canvas sizes, with what another window changed in them.
@@ -635,18 +668,16 @@ impl Gallery {
                 ui.allocate_rect(screen, Sense::hover());
                 ui.painter().rect_filled(screen, 0, argb(BACKGROUND));
                 let tapped = self.header(ui, look, screen);
-                let grid = Rect::from_min_max(pos2(screen.left(), screen.top() + HEADER), screen.max);
+                let search = self.search_place(screen);
+                self.search_field(ui, search);
+                // (in a row of its own, the artworks start under it)
+                let under = (search.top() >= screen.top() + HEADER).then_some(search.bottom() + SEARCH_GAP);
+                let top = under.unwrap_or(screen.top() + HEADER);
+                let grid = Rect::from_min_max(pos2(screen.left(), top), screen.max);
                 let asked = if self.entries.is_empty() {
+                    let said = if self.searching() { tr("No results") } else { tr("Tap + to start a new canvas") };
                     let at = grid.center();
-                    text(
-                        ui.painter(),
-                        at,
-                        Align2::CENTER_CENTER,
-                        tr("Tap + to start a new canvas"),
-                        17.0,
-                        Weight::Regular,
-                        argb(TEXT),
-                    );
+                    text(ui.painter(), at, Align2::CENTER_CENTER, said, 17.0, Weight::Regular, argb(TEXT));
                     tapped
                 } else {
                     // a stack just left: the gallery grows back into place under its artworks
@@ -773,6 +804,18 @@ impl Gallery {
         if let Some(artwork) = self.dragged_out.take() {
             asked = Some(Asked::DragOut(artwork));
         }
+        // a new artwork shows whatever was searched for before it
+        if let Some(
+            Asked::New(..)
+            | Asked::ScreenSize(_)
+            | Asked::PluginKind(..)
+            | Asked::Clipboard(..)
+            | Asked::Import(_)
+            | Asked::Photo(_),
+        ) = asked
+        {
+            self.stop_searching();
+        }
         asked
     }
 
@@ -785,7 +828,19 @@ impl Gallery {
 
     /// [`Self::pick`] of the folders `picked`.
     fn pick_of(&self, picked: Vec<String>) -> GalleryPick {
-        gallery_pick_ending(self.entries.clone(), picked, self.stack.is_some(), tr(crate::trash::DELETED_GO))
+        // a search may find an artwork and the stack it is in: both picked, it goes with its stack
+        let within = |dir: &String| {
+            self.entries.iter().any(|e| match e {
+                GalleryEntry::Stack { dir: stack, artworks, .. } => {
+                    picked.contains(stack) && artworks.iter().any(|a| a.dir == *dir)
+                }
+                GalleryEntry::Artwork { .. } => false,
+            })
+        };
+        let alone = picked.iter().filter(|dir| !within(dir)).cloned().collect();
+        // (what a search finds is from anywhere: none of it is stacked)
+        let in_stack = self.stack.is_some() || self.searching();
+        gallery_pick_ending(self.entries.clone(), alone, in_stack, tr(crate::trash::DELETED_GO))
     }
 
     /// Selecting, a tap on the artwork or stack in `dir` picks it, or lets it go.
@@ -873,8 +928,83 @@ impl Gallery {
             screen.width() > screen.height(),
             self.stack.is_some(),
         );
+        self.title_end = title_x + (own.x * fit.title_scale).min(fit.title_room);
         self.header_fit = Some(fit.clone());
         fit
+    }
+
+    /// Where the search is: in the title row, as near the middle as the title and the buttons leave
+    /// it, or on a row of its own under them where they leave too little.
+    fn search_place(&self, screen: Rect) -> Rect {
+        let from = self.title_end + 24.0;
+        let to = self.header_fit.as_ref().map_or(0.0, |fit| fit.capsule_left - 16.0);
+        let top = screen.top() + 10.0 + (45.0 - SEARCH_HEIGHT) / 2.0;
+        if to - from < SEARCH_LEAST {
+            let row = pos2(screen.left() + 20.0, screen.top() + HEADER + SEARCH_GAP);
+            return Rect::from_min_size(row, vec2(screen.width() - 40.0, SEARCH_HEIGHT));
+        }
+        let width = (to - from).min(SEARCH_WIDTH);
+        let left = ((screen.width() - width) / 2.0).clamp(from, to - width);
+        Rect::from_min_size(pos2(screen.left() + left, top), vec2(width, SEARCH_HEIGHT))
+    }
+
+    /// The search in `field`: a magnifier, what is typed (or "Search"), and once typed a button that
+    /// clears it, as Escape does. Ctrl F (or ⌘ F) goes to it.
+    fn search_field(&mut self, ui: &mut Ui, field: Rect) {
+        let id = Id::unique("gallery search");
+        let hint = argb(SIZE);
+        let painter = ui.painter().clone();
+        painter.rect_filled(field, SEARCH_HEIGHT / 2.0, argb(CAPSULE));
+        painter.rect_stroke(field, SEARCH_HEIGHT / 2.0, Stroke::new(1.0, argb(CAPSULE_EDGE)), egui::StrokeKind::Inside);
+        // a magnifier: a ring and its handle
+        let c = pos2(field.left() + 19.0, field.center().y - 1.5);
+        let d = 6.0 * std::f32::consts::FRAC_1_SQRT_2;
+        painter.circle_stroke(c, 6.0, Stroke::new(1.8, hint));
+        painter.line_segment([c + vec2(d, d), c + vec2(d + 4.5, d + 4.5)], Stroke::new(2.2, hint));
+        let clear = Rect::from_center_size(pos2(field.right() - 18.0, field.center().y), vec2(28.0, SEARCH_HEIGHT));
+        let words = Rect::from_min_max(pos2(field.left() + 36.0, field.top()), pos2(clear.left(), field.bottom()));
+        if self.query.is_empty() {
+            text(&painter, words.left_center(), Align2::LEFT_CENTER, tr("Search"), 16.0, Weight::Regular, hint);
+        }
+        // (a press anywhere on it, its magnifier too, goes to it)
+        let pressed = ui.interact(field, id.with("field"), Sense::click()).clicked();
+        let mut query = self.query.clone();
+        let edit = egui::TextEdit::singleline(&mut query)
+            .id(id)
+            .frame(egui::Frame::NONE)
+            .font(Weight::Regular.font(16.0))
+            .text_color(argb(TITLE))
+            .margin(vec2(0.0, 0.0))
+            .align(Align2::LEFT_CENTER)
+            .min_size(words.size())
+            .desired_width(words.width())
+            .char_limit(128)
+            .show(&mut ui.new_child(UiBuilder::new().max_rect(words)));
+        let find = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F);
+        if pressed || ui.input_mut(|i| i.consume_shortcut(&find)) {
+            edit.response.request_focus();
+        }
+        if edit.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            query.clear();
+        }
+        if !query.is_empty() {
+            // a filled circle with a cross through it
+            painter.circle_filled(clear.center(), 8.5, hint);
+            let k = 3.2;
+            for s in [1.0, -1.0] {
+                let (a, b) = (clear.center() + vec2(-k, -k * s), clear.center() + vec2(k, k * s));
+                painter.line_segment([a, b], Stroke::new(1.7, argb(CAPSULE)));
+            }
+            if ui.interact(clear, id.with("clear"), Sense::click()).clicked() {
+                query.clear();
+            }
+        }
+        if query != self.query {
+            self.query = query;
+            self.swiped = None;
+            self.find();
+            ui.ctx().request_repaint();
+        }
     }
 
     /// A capsule button's face in `button`: its name, or (More alone in the capsule) its glyph.
@@ -1509,9 +1639,11 @@ impl Gallery {
                     let response = ui.interact(cell, ui.scope_id().with(("gallery cell", i)), Sense::click_and_drag());
                     cells.push((i, cell));
                     // held still, it lifts; a lift let go where it was is no tap
+                    // (what a search finds is in no order of its own to be moved in)
                     if self.lifted.is_none()
                         && self.spreading.is_none()
                         && !self.selecting
+                        && !self.searching()
                         && response.is_pointer_button_down_on()
                         && !response.dragged()
                     {
@@ -1625,6 +1757,7 @@ impl Gallery {
                             } else if tapped {
                                 self.stack = Some((dir.clone(), name.clone()));
                                 self.opening_stack = Some((cell, Instant::now()));
+                                self.query.clear();
                                 into_stack = true;
                             }
                         }
@@ -1713,6 +1846,7 @@ impl Gallery {
             let cells = std::mem::take(&mut self.drawn_cells);
             self.leaving_stack = Some(LeavingStack { dir, name, cells, since: Instant::now() });
         }
+        self.query.clear();
         self.refresh();
     }
 
@@ -2890,6 +3024,32 @@ fn title_text(ui: &Ui, at: Pos2, align: Align2, name: &str, ink: Color32, fit: &
     rect
 }
 
+/// What of `listed` a search for `query` finds, in the order it is listed: the artworks, those in
+/// stacks too, and the stacks whose names hold every word of it, anywhere in them, capitals or not.
+fn found(listed: &[GalleryEntry], query: &str) -> Vec<GalleryEntry> {
+    let query = query.to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let holds = |name: &str| {
+        let name = name.to_lowercase();
+        words.iter().all(|word| name.contains(word))
+    };
+    let mut all = Vec::new();
+    for entry in listed {
+        match entry {
+            GalleryEntry::Artwork { artwork } if holds(&artwork.name) => all.push(entry.clone()),
+            GalleryEntry::Artwork { .. } => {}
+            GalleryEntry::Stack { name, artworks, .. } => {
+                if holds(name) {
+                    all.push(entry.clone());
+                }
+                let within = artworks.iter().filter(|a| holds(&a.name));
+                all.extend(within.map(|artwork| GalleryEntry::Artwork { artwork: artwork.clone() }));
+            }
+        }
+    }
+    all
+}
+
 /// An artwork's width over its height as the gallery shows it (on its side, the other way).
 fn shown_ratio(a: &GalleryArtwork) -> f32 {
     let upright = if a.width > 0 && a.height > 0 { a.width as f32 / a.height as f32 } else { 0.75 };
@@ -3056,6 +3216,83 @@ mod tests {
             size: vec2(1200.0, 900.0),
         };
         (shown, stack, root)
+    }
+
+    fn names(gallery: &Gallery) -> Vec<String> {
+        let name = |e: &GalleryEntry| match e {
+            GalleryEntry::Artwork { artwork } => artwork.name.clone(),
+            GalleryEntry::Stack { name, .. } => format!("[{name}]"),
+        };
+        gallery.entries.iter().map(name).collect()
+    }
+
+    /// Typed into the search, letters from anywhere in a name find the artworks and stacks that have
+    /// them, in a stack or not, capitals or not; emptied (its cross, or Escape) everything shows.
+    /// Found, an artwork can be picked and is lifted nowhere; its stack picked too, it goes once.
+    #[test]
+    fn the_search_finds_artworks_and_stacks_by_any_part_of_their_names() {
+        let (mut shown, stack, root) = with_a_stack("search");
+        let add = |name: &str| {
+            let dir = shown.gallery.store.new_folder(None);
+            let json = format!(r#"{{"name":"{name}","document":{{"width":64,"height":32}}}}"#);
+            std::fs::write(std::path::Path::new(&dir).join("artwork.json"), json).unwrap();
+            dir
+        };
+        let (sunset, _) = (add("Sunset over B"), add("Żółw 12"));
+        let pair: Vec<String> =
+            shown.gallery.store.list(Some(stack.clone())).iter().map(entry_dir).map(str::to_owned).collect();
+        shown.gallery.refresh();
+        assert_eq!(shown.gallery.entries.len(), 3);
+        for _ in 0..3 {
+            shown.page(Vec::new());
+        }
+        // a click on it, then typing
+        let field = shown.gallery.search_place(Rect::from_min_size(Pos2::ZERO, shown.size));
+        assert!(field.bottom() < HEADER, "in the title row: {field:?}");
+        let at = field.center();
+        shown.page(vec![Event::PointerMoved(at), Shown::button(at, true)]);
+        shown.page(vec![Shown::button(at, false)]);
+        shown.page(vec![Event::Text("b".into())]);
+        shown.page(Vec::new());
+        let mut now = names(&shown.gallery);
+        now.sort();
+        assert_eq!(now, ["B", "Sunset over B"], "one of them in the stack");
+        // held, it isn't lifted
+        let cell = shown.gallery.drawn_cells.first().map(|(_, cell)| cell.center()).unwrap();
+        shown.page(vec![Event::PointerMoved(cell), Shown::button(cell, true)]);
+        shown.wait_at(cell, HOLD_S + 0.3);
+        assert!(shown.gallery.lifted.is_none());
+        shown.page(vec![Shown::button(cell, false)]);
+        let mut find = |query: &str| {
+            shown.gallery.query = query.to_owned();
+            shown.gallery.find();
+            names(&shown.gallery)
+        };
+        assert_eq!(find("SET"), ["Sunset over B"]);
+        assert_eq!(find("  b  sun "), ["Sunset over B"], "its words in any order");
+        assert_eq!(find("żÓ"), ["Żółw 12"]);
+        assert_eq!(find("12"), ["Żółw 12"]);
+        assert!(find("nothing").is_empty());
+        assert_eq!(find("  ").len(), 3);
+        assert_eq!(find("a"), ["[Pair]", "A"]);
+        // both picked, the artwork goes with its stack; and nothing found is stacked
+        let pick = shown.gallery.pick_of(vec![stack.clone(), pair[0].clone()]);
+        assert_eq!(pick.dirs, [stack.clone()]);
+        assert!(!shown.gallery.pick_of(vec![sunset, pair[0].clone()]).can_stack);
+        // its cross
+        shown.page(Vec::new());
+        let cross = pos2(field.right() - 18.0, field.center().y);
+        shown.page(vec![Event::PointerMoved(cross), Shown::button(cross, true)]);
+        shown.page(vec![Shown::button(cross, false)]);
+        assert_eq!((shown.gallery.query.as_str(), shown.gallery.entries.len()), ("", 3));
+        // on a narrow window it has a row of its own, the artworks under it
+        shown.size = vec2(420.0, 900.0);
+        shown.page(Vec::new());
+        shown.page(Vec::new());
+        let field = shown.gallery.search_place(Rect::from_min_size(Pos2::ZERO, shown.size));
+        let first = shown.gallery.drawn_cells.first().map(|(_, cell)| cell.top()).unwrap();
+        assert!(field.top() >= HEADER && first >= field.bottom(), "{field:?}, the first at {first}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

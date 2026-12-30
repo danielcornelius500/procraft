@@ -35,6 +35,16 @@ pub(super) const MARKS_KEPT_MOST: u64 = MARKS_MOST_LOW;
 /// The bytes of the plots wet paint carries from one pass to the next (two, taking turns, at the
 /// start of the stroke's carry buffer; see `CARRIED` in the shader).
 const CARRIED_BYTES: u64 = 2 * (super::WET_PLOT_MOST as u64 * super::WET_PLOT_MOST as u64) * 16;
+/// The bytes a smudge's carry takes that a later stamp reads: the first of its buffer's three grids
+/// (the others are its blur's passes over it, made anew for each stamp; see `cs_blur_down`).
+const SMUDGED_BYTES: u64 = super::SMUDGE_GRID as u64 * super::SMUDGE_GRID as u64 * 16;
+
+/// The bytes at the start of a stroke's carry buffer its next stamps read: wet paint's (`wet`), or a
+/// smudge's.
+fn carried_bytes(wet: bool) -> u64 {
+    if wet { CARRIED_BYTES } else { SMUDGED_BYTES }
+}
+
 /// The most stamps a stroke keeps as they were given to go back over (past it, it can't).
 pub(super) const GIVEN_MOST: usize = 1 << 17;
 
@@ -61,6 +71,9 @@ pub(super) struct Rewind {
     /// that tip while one is laid.
     relays: bool,
     tip: Option<TipMark>,
+    /// What a smudge's tip keeps its passes' layer in (see `Smudge::passed`), kept from one tip to
+    /// the next: the stroke's own stays as its last pass left it.
+    tip_passed: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
 
 /// What a stroke painting in place keeps under its tip laid in place as it begins (see
@@ -75,6 +88,10 @@ pub(super) struct TipMark {
     saved: BTreeMap<(u32, u32), Saved>,
     made: BTreeSet<(u32, u32)>,
     pending: Vec<PacedStamp>,
+    /// A smudge's pass under way, and the layer as it found it (put aside whole: the tip's passes
+    /// keep theirs in another, see `Rewind::tip_passed`).
+    pass: Option<(i64, IRect)>,
+    passed: Option<(wgpu::Texture, wgpu::TextureView)>,
     given: usize,
     laid: usize,
     smudge_laid: bool,
@@ -148,6 +165,7 @@ impl Rewind {
             on: true,
             relays,
             tip: None,
+            tip_passed: None,
         }
     }
 
@@ -205,6 +223,7 @@ impl Rewind {
         self.given = Vec::new();
         self.marks.clear();
         self.tip = None;
+        self.tip_passed = None;
         self.free.clear();
         self.free_carries.clear();
         self.bytes = 0;
@@ -220,7 +239,8 @@ impl Rewind {
         let saved = self.marks.iter().flat_map(|m| m.saved.values());
         let saved = saved.chain(self.tip.iter().flat_map(|t| t.saved.values()));
         let saved = saved.flat_map(|s| std::iter::once(&s.layer).chain(s.kept.iter().flatten()));
-        saved.chain(&self.free)
+        let passed = self.tip.iter().filter_map(|t| t.passed.as_ref()).chain(&self.tip_passed);
+        saved.chain(&self.free).chain(passed.map(|p| &p.0))
     }
 
     /// A tile picture to keep a mark's in: one let go of, else a new one if the most allows,
@@ -243,6 +263,24 @@ impl Rewind {
             let oldest = self.marks.pop_front()?;
             oldest.let_go(&mut self.free, &mut self.free_carries);
         }
+    }
+
+    /// A buffer to keep `bytes` of what the stroke carries in: one let go of, else a new one if the
+    /// most allows (one kept from a stroke of the other kind is of another size).
+    fn take_carry(&mut self, device: &wgpu::Device, label: &'static str, bytes: u64) -> Option<wgpu::Buffer> {
+        if let Some(k) = self.free_carries.iter().position(|b| b.size() == bytes) {
+            return Some(self.free_carries.swap_remove(k));
+        }
+        if self.bytes + bytes > self.most {
+            return None;
+        }
+        self.bytes += bytes;
+        Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }))
     }
 
     /// The newest mark, given up (it couldn't keep all it takes).
@@ -298,18 +336,7 @@ impl Canvas {
         // what it carries over between passes, copied
         let carry = match (smudge.carry.as_ref(), smudge.wet) {
             (Some(from), true) => {
-                let into = rewind.free_carries.pop().or_else(|| {
-                    (rewind.bytes + CARRIED_BYTES <= rewind.most).then(|| {
-                        rewind.bytes += CARRIED_BYTES;
-                        device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("stroke mark carry"),
-                            size: CARRIED_BYTES,
-                            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        })
-                    })
-                });
-                let Some(into) = into else { return };
+                let Some(into) = rewind.take_carry(device, "stroke mark carry", CARRIED_BYTES) else { return };
                 encoder.copy_buffer_to_buffer(from, 0, &into, 0, CARRIED_BYTES);
                 Some(into)
             }
@@ -395,24 +422,14 @@ impl Canvas {
         let pending: Vec<Instance> = smudge.pending.iter().map(|s| s.0).collect();
         let writes = writes.union(in_place_writes(&pending, full));
         // what it carries over between passes, copied
-        let carry = match (smudge.carry.as_ref(), smudge.wet) {
-            (Some(from), true) => {
-                let into = rewind.free_carries.pop().or_else(|| {
-                    (rewind.bytes + CARRIED_BYTES <= rewind.most).then(|| {
-                        rewind.bytes += CARRIED_BYTES;
-                        device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("stroke tip carry"),
-                            size: CARRIED_BYTES,
-                            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        })
-                    })
-                });
-                let Some(into) = into else { return false };
-                encoder.copy_buffer_to_buffer(from, 0, &into, 0, CARRIED_BYTES);
+        let bytes = carried_bytes(smudge.wet);
+        let carry = match smudge.carry.as_ref() {
+            Some(from) => {
+                let Some(into) = rewind.take_carry(device, "stroke tip carry", bytes) else { return false };
+                encoder.copy_buffer_to_buffer(from, 0, &into, 0, bytes);
                 Some(into)
             }
-            _ => None,
+            None => None,
         };
         let mut tip = TipMark {
             carries: smudge.carries.iter().map(Carry::plain).collect(),
@@ -421,6 +438,8 @@ impl Canvas {
             saved: BTreeMap::new(),
             made: BTreeSet::new(),
             pending: smudge.pending.clone(),
+            pass: None,
+            passed: None,
             given: rewind.given.len(),
             laid: rewind.laid,
             smudge_laid: smudge.laid,
@@ -439,6 +458,11 @@ impl Canvas {
                 return false;
             };
             tip.saved.insert(at, saved);
+        }
+        // a smudge's pass under way goes on after the tip from the layer as it found it
+        if !smudge.wet {
+            tip.pass = smudge.pass.take();
+            tip.passed = std::mem::replace(&mut smudge.passed, rewind.tip_passed.take());
         }
         rewind.tip = Some(tip);
         true
@@ -498,7 +522,11 @@ impl Canvas {
         let Some(layer) = self.layers.get(&smudge.into) else { return };
         let side = smudge.tile;
         let Some(rewind) = smudge.rewind.as_mut() else { return };
-        let Some(tip) = rewind.tip.take() else { return };
+        let Some(mut tip) = rewind.tip.take() else { return };
+        if !smudge.wet {
+            smudge.pass = tip.pass.take();
+            rewind.tip_passed = std::mem::replace(&mut smudge.passed, tip.passed.take());
+        }
         let mut changed = IRect::EMPTY;
         for at in &tip.made {
             let Some(made) = smudge.tiles.remove(at) else { continue };
@@ -520,7 +548,7 @@ impl Canvas {
             changed = changed.union(saved.rect);
         }
         if let (Some(from), Some(into)) = (tip.carry.as_ref(), smudge.carry.as_ref()) {
-            encoder.copy_buffer_to_buffer(from, 0, into, 0, CARRIED_BYTES);
+            encoder.copy_buffer_to_buffer(from, 0, into, 0, carried_bytes(smudge.wet));
         }
         smudge.carries = tip.carries.iter().map(Carry::plain).collect();
         smudge.resident = tip.resident;

@@ -315,6 +315,8 @@ fn carry_over(st: &mut State, old: &mut State) {
     swap(&mut st.tool, &mut old.tool);
     swap(&mut st.previous_tool, &mut old.previous_tool);
     swap(&mut st.input, &mut old.input);
+    swap(&mut st.smudge_input, &mut old.smudge_input);
+    swap(&mut st.erase_input, &mut old.erase_input);
     swap(&mut st.library, &mut old.library);
     swap(&mut st.libraries, &mut old.libraries);
     swap(&mut st.shipped, &mut old.shipped);
@@ -356,6 +358,7 @@ fn carry_over(st: &mut State, old: &mut State) {
     swap(&mut st.transform_mode, &mut old.transform_mode);
     swap(&mut st.interpolation, &mut old.interpolation);
     swap(&mut st.transform_guides, &mut old.transform_guides);
+    swap(&mut st.transform_pinned, &mut old.transform_pinned);
     swap(&mut st.simplified_undos, &mut old.simplified_undos);
     swap(&mut st.keep_off_canvas, &mut old.keep_off_canvas);
     st.adjust = old.adjust.keeping_library();

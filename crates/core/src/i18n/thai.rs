@@ -8,6 +8,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Restricted mode is on, so community plugins don't run. Turn it off on the Plugins page to use this one.",
         "โหมดจำกัดเปิดอยู่ ปลั๊กอินจากชุมชนจึงไม่ทำงาน ปิดโหมดนี้ในหน้าปลั๊กอินเพื่อใช้ปลั๊กอินนี้",
     ),
+    ("Same for all tools", "เหมือนกันทุกเครื่องมือ"),
     ("Turn on Restricted mode to use the app without community plugins.", "เปิดโหมดจำกัดเพื่อใช้แอปโดยไม่มีปลั๊กอินจากชุมชน"),
     (
         "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",

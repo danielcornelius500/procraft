@@ -15,7 +15,7 @@ import org.junit.Test
 /** Transform's box over the canvas: where its nodes land through the view, and how many each kind shows. */
 class PocketTransformTest {
     private fun box(corners: List<Float>, mesh: List<Float> = emptyList()) =
-        TransformBox(corners = corners, canUndo = false, mesh = mesh, grid = emptyList(), width = 0f, height = 0f, angle = 0f, snapLines = emptyList(), pivot = emptyList(), pivotMoved = false)
+        TransformBox(corners = corners, canUndo = false, mesh = mesh, grid = emptyList(), width = 0f, height = 0f, angle = 0f, snapLines = emptyList(), pivot = emptyList(), pinned = false)
 
     /** A 100 × 50 box from the canvas's top left. */
     private val corners = listOf(0f, 0f, 100f, 0f, 100f, 50f, 0f, 50f)
@@ -88,7 +88,7 @@ class PocketTransformTest {
     fun theBoxIsDrawnInTheTabletsColours() {
         val tablet = File("../../../android/app/src/main/java/io/github/artcraftandroid/procraft/ui/TransformUi.kt").readText()
         val pocket = File("src/main/java/io/github/artcraftandroid/procraftpocket/PocketTransform.kt").readText()
-        for (name in listOf("RotateGreen", "RotateLine", "TurnOrange", "TurnLine", "MeshLine")) {
+        for (name in listOf("TurnOrange", "TurnLine", "MeshLine")) {
             val colour = Regex("""\b$name = Color\((0x[0-9A-Fa-f]{8})\)""")
             val want = colour.find(tablet)?.groupValues?.get(1)
             assertNotNull("the tablet's $name", want)
@@ -106,8 +106,8 @@ class PocketTransformTest {
 
     @Test
     fun warpsAdvancedMeshTakesSnappingsPlaceAndTethersItsPointsAsMeasured() {
-        // pulled up, the six buttons; a warp has the Advanced Mesh where the others have Snapping
-        assertEquals(listOf("Snapping", "Flip Horizontal", "Flip Vertical", "Rotate 45°", "Fit to Canvas", "Reset"), transformToolNames(false))
+        // pulled up, the seven buttons; a warp has the Advanced Mesh where the others have Snapping
+        assertEquals(listOf("Snapping", "Flip Horizontal", "Flip Vertical", "Rotate 45°", "Fit to Canvas", "Pin", "Reset"), transformToolNames(false))
         assertEquals("Advanced Mesh", transformToolNames(true)[0])
         assertEquals(transformToolNames(false).drop(1), transformToolNames(true).drop(1))
         // the tethers: 1 wide, a 1-long dot every 3 (canvas-chrome, Warp: "1 pt dots every 3 pt")

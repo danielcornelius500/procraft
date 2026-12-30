@@ -32,7 +32,7 @@ pub enum Handle {
     Corner(u8),
     /// The node in the middle of an edge: 0 top, 1 right, 2 bottom, 3 left.
     Edge(u8),
-    /// The node above the box: turns the content about the pivot (the box's centre until moved).
+    /// The node above the box: turns the content about the box's centre (the pivot, pinned).
     Rotate,
     /// The node below the box: turns the box alone, which then fits the content again.
     TurnBox,
@@ -40,7 +40,8 @@ pub enum Handle {
     Move,
     /// One of a warp's 16 control points, row by row.
     Mesh(u8),
-    /// The pivot: the point turns, scales and flips are about. Dragged, the content stays.
+    /// The pivot: the point turns, scales and flips are about while pinned. Dragged, the content
+    /// stays.
     Pivot,
 }
 
@@ -52,9 +53,9 @@ struct Placement {
     content: Quad,
     frame: Quad,
     warp: Option<Mesh>,
-    /// The point turns, scales and flips are about, once moved (canvas pixels): it goes with the
-    /// content. None until then: turns are about the box's centre, and a handle scales about the
-    /// one across from it.
+    /// Where the pivot was put (canvas pixels): it goes with the content. None: at the box's
+    /// centre, wherever that is. Turns, scales and flips are about it only while the transform is
+    /// [`Transform::pinned`].
     pivot: Option<Vec2>,
 }
 
@@ -66,6 +67,9 @@ pub struct Transform {
     hull: Vec<Vec2>,
     now: Placement,
     history: Vec<Placement>,
+    /// Turns, scales and flips are all about the pivot, wherever it is; else turns and flips are
+    /// about the box's centre, and a handle scales about the one across from it.
+    pinned: bool,
     /// The handle held, where the drag started and the placement then.
     drag: Option<(Handle, Vec2, Placement)>,
     /// Lines a moved box snaps onto besides the canvas's own (canvas pixels): other layers'
@@ -96,8 +100,8 @@ pub struct Guides {
 const MIN_SCALE: f32 = 0.01;
 
 /// How near a handle the pivot may be (as a part of the box's side) and still be scaled about:
-/// nearer, the least drag would scale without end, so the handle scales about the one across from
-/// it, as with no pivot.
+/// nearer, the least drag would scale without end, so the handle, pinned there, stays along that
+/// side.
 const PIVOT_CLEAR: f32 = 0.02;
 
 /// How much one pinch can scale what the box holds, from where the fingers took it: down to
@@ -119,6 +123,7 @@ impl Transform {
             hull,
             now,
             history: Vec::new(),
+            pinned: false,
             drag: None,
             snap_lines: (Vec::new(), Vec::new()),
             snapped: [None; 2],
@@ -162,7 +167,23 @@ impl Transform {
         self.now.frame
     }
 
-    /// The point turns, scales and flips are about: where the pivot was put, else the box's centre.
+    /// Whether turns, scales and flips are about the pivot.
+    pub fn pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Has turns, scales and flips be about the pivot (where it was last put, else the box's
+    /// centre), or as they are without one. Nothing moves, so it is no step to take back.
+    pub fn set_pinned(&mut self, pinned: bool) {
+        self.pinned = pinned;
+    }
+
+    /// The point `p` turns about: the pivot while pinned, else the box's centre.
+    fn turned_about(&self, p: &Placement) -> Vec2 {
+        if self.pinned { pivot_of(p) } else { centre(p.frame) }
+    }
+
+    /// The pivot: where it was put, else the box's centre.
     pub fn pivot(&self) -> Vec2 {
         pivot_of(&self.now)
     }
@@ -284,33 +305,36 @@ impl Transform {
         }
     }
 
-    /// Mirrors the content across the box's upright axis, through the pivot (a moved one takes the
-    /// box to its other side).
+    /// Mirrors the content across the box's upright axis; pinned, across the pivot, which takes the
+    /// box to its other side.
     pub fn flip_horizontal(&mut self) {
         let [a, b, c, d] = self.now.frame;
+        let pinned = self.pinned;
         self.change(|p| {
             let content = carry(p, [b, a, d, c])?;
             // a mesh mirrors by taking its columns in the other order
             let warp =
                 p.warp.map(|m| std::array::from_fn(|k| m.get(k / 4 * 4 + 3 - k % 4).copied().unwrap_or_default()));
-            Some(flipped_about_pivot(&Placement { content, warp, ..*p }, true))
+            Some(flipped_about_pivot(&Placement { content, warp, ..*p }, pinned, true))
         });
     }
 
-    /// Mirrors the content across the box's level axis, through the pivot.
+    /// Mirrors the content across the box's level axis, or across the pivot, pinned.
     pub fn flip_vertical(&mut self) {
         let [a, b, c, d] = self.now.frame;
+        let pinned = self.pinned;
         self.change(|p| {
             let content = carry(p, [d, c, b, a])?;
             let warp =
                 p.warp.map(|m| std::array::from_fn(|k| m.get((3 - k / 4) * 4 + k % 4).copied().unwrap_or_default()));
-            Some(flipped_about_pivot(&Placement { content, warp, ..*p }, false))
+            Some(flipped_about_pivot(&Placement { content, warp, ..*p }, pinned, false))
         });
     }
 
-    /// Turns the box and content by `radians` (clockwise on screen) about the pivot.
+    /// Turns the box and content by `radians` (clockwise on screen) about its centre, or the pivot,
+    /// pinned.
     pub fn rotate(&mut self, radians: f32) {
-        let c = self.pivot();
+        let c = self.turned_about(&self.now);
         let m = Affine::translate(Vec2::ZERO - c).then(Affine::rotate(radians)).then(Affine::translate(c));
         self.change(|p| Some(map_placement(p, m)));
     }
@@ -327,15 +351,15 @@ impl Transform {
         angle(b - a)
     }
 
-    /// Makes the box `width` × `height` (canvas pixels) about the pivot, turned as it is: a
-    /// size typed in. A negative size mirrors the content that way.
+    /// Makes the box `width` × `height` (canvas pixels) about its centre (the pivot, pinned), turned
+    /// as it is: a size typed in. A negative size mirrors the content that way.
     pub fn set_size(&mut self, width: f32, height: f32) {
         let (w, h) = self.size();
         if !(width.is_finite() && height.is_finite()) || width.abs() < 1.0 || height.abs() < 1.0 || w <= 0.0 || h <= 0.0
         {
             return;
         }
-        let c = self.pivot();
+        let c = self.turned_about(&self.now);
         let turn = self.angle();
         let stretch = Affine { a: width.abs() / w, d: height.abs() / h, ..Affine::IDENTITY };
         let m = Affine::translate(Vec2::ZERO - c)
@@ -352,8 +376,8 @@ impl Transform {
         }
     }
 
-    /// Turns the box to `radians` from upright (clockwise on screen) about the pivot: an angle
-    /// typed in.
+    /// Turns the box to `radians` from upright (clockwise on screen) as [`Transform::rotate`] does: an
+    /// angle typed in.
     pub fn set_angle(&mut self, radians: f32) {
         if radians.is_finite() {
             self.rotate(radians - self.angle());
@@ -436,6 +460,8 @@ impl Transform {
     ) -> Option<Placement> {
         let f = start.frame;
         let delta = to - from;
+        // what a handle scales about in place of the one across from it
+        let pin = self.pinned.then(|| pivot_of(&start));
         if mode == TransformMode::Warp
             && let Some(mesh) = start.warp
         {
@@ -458,7 +484,7 @@ impl Transform {
                 map_placement(&start, Affine::translate(delta))
             }
             Handle::Rotate => {
-                let c = pivot_of(&start);
+                let c = self.turned_about(&start);
                 let mut turn = angle(to - c) - angle(from - c);
                 if guides.magnetics {
                     let [a, b, ..] = f;
@@ -491,20 +517,20 @@ impl Transform {
                     return carry_all(&start, frame);
                 }
                 let target = corner + delta;
-                // about the pivot, once moved: along each side it is clear of the corner on
-                let anchor = start.pivot.and_then(|p| pivot_anchor(f, p, corner, anchor)).unwrap_or(anchor);
+                let anchor = pin.unwrap_or(anchor);
                 let m = if mode == TransformMode::Uniform {
-                    let about = match start.pivot {
-                        Some(p) if clear_of(f, p, corner) => p,
-                        _ => at(f, i + 2),
-                    };
-                    scale_about(about, projected_scale(target, corner, about))
+                    if pin.is_some_and(|p| !clear_of(f, p, corner)) {
+                        return Some(start);
+                    }
+                    scale_about(anchor, projected_scale(target, corner, anchor))
                 } else {
                     // the target in the box's own axes, against the corner's
                     let basis = basis(f)?.inverse()?;
                     let (t, c) = (basis.apply(target - anchor), basis.apply(corner - anchor));
-                    let sx = if c.x.abs() > 1e-6 { (t.x / c.x).max(MIN_SCALE) } else { 1.0 };
-                    let sy = if c.y.abs() > 1e-6 { (t.y / c.y).max(MIN_SCALE) } else { 1.0 };
+                    // (along a side the pin is on the corner's own line, it stays)
+                    let least = if pin.is_some() { PIVOT_CLEAR } else { 1e-6 };
+                    let sx = if c.x.abs() > least { (t.x / c.x).max(MIN_SCALE) } else { 1.0 };
+                    let sy = if c.y.abs() > least { (t.y / c.y).max(MIN_SCALE) } else { 1.0 };
                     axes_scale_about(f, anchor, sx, sy)?
                 };
                 map_placement(&start, m)
@@ -519,24 +545,24 @@ impl Transform {
                 }
                 let mid = at(f, k).lerp(at(f, k + 1), 0.5);
                 let anchor = at(f, k + 2).lerp(at(f, k + 3), 0.5);
-                // about the pivot, once moved, unless it is on the edge's own line
-                if let Some(p) = start.pivot
-                    && let Some(inverse) = basis(f).and_then(|b| b.inverse())
-                {
+                // about the pin; one on the edge's own line holds the edge there
+                if let Some(p) = pin {
+                    let inverse = basis(f)?.inverse()?;
                     let across = |v: Vec2| {
                         let v = inverse.apply(v);
                         if k % 2 == 0 { v.y } else { v.x }
                     };
                     let reach = across(mid - p);
-                    if reach.abs() > PIVOT_CLEAR {
-                        let s = (across(mid + delta - p) / reach).max(MIN_SCALE);
-                        let m = match (mode == TransformMode::Uniform, k % 2 == 0) {
-                            (true, _) => scale_about(p, s),
-                            (false, true) => axes_scale_about(f, p, 1.0, s)?,
-                            (false, false) => axes_scale_about(f, p, s, 1.0)?,
-                        };
-                        return Some(map_placement(&start, m));
+                    if reach.abs() <= PIVOT_CLEAR {
+                        return Some(start);
                     }
+                    let s = (across(mid + delta - p) / reach).max(MIN_SCALE);
+                    let m = match (mode == TransformMode::Uniform, k % 2 == 0) {
+                        (true, _) => scale_about(p, s),
+                        (false, true) => axes_scale_about(f, p, 1.0, s)?,
+                        (false, false) => axes_scale_about(f, p, s, 1.0)?,
+                    };
+                    return Some(map_placement(&start, m));
                 }
                 let s = projected_scale(mid + delta, mid, anchor);
                 let m = if mode == TransformMode::Uniform {
@@ -667,7 +693,7 @@ fn pivot_of(p: &Placement) -> Vec2 {
 }
 
 /// The pivot put at `to`: onto the nearest of the box's corners and its edges' middles within
-/// `reach`; none, as it began, at the box's centre.
+/// `reach`; none at the box's centre, which it then keeps to however the box changes.
 fn snapped_pivot(f: Quad, to: Vec2, reach: f32) -> Option<Vec2> {
     let middle = |i: usize| at(f, i).lerp(at(f, i + 1), 0.5);
     let nodes = (0..4).map(|i| at(f, i)).chain((0..4).map(middle));
@@ -689,18 +715,10 @@ fn clear_of(f: Quad, p: Vec2, corner: Vec2) -> bool {
     off_pivot(f, p, corner).is_some_and(|c| c.x.abs().max(c.y.abs()) > PIVOT_CLEAR)
 }
 
-/// What `corner` stretches about with the pivot at `p`: the pivot, but along a side it isn't clear
-/// of the corner on, the `opposite` corner.
-fn pivot_anchor(f: Quad, p: Vec2, corner: Vec2, opposite: Vec2) -> Option<Vec2> {
-    let (near, far) = (off_pivot(f, p, corner)?, off_pivot(f, opposite, corner)?);
-    let pick = |n: f32, o: f32| if n.abs() > PIVOT_CLEAR { n } else { o };
-    Some(corner - basis(f)?.apply(Vec2::new(pick(near.x, far.x), pick(near.y, far.y))))
-}
-
 /// `p`, just mirrored within its box (`across`: left and right swapped), as it is mirrored about
-/// its pivot: a moved one has the box go to its other side, as far from it.
-fn flipped_about_pivot(p: &Placement, across: bool) -> Placement {
-    let shift = p.pivot.and_then(|pivot| {
+/// its pivot when `pinned`: one put off the centre has the box go to its other side, as far from it.
+fn flipped_about_pivot(p: &Placement, pinned: bool, across: bool) -> Placement {
+    let shift = p.pivot.filter(|_| pinned).and_then(|pivot| {
         let [a, b, _, d] = p.frame;
         let at = off_pivot(p.frame, a, pivot)?;
         Some(if across { (b - a) * (2.0 * at.x - 1.0) } else { (d - a) * (2.0 * at.y - 1.0) })
@@ -1326,9 +1344,10 @@ mod tests {
         assert_eq!(t.placed(), t.content());
     }
 
-    /// [`box_100x200`] with its pivot dragged from the centre to `to`.
+    /// [`box_100x200`], pinned, with its pivot dragged from the centre to `to`.
     fn pivoted(to: Vec2) -> Transform {
         let mut t = box_100x200();
+        t.set_pinned(true);
         t.grab(Handle::Pivot, Vec2::new(150.0, 200.0));
         t.drag(TransformMode::Freeform, to, &NONE);
         t.release();
@@ -1397,11 +1416,11 @@ mod tests {
     fn handles_scale_about_the_pivot_and_leave_it_where_it_is() {
         use TransformMode::{Freeform, Uniform};
         let centre = Vec2::new(150.0, 200.0);
-        // a hair off the centre, so the pivot counts as moved
-        let nearly = Vec2::new(150.001, 200.0);
         let corner = (Handle::Corner(2), Vec2::new(200.0, 300.0));
         for mode in [Uniform, Freeform] {
-            let mut t = pivoted(nearly);
+            // left where it began: at the very centre
+            let mut t = box_100x200();
+            t.set_pinned(true);
             dragged(&mut t, mode, corner.0, corner.1, Vec2::new(250.0, 400.0));
             let [a, _, c, _] = t.content();
             assert!(
@@ -1445,24 +1464,81 @@ mod tests {
     }
 
     #[test]
-    fn a_handle_the_pivot_is_on_scales_as_with_none() {
+    fn a_handle_the_pivot_is_on_stays_there() {
         let corner = Vec2::new(200.0, 300.0);
+        let as_it_was = rect(100.0, 100.0, 100.0, 200.0);
         for mode in [TransformMode::Uniform, TransformMode::Freeform] {
             let mut t = pivoted(corner);
             dragged(&mut t, mode, Handle::Corner(2), corner, Vec2::new(250.0, 400.0));
-            assert!(quad_close(t.content(), rect(100.0, 100.0, 150.0, 300.0)), "{:?}", t.content());
-            // the edge it is on, about the edge across
+            assert!(quad_close(t.content(), as_it_was), "{:?}", t.content());
+            // the edge it is on too
             let mut t = pivoted(corner);
             dragged(&mut t, mode, Handle::Edge(1), Vec2::new(200.0, 200.0), Vec2::new(250.0, 200.0));
-            assert!(
-                (t.size().0 - 150.0).abs() < 1e-3
-                    && close(t.content()[0].lerp(t.content()[3], 0.5), Vec2::new(100.0, 200.0))
-            );
+            assert!(quad_close(t.content(), as_it_was), "{:?}", t.content());
+            // the corner across from it goes with the touch
+            let mut t = pivoted(corner);
+            dragged(&mut t, mode, Handle::Corner(0), Vec2::new(100.0, 100.0), Vec2::new(50.0, 0.0));
+            assert!(quad_close(t.content(), rect(50.0, 0.0, 150.0, 300.0)), "{:?}", t.content());
         }
-        // on the corner's side only: up and down about the pivot, across about the far side
+        // on the corner's side only: up and down about the pivot, across not at all
         let mut t = pivoted(Vec2::new(200.0, 200.0));
         dragged(&mut t, TransformMode::Freeform, Handle::Corner(2), corner, Vec2::new(250.0, 400.0));
-        assert!(quad_close(t.content(), rect(100.0, 0.0, 150.0, 400.0)), "{:?}", t.content());
+        assert!(quad_close(t.content(), rect(100.0, 0.0, 100.0, 400.0)), "{:?}", t.content());
+    }
+
+    #[test]
+    fn unpinned_the_pivot_is_kept_and_does_nothing() {
+        use TransformMode::{Freeform, Uniform};
+        let p = Vec2::new(400.0, 50.0);
+        type Change = fn(&mut Transform);
+        let changes: [Change; 8] = [
+            |t| t.rotate(0.7),
+            |t| t.set_angle(1.0),
+            |t| t.set_size(50.0, -400.0),
+            Transform::flip_horizontal,
+            Transform::flip_vertical,
+            |t| dragged(t, Freeform, Handle::Corner(2), Vec2::new(200.0, 300.0), Vec2::new(250.0, 400.0)),
+            |t| dragged(t, Uniform, Handle::Edge(1), Vec2::new(200.0, 200.0), Vec2::new(250.0, 210.0)),
+            |t| dragged(t, Freeform, Handle::Rotate, Vec2::new(150.0, 60.0), Vec2::new(220.0, 100.0)),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let (mut plain, mut off, mut on) = (box_100x200(), pivoted(p), pivoted(p));
+            off.set_pinned(false);
+            for t in [&mut plain, &mut off, &mut on] {
+                change(t);
+            }
+            assert_eq!((off.content(), off.frame()), (plain.content(), plain.frame()), "change {i}");
+            assert!(!quad_close(on.content(), plain.content()), "change {i} is about the pin while it is on");
+        }
+        let mut t = pivoted(p);
+        t.set_pinned(false);
+        assert!(t.can_undo(), "only the pivot's drag");
+        t.set_pinned(true);
+        assert!(close(t.pivot(), p), "where it was left");
+    }
+
+    #[test]
+    fn pinned_at_the_centre_every_handle_scales_about_it() {
+        let c = Vec2::new(150.0, 200.0);
+        let nodes = [
+            (Handle::Corner(0), Vec2::new(100.0, 100.0)),
+            (Handle::Corner(1), Vec2::new(200.0, 100.0)),
+            (Handle::Corner(3), Vec2::new(100.0, 300.0)),
+            (Handle::Edge(0), Vec2::new(150.0, 100.0)),
+            (Handle::Edge(1), Vec2::new(200.0, 200.0)),
+            (Handle::Edge(3), Vec2::new(100.0, 200.0)),
+        ];
+        for mode in [TransformMode::Uniform, TransformMode::Freeform] {
+            for (handle, at) in nodes {
+                let mut t = box_100x200();
+                t.set_pinned(true);
+                dragged(&mut t, mode, handle, at, at + (at - c));
+                let now = centre(t.content());
+                assert!(close(now, c), "{handle:?} in {mode:?}: the middle went to {now:?}");
+                assert!(t.size() != (100.0, 200.0), "{handle:?} in {mode:?}");
+                assert!(!t.pivot_moved());
+            }
+        }
     }
 
     #[test]

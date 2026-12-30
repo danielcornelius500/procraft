@@ -31,6 +31,10 @@ class PocketWideTest {
         near("small segmented", 308f, stretched(PocketSize.SegmentedSmallWidth, narrow))
         near("tall segmented", 344f, stretched(PocketSize.SegmentedTallWidth, narrow))
         near("tool icons", 59f, spread(PocketSize.ToolIconPitch, 6, narrow))
+        near("tool icons, six", 59f, toolPitch(6, narrow))
+        // a seventh: the row as wide, the buttons still clear of each other
+        near("tool icons, seven", 59f * 5 / 6, toolPitch(7, narrow))
+        assertTrue(toolPitch(7, narrow) >= PocketSize.ToolIconWidth)
         near("colour tabs", 67f, spread(PocketSize.ColourTabPitch, 5, narrow))
         near("studio rows", 282f, stretched(PocketSize.StudioRowWidth, narrow))
         near("brush rows", 199f, stretched(PocketSize.BrushRowWidth, narrow))

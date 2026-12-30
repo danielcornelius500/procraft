@@ -1451,6 +1451,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Reibe mit drei Fingern hin und her, um den Ebeneninhalt zu löschen.",
     ),
     ("SVG", "SVG"),
+    ("Same for all tools", "Für alle Werkzeuge gleich"),
     ("Saturation", "Sättigung"),
     ("Save", "Speichern"),
     ("Save & Load", "Speichern und laden"),

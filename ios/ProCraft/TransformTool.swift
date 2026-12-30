@@ -1,8 +1,6 @@
 import SwiftUI
 
 let nodeBlue = Color(argb: 0xFF01_71EA)
-private let rotateGreen = Color(argb: 0xFF00_E607)
-private let rotateLine = Color(argb: 0xFF00_E400)
 private let turnOrange = Color(argb: 0xFFFE_B800)
 private let turnLine = Color(argb: 0xFFFE_BF00)
 private let nodeShadow = Color(argb: 0x1F00_0000)
@@ -22,7 +20,9 @@ private let handleCurve = UnitCurve.bezier(
 
 /// The transform toolbar's buttons: with room (landscape), and where the screen is narrow.
 private let buttonRoomy: CGFloat = 89
-private let buttonNarrow: CGFloat = 83
+private let buttonNarrow: CGFloat = 70
+/// How many buttons the transform's toolbar has.
+private let transformButtons = 8
 
 private let snapDistanceMin: Float = 1
 private let snapDistanceMax: Float = 50
@@ -197,6 +197,12 @@ final class TransformTool {
         box = model.session.transformApply(action: action) ?? box
     }
 
+    /// The pin on or off: turns, scales and flips all about it, wherever it is put.
+    func togglePin() {
+        popup = .none
+        box = model.session.transformSetPinned(pinned: box?.pinned != true) ?? box
+    }
+
     /// The box after a drag step on the canvas.
     func moved(_ next: TransformBox?) {
         if let next {
@@ -231,21 +237,20 @@ final class TransformTool {
 }
 
 /// The transform box on screen, in window points: its corners (top left, top right, bottom right,
-/// bottom left), the middles of its edges (top, right, bottom, left), the rotate node above it, the
+/// bottom left), the middles of its edges (top, right, bottom, left), the
 /// node below it that turns the box alone, the box's up direction, and the pivot turns and scales
 /// are about (none where it doesn't show).
 private struct BoxOnScreen {
     let corners: [CGPoint]
     let edges: [CGPoint]
-    let rotate: CGPoint
     let turn: CGPoint
     let up: CGPoint
     let pivot: CGPoint?
 
     init?(_ box: TransformBox, view: [Float], pixels: CGFloat) {
-        guard let s = screenBox(corners: box.corners, pivot: box.pivot, pivotMoved: box.pivotMoved,
+        guard let s = screenBox(corners: box.corners, pivot: box.pivot, pinned: box.pinned,
                                 view: view, density: Float(pixels)),
-              s.rotate.count >= 2, s.turn.count >= 2, s.up.count >= 2 else { return nil }
+              s.turn.count >= 2, s.up.count >= 2 else { return nil }
         func points(_ v: [Float]) -> [CGPoint] {
             stride(from: 0, to: v.count - 1, by: 2).map {
                 CGPoint(x: CGFloat(v[$0]) / pixels, y: CGFloat(v[$0 + 1]) / pixels)
@@ -253,7 +258,6 @@ private struct BoxOnScreen {
         }
         corners = points(s.corners)
         edges = points(s.edges)
-        rotate = points(s.rotate)[0]
         turn = points(s.turn)[0]
         up = CGPoint(x: CGFloat(s.up[0]), y: CGFloat(s.up[1]))
         pivot = points(s.pivot).first
@@ -302,7 +306,7 @@ private func blurred(_ context: GraphicsContext, _ path: Path) {
     }
 }
 
-/// The transform box over the canvas: dashed edges, its nodes, the rotate node and the box-turning
+/// The transform box over the canvas: dashed edges, its nodes and the box-turning
 /// node.
 struct TransformOverlay: View {
     let model: CanvasModel
@@ -349,7 +353,6 @@ private struct BoxOverlay: View {
     }
 
     private func draw(_ context: GraphicsContext, now: Date) {
-        let rotate = placed(.rotate, rest: shown.rotate, now: now)
         let turn = placed(.turnBox, rest: shown.turn, now: now)
         // the lines the box snapped onto, across the canvas, while it is held (under the box)
         let snaps = box.snapLines
@@ -364,10 +367,6 @@ private struct BoxOverlay: View {
         edge.closeSubpath()
         context.stroke(edge, with: .color(overlayDashGap), style: StrokeStyle(lineWidth: 1, dash: [5, 5], dashPhase: 5))
         context.stroke(edge, with: .color(overlayDash), style: StrokeStyle(lineWidth: 1, dash: [5, 5], dashPhase: 0))
-        var green = Path()
-        green.move(to: shown.edges[0])
-        green.addLine(to: rotate)
-        context.stroke(green, with: .color(rotateLine), lineWidth: 1)
         var orange = Path()
         orange.move(to: shown.edges[2])
         orange.addLine(to: turn)
@@ -378,7 +377,6 @@ private struct BoxOverlay: View {
         for (i, p) in shown.edges.enumerated() {
             node(context, at: p, color: nodeBlue, scale: scale(.edge(index: UInt8(i))))
         }
-        node(context, at: rotate, color: rotateGreen, scale: scale(.rotate))
         // the box-turning node is a square, turned with the box
         let k = scale(.turnBox)
         var square = context
@@ -496,7 +494,7 @@ struct TransformToolbar: View {
         let tool = model.transform
         let popup = tool.popup
         FloatingToolbar(
-            layout: ToolbarLayout(screenWidth: screenWidth, count: 7, roomy: buttonRoomy, narrow: buttonNarrow),
+            layout: ToolbarLayout(screenWidth: screenWidth, count: transformButtons, roomy: buttonRoomy, narrow: buttonNarrow),
             onBackground: { tool.popup = .none }
         ) {
             ToolbarSegment(icon: PcIcons.freeform, label: tr("Freeform"), selected: tool.kind == .freeform, iconSize: 43) { tool.choose(.freeform) }
@@ -520,6 +518,9 @@ struct TransformToolbar: View {
             ToolbarButton(icon: PcIcons.interpolation, label: interpolationName(tool.interpolation, short: true), active: popup == .interpolation, width: w, iconSize: 44) {
                 tool.popup = popup == .interpolation ? .none : .interpolation
             }
+            // (a warp has no pin)
+            ToolbarButton(icon: PcIcons.swipePin, label: tr("Pin"), active: tool.kind != .warp && tool.box?.pinned == true,
+                          enabled: tool.kind != .warp, width: w, iconSize: 25) { tool.togglePin() }
             ToolbarButton(icon: PcIcons.transformReset, label: tr("Reset"), width: w, iconSize: 44, onHold: { tool.resetAndLeave() }) { tool.apply(.reset) }
         }
     }
@@ -533,7 +534,7 @@ struct TransformPopover: View {
     var body: some View {
         let tool = model.transform
         if tool.popup != .none {
-            let layout = ToolbarLayout(screenWidth: screen.width, count: 7, roomy: buttonRoomy, narrow: buttonNarrow)
+            let layout = ToolbarLayout(screenWidth: screen.width, count: transformButtons, roomy: buttonRoomy, narrow: buttonNarrow)
             let centre = layout.buttonCentre(tool.popup == .snapping ? 0 : 5, screenWidth: screen.width)
             let left = min(max(centre - toolbarMenuWidth / 2, 0), screen.width - toolbarMenuWidth)
             ToolbarPopover(

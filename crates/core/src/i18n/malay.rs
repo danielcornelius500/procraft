@@ -1403,6 +1403,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Gosok ke depan dan ke belakang dengan tiga jari untuk mengosongkan lapisan",
     ),
     ("SVG", "SVG"),
+    ("Same for all tools", "Sama untuk semua alat"),
     ("Saturation", "Ketepuan"),
     ("Save", "Simpan"),
     ("Save & Load", "Simpan dan muatkan"),

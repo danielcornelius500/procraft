@@ -513,9 +513,9 @@ pub use storage::{
     NO_ROOM, save_failure_to_tell, set_unreadable_aside, storage_full_writes, storage_was_full, write_whole,
 };
 pub use studio::{
-    SliderExtrasInfo, SourceImage, SourceKind, StudioAbout, curve_samples, repeatable_source, slider_extras,
-    small_source, source_from_copy, source_from_picture, source_library, source_size, studio_library_image,
-    studio_pages_named, studio_source_library,
+    SliderExtrasInfo, SourceImage, SourceKind, StrokeInput, StudioAbout, curve_samples, repeatable_source,
+    slider_extras, small_source, source_from_copy, source_from_picture, source_library, source_size,
+    studio_library_image, studio_pages_named, studio_source_library,
 };
 pub use text::{TextAlignment, TextDraw, TextDrawn, TextHandle, TextInfo, TextPress, TextRunInfo, TextSide};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -912,6 +912,9 @@ pub(crate) struct State {
     previous_tool: Option<ToolKind>,
     /// The app's own smoothing and pressure, on top of every brush's.
     pub(crate) input: procraft_engine::stroke::InputSettings,
+    /// Smudging's and erasing's own, where they have them ([`State::stroke_input`]).
+    smudge_input: Option<procraft_engine::stroke::InputSettings>,
+    erase_input: Option<procraft_engine::stroke::InputSettings>,
     /// Selection mask visibility, 0..1: how strongly what is not selected is banded.
     pub(crate) selection_visibility: f32,
     /// Brush scaling relative to the screen: the brush keeps its size on the screen as the canvas
@@ -1288,6 +1291,8 @@ pub(crate) struct State {
     transform_mode: procraft_engine::transform::TransformMode,
     interpolation: transform::Interpolation,
     transform_guides: transform::GuideSettings,
+    /// Transforms begin with their pin on ([`CanvasSession::transform_set_pinned`]).
+    transform_pinned: bool,
     /// An open transform's layers, while what its box snaps onto (the other layers' bounds) isn't
     /// found yet: snapping was off as it began; found when snapping comes on.
     snap_pending: Option<Vec<procraft_engine::document::LayerId>>,
@@ -2156,13 +2161,16 @@ fn draw_samples(
             }
         }
     }
-    // a smudge shows no tip, and lays its stamps for good as they come, the paint under them
-    // moved: those its end taper may still reach wait until it no longer does, laid tapered if
-    // the stroke ends first
+    // a smudge lays its stamps for good as they come, the paint under them moved: those its end
+    // taper may still reach wait until it no longer does (shown in its tip meanwhile, where it
+    // shows one: see `show_ahead`), laid tapered if the stroke ends first
     if smudge_holds_end(canvas, builder) {
         let laid = builder.add_short_of_end(samples);
         canvas.add_stamps(&guide::mirrored(guide, &laid));
-        return !laid.is_empty();
+        if ahead_later {
+            return true;
+        }
+        return show_ahead(canvas, builder, second, &[], guide) || !laid.is_empty();
     }
     if canvas.shows_tip() && builder.shows_tip() {
         let kept = builder.add_kept(samples);
@@ -2239,6 +2247,7 @@ fn show_ahead(
     // `Canvas::set_dual_tip_held`)
     let ahead = |builder: &mut StrokeBuilder| {
         let mut tip = builder.held_back();
+        tip.extend(builder.short_of_end());
         let held = if builder.holds_end() { tip.len() } else { 0 };
         tip.extend(builder.preview_to_input(samples));
         (tip, held)
@@ -2258,6 +2267,11 @@ fn show_ahead(
         let second_held = if second_tip.len() == second.len() { second_held } else { 0 };
         if canvas.shows_dual_tip() {
             canvas.set_dual_tip_held(&tip, held, &second_tip, second_held);
+        } else if canvas.stroke_tool() == Some(StrokeTool::Smudge) && (builder.is_outside() || tip.len() != own.len()) {
+            // (a brush engine's smudge picks up its own way, and a symmetry's copies take turns in
+            // what they carry: those show as far as they are laid)
+            canvas.set_in_place_tip(&[], &[]);
+            return false;
         } else {
             canvas.set_in_place_tip(&tip, &second_tip);
         }
@@ -3878,6 +3892,8 @@ impl CanvasSession {
             sound_heard: None,
             sound_hover: None,
             input: procraft_engine::stroke::InputSettings::default(),
+            smudge_input: None,
+            erase_input: None,
             crop_redo: None,
             opened_crop: None,
             opened_history: None,
@@ -3992,6 +4008,7 @@ impl CanvasSession {
             transform_mode: procraft_engine::transform::TransformMode::Freeform,
             interpolation: transform::Interpolation::Bilinear,
             transform_guides: transform::GuideSettings::default(),
+            transform_pinned: false,
             snap_pending: None,
             selection: None,
             saved_selections: Vec::new(),
@@ -4457,9 +4474,9 @@ impl CanvasSession {
             // (the pad's sample scribble is pressed as it is to be laid: its pressure reaches no
             // further, whatever pen drew on the pad)
             let input = if st.pad_sample {
-                procraft_engine::stroke::InputSettings { pressure_scale: 1.0, ..st.input.clone() }
+                procraft_engine::stroke::InputSettings { pressure_scale: 1.0, ..st.stroke_input(tool) }
             } else {
-                st.input.clone()
+                st.stroke_input(tool)
             };
             let builder = StrokeBuilder::with_seed(brush, diameter, pointer.into(), seed)
                 .scaled(st.brush_scale())

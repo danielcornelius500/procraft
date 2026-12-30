@@ -104,21 +104,21 @@ mod tests {
 
     #[test]
     fn a_node_takes_a_touch_as_far_out_as_the_interface_shows_it() {
-        // 85 pixels out from the top left corner: past its reach at 100%, in it at 125%
-        let from = (40.0, 40.0);
+        // 80 pixels out from the top edge's middle: past its reach at 100%, in it at 125%
+        let from = (300.0, 20.0);
         let way = [-31.0, -40.0];
         let s = transforming(1.0);
         let before = corners(&s);
         drag(&s, from, &way);
         let moved = corners(&s);
-        assert_eq!(moved[2] - before[2], -40.0, "it moved the box, its top right corner too");
+        assert_eq!(moved[4] - before[4], -40.0, "it moved the box, its bottom too");
 
         let s = transforming(1.25);
         let before = corners(&s);
         drag(&s, from, &way);
         let moved = corners(&s);
-        assert_eq!(moved[0] - before[0], -40.0, "the top left corner went with the touch");
-        assert_eq!(moved[2], before[2], "the top right corner stayed");
+        assert_eq!(moved[0] - before[0], -40.0, "the top edge went with the touch");
+        assert_eq!(moved[4], before[4], "the bottom stayed");
     }
 
     #[test]

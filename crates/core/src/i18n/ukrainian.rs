@@ -1370,6 +1370,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Roundness Vertical Jitter", "Випадкова округлість по вертикалі"),
     ("Rubbing three fingers back and forth clears the layer", "Рух трьома пальцями туди й назад очищує шар"),
     ("SVG", "SVG"),
+    ("Same for all tools", "Однаково для всіх інструментів"),
     ("Saturation", "Насиченість"),
     ("Save", "Зберегти"),
     ("Save & Load", "Зберегти й завантажити"),

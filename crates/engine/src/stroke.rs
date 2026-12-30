@@ -2053,6 +2053,18 @@ impl StrokeBuilder {
         self.end_held.then_some(self.kept)
     }
 
+    /// The stamps a stroke laying its end short of where its taper reaches (see
+    /// [`StrokeBuilder::add_short_of_end`]) holds back, as they would be drawn now: shown in its tip
+    /// until they are laid. None for any other, nor one holding its end back so (see
+    /// [`StrokeBuilder::hold_end`]), whose [`StrokeBuilder::held_back`] gives them.
+    pub fn short_of_end(&self) -> Vec<Stamp> {
+        if !self.end_held || self.end_walk_held || self.is_outside() {
+            return Vec::new();
+        }
+        let start = self.start_span();
+        self.placed.get(self.kept..).unwrap_or_default().iter().map(|p| self.finish_stamp(p, start, None)).collect()
+    }
+
     /// Lays its stamps as they come but for those its end taper (or the pressure's fall) may still
     /// reach, held back until it no longer does (see [`StrokeBuilder::add_short_of_end`], to be
     /// called for its samples in place of [`StrokeBuilder::add`] while it is drawn), those held

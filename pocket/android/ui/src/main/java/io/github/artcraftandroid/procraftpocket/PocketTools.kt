@@ -340,8 +340,10 @@ fun TransformSheet(vm: PocketViewModel, session: CanvasSession) {
                 tool(PcIcons.FlipVertical, true, names[2]) { act(TransformAction.FLIP_VERTICAL) },
                 tool(PcIcons.Rotate45, true, names[3]) { act(TransformAction.ROTATE45) },
                 tool(PcIcons.FitToCanvas, true, names[4]) { act(TransformAction.FIT_TO_CANVAS) },
-                tool(PcIcons.TransformReset, true, names[5]) { act(TransformAction.RESET) },
-            ), lit = if (warp && vm.advancedMesh) 0 else -1)
+                // (a warp has no pin)
+                tool(PcIcons.SwipePin, !warp, names[5]) { vm.toggleTransformPin() },
+                tool(PcIcons.TransformReset, true, names[6]) { act(TransformAction.RESET) },
+            ), lit = if (warp && vm.advancedMesh) 0 else if (!warp && vm.transformBox?.pinned == true) 5 else -1)
             RowGroup {
                 GroupRow(interpolationRowText(vm.transformInterpolation), onClick = { page = TransformPage.Interpolation }) { Chevron() }
             }
@@ -374,12 +376,12 @@ private fun tool(icon: ImageVector, enabled: Boolean, name: String? = null, act:
 
 /** Transform's row of buttons, pulled up: a warp has the Advanced Mesh where the others have Snapping. */
 fun transformToolNames(warp: Boolean): List<String> =
-    listOf(if (warp) tr("Advanced Mesh") else tr("Snapping"), tr("Flip Horizontal"), tr("Flip Vertical"), "Rotate 45°", tr("Fit to Canvas"), tr("Reset"))
+    listOf(if (warp) tr("Advanced Mesh") else tr("Snapping"), tr("Flip Horizontal"), tr("Flip Vertical"), "Rotate 45°", tr("Fit to Canvas"), tr("Pin"), tr("Reset"))
 
 @Composable
 private fun ToolIcons(icons: List<Tool>, lit: Int) {
     val c = LocalPocketColors.current
-    val pitch = spread(PocketSize.ToolIconPitch, icons.size, LocalWidthExtra.current)
+    val pitch = toolPitch(icons.size, LocalWidthExtra.current)
     Row(Modifier.padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(pitch - PocketSize.ToolIconWidth)) {
         icons.forEachIndexed { i, t ->
             val enabled = t.enabled

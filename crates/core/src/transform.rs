@@ -138,10 +138,10 @@ pub struct TransformBox {
     /// The lines the box held in a move has snapped onto, as guides across the canvas: segments
     /// (x0, y0, x1, y1 in turn, canvas pixels); none while it isn't snapped.
     pub snap_lines: Vec<f32>,
-    /// The point turns, scales and flips are about (x, y, canvas pixels), and whether it was moved
-    /// from the box's centre.
+    /// Whether turns, scales and flips are all about the pin, and where that is (x, y, canvas
+    /// pixels).
+    pub pinned: bool,
     pub pivot: Vec<f32>,
-    pub pivot_moved: bool,
 }
 
 /// How finely a warp's lines are sampled for drawing, and its triangles for rendering.
@@ -602,7 +602,7 @@ impl State {
                 x.map(|x| [x, 0.0, x, h]).into_iter().chain(y.map(|y| [0.0, y, w, y])).flatten().collect()
             },
             pivot: vec![t.pivot().x, t.pivot().y],
-            pivot_moved: t.pivot_moved(),
+            pinned: t.pinned(),
         })
     }
 
@@ -824,6 +824,7 @@ impl CanvasSession {
         let mut t = Transform::new(whole.x0 as f32, whole.y0 as f32, whole.width() as f32, whole.height() as f32, hull);
         st.transform_visible = painted;
         t.set_snap_targets(&bounds);
+        t.set_pinned(st.transform_pinned);
         st.transform = Some(t);
         st.scene_flat_for_tool();
         self.shared.frame(st);
@@ -922,7 +923,17 @@ impl CanvasSession {
         st.transform_box()
     }
 
-    /// Puts the point turns, scales and flips are about back at the box's centre. Returns the box.
+    /// Has turns, scales and flips all be about the pin (at the box's centre until it is moved), or
+    /// about the box's own points as they are without it: for the open transform, and those begun
+    /// after it. Returns the open one's box.
+    pub fn transform_set_pinned(&self, pinned: bool) -> Option<TransformBox> {
+        let mut st = self.shared.lock();
+        st.transform_pinned = pinned;
+        st.transform.as_mut()?.set_pinned(pinned);
+        st.transform_box()
+    }
+
+    /// Puts the pin back at the box's centre. Returns the box.
     pub fn transform_centre_pivot(&self) -> Option<TransformBox> {
         let mut st = self.shared.lock();
         st.transform.as_mut()?.centre_pivot();
@@ -1056,27 +1067,27 @@ impl CanvasSession {
     }
 }
 
-/// How far the rotate node sits above the box's top edge, and the box-turning node below its
-/// bottom (points); how near a node a touch must land to take it, and a warp's control point.
-const ROTATE_LIFT: f32 = 34.5;
+/// How far the box-turning node sits below the box's bottom edge (points); how near a node a touch
+/// must land to take it, and a warp's control point.
 const TURN_DROP: f32 = 35.5;
 const GRAB_RADIUS: f32 = 37.5;
 const MESH_GRAB_RADIUS: f32 = 15.0;
-/// How near the pivot a touch must land to take it: near, so that a drag from the middle of the
-/// box still mostly moves it. A box less than this across (points) shows no pivot at its centre,
-/// where it would leave no room to move the box by.
+/// Outside the box a corner is taken from this near (points), to scale; from there on out to this
+/// far, it turns the box.
+const CORNER_REACH: f32 = 14.0;
+const ROTATE_REACH: f32 = 45.0;
+/// How near the pin a touch must land to take it: near, so that a drag from the middle of the box
+/// still mostly moves it.
 const PIVOT_GRAB_RADIUS: f32 = 15.0;
-const PIVOT_BOX_LEAST: f32 = 90.0;
 
 /// The transform box on screen, in window pixels (x, y pairs): its corners (top left, top right,
-/// bottom right, bottom left), the middles of its edges (top, right, bottom, left), the rotate node
-/// above it, the node below it that turns the box alone, the box's up direction, and the pivot (empty where it doesn't show: at the centre of a
-/// box too small to hold it).
+/// bottom right, bottom left), the middles of its edges (top, right, bottom, left), the node
+/// below it that turns the box alone, the box's up direction, and the pin (empty
+/// while it is off).
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct ScreenBox {
     pub corners: Vec<f32>,
     pub edges: Vec<f32>,
-    pub rotate: Vec<f32>,
     pub turn: Vec<f32>,
     pub up: Vec<f32>,
     pub pivot: Vec<f32>,
@@ -1094,16 +1105,10 @@ pub fn shown_mesh_points(advanced: bool) -> Vec<u8> {
     if advanced { (0..16).collect() } else { vec![0, 3, 12, 15] }
 }
 
-/// Where a box with `corners` (canvas pixels) shows through the view `view`, its pivot at `pivot`
-/// (`pivot_moved`: put there, not at the box's centre as it began); `density` is pixels a point.
+/// Where a box with `corners` (canvas pixels) shows through the view `view`, its pin at `pivot`
+/// while it is on (`pinned`), however small the box shows; `density` is pixels a point.
 #[uniffi::export]
-pub fn screen_box(
-    corners: Vec<f32>,
-    pivot: Vec<f32>,
-    pivot_moved: bool,
-    view: Vec<f32>,
-    density: f32,
-) -> Option<ScreenBox> {
+pub fn screen_box(corners: Vec<f32>, pivot: Vec<f32>, pinned: bool, view: Vec<f32>, density: f32) -> Option<ScreenBox> {
     let pts: Vec<(f32, f32)> =
         corners.as_chunks::<2>().0.iter().take(4).map(|&[x, y]| to_screen(x, y, &view)).collect::<Option<_>>()?;
     let [c0, c1, c2, c3] = pts[..] else { return None };
@@ -1116,22 +1121,18 @@ pub fn screen_box(
     let up = if length > 1e-3 { (upward.0 / length, upward.1 / length) } else { (0.0, -1.0) };
     // the box's right, a quarter turn clockwise from up
     let right = (-up.1, up.0);
-    let rotate = (top.0 + up.0 * ROTATE_LIFT * density, top.1 + up.1 * ROTATE_LIFT * density);
     let turn = (
         bottom.0 - up.0 * TURN_DROP * density + right.0 * density,
         bottom.1 - up.1 * TURN_DROP * density + right.1 * density,
     );
-    let across = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
-    let roomy = across(top, bottom).min(across(edges[1], edges[3])) >= PIVOT_BOX_LEAST * density;
     let pivot = match pivot[..] {
-        [x, y] if pivot_moved || roomy => to_screen(x, y, &view).map_or_else(Vec::new, |(x, y)| vec![x, y]),
+        [x, y] if pinned => to_screen(x, y, &view).map_or_else(Vec::new, |(x, y)| vec![x, y]),
         _ => Vec::new(),
     };
     let flat = |ps: &[(f32, f32)]| ps.iter().flat_map(|&(x, y)| [x, y]).collect();
     Some(ScreenBox {
         corners: flat(&corners),
         edges: flat(&edges),
-        rotate: vec![rotate.0, rotate.1],
         turn: vec![turn.0, turn.1],
         up: vec![up.0, up.1],
         pivot,
@@ -1161,12 +1162,11 @@ fn reach_inside(shown: &ScreenBox, density: f32) -> f32 {
 }
 
 /// The handle a touch at window point (`x`, `y`) takes on the box `shown`: the nearest node within
-/// reach, otherwise a move.
+/// reach; just outside a corner, a turn; otherwise a move.
 #[uniffi::export]
 pub fn handle_at(shown: ScreenBox, x: f32, y: f32, density: f32) -> TransformHandle {
     let point = |v: &[f32], i: usize| Some((*v.get(2 * i)?, *v.get(2 * i + 1)?));
-    let mut nodes =
-        vec![(TransformHandle::Rotate, point(&shown.rotate, 0)), (TransformHandle::TurnBox, point(&shown.turn, 0))];
+    let mut nodes = vec![(TransformHandle::TurnBox, point(&shown.turn, 0))];
     for i in 0..4u8 {
         nodes.push((TransformHandle::Corner { index: i }, point(&shown.corners, usize::from(i))));
     }
@@ -1179,8 +1179,14 @@ pub fn handle_at(shown: ScreenBox, x: f32, y: f32, density: f32) -> TransformHan
         .into_iter()
         .filter_map(|(h, at)| at.map(|(px, py)| (h, (px - x).hypot(py - y))))
         .min_by(|a, b| a.1.total_cmp(&b.1));
-    let reach = if inside(&shown.corners, x, y) { reach_inside(&shown, density) } else { GRAB_RADIUS * density };
+    let within = inside(&shown.corners, x, y);
+    let reach = if within { reach_inside(&shown, density) } else { GRAB_RADIUS * density };
     match nearest {
+        Some((TransformHandle::Corner { .. }, d))
+            if !within && d > CORNER_REACH * density && d <= ROTATE_REACH * density && pivot_off.is_none() =>
+        {
+            TransformHandle::Rotate
+        }
         // the pivot over a node it is on
         Some((h, d)) if d <= reach && pivot_off.is_none_or(|p| p > d + 0.5) => h,
         _ if pivot_off.is_some() => TransformHandle::Pivot,
@@ -1230,7 +1236,6 @@ mod handles {
         let shown = ScreenBox {
             corners: flat(&[(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]),
             edges: flat(&[(w / 2.0, 0.0), (w, h / 2.0), (w / 2.0, h), (0.0, h / 2.0)]),
-            rotate: flat(&[(w / 2.0, -ROTATE_LIFT * 2.0)]),
             turn: flat(&[(w / 2.0, h + TURN_DROP * 2.0)]),
             up: vec![sin, -cos],
             pivot: Vec::new(),
@@ -1254,11 +1259,16 @@ mod handles {
             assert_eq!(taken(46.0, 200.0), TransformHandle::Edge { index: 1 });
             // beside it, a node is taken from as far as ever
             assert_eq!(taken(-60.0, 200.0), TransformHandle::Edge { index: 3 });
-            assert_eq!(taken(110.0, 410.0), TransformHandle::Corner { index: 2 });
-            assert_eq!(taken(25.0, -60.0), TransformHandle::Rotate);
+            assert_eq!(taken(65.0, 415.0), TransformHandle::Corner { index: 2 });
+            assert_eq!(taken(25.0, -60.0), TransformHandle::Edge { index: 0 });
+            // a little further out from any corner, all round it, turns the box
+            for (x, y) in [(-30.0, -30.0), (-60.0, 0.0), (80.0, -30.0), (110.0, 410.0), (-30.0, 430.0)] {
+                assert_eq!(taken(x, y), TransformHandle::Rotate, "{angle}: at {x}, {y}");
+            }
+            assert_eq!(taken(-70.0, -70.0), TransformHandle::Move, "{angle}: past it");
             // a roomy box's nodes are taken from as far inside as outside
             let (shown, at) = shown_box(600.0, 600.0, angle);
-            for (x, y) in [(50.0, 50.0), (-50.0, -50.0)] {
+            for (x, y) in [(50.0, 50.0), (-15.0, -15.0)] {
                 let (x, y) = at(x, y);
                 assert_eq!(handle_at(shown.clone(), x, y, 2.0), TransformHandle::Corner { index: 0 });
             }
@@ -1454,30 +1464,39 @@ mod handles {
     fn a_box_shows_its_nodes_and_a_touch_takes_the_nearest() {
         let view = vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         let corners = vec![0.0, 0.0, 100.0, 0.0, 100.0, 100.0, 0.0, 100.0];
-        let shown = screen_box(corners.clone(), vec![50.0, 50.0], false, view.clone(), 1.0).unwrap();
+        let shown = screen_box(corners.clone(), vec![50.0, 50.0], true, view.clone(), 1.0).unwrap();
         assert_eq!(shown.edges, vec![50.0, 0.0, 100.0, 50.0, 50.0, 100.0, 0.0, 50.0]);
-        assert_eq!(shown.rotate, vec![50.0, -34.5]);
         assert_eq!(shown.turn, vec![51.0, 135.5]);
         assert_eq!(handle_at(shown.clone(), 3.0, 4.0, 1.0), TransformHandle::Corner { index: 0 });
-        assert_eq!(handle_at(shown.clone(), 50.0, -30.0, 1.0), TransformHandle::Rotate);
-        // the pivot, from near it; the box from anywhere else in it
+        assert_eq!(handle_at(shown.clone(), 50.0, -30.0, 1.0), TransformHandle::Edge { index: 0 });
+        assert_eq!(handle_at(shown.clone(), -8.0, -8.0, 1.0), TransformHandle::Corner { index: 0 });
+        for (x, y) in [(-20.0, -20.0), (120.0, -20.0), (120.0, 120.0), (-20.0, 120.0)] {
+            assert_eq!(handle_at(shown.clone(), x, y, 1.0), TransformHandle::Rotate);
+        }
+        // the pin, from near it; the box from anywhere else in it
         assert_eq!(shown.pivot, vec![50.0, 50.0]);
         assert_eq!(handle_at(shown.clone(), 52.0, 57.0, 1.0), TransformHandle::Pivot);
         assert_eq!(handle_at(shown.clone(), 50.0, 66.0, 1.0), TransformHandle::Move);
         assert_eq!(handle_at(shown, 50.0, 70.0, 1.0), TransformHandle::Edge { index: 2 });
-        // on a corner, it is taken over the corner; the corner still is from the other side of it
+        // on a corner, it is taken over the corner; the box still turns from outside it
         let on_corner = screen_box(corners.clone(), vec![0.0, 0.0], true, view.clone(), 1.0).unwrap();
         assert_eq!(handle_at(on_corner.clone(), 3.0, 4.0, 1.0), TransformHandle::Pivot);
-        assert_eq!(handle_at(on_corner.clone(), -20.0, -10.0, 1.0), TransformHandle::Corner { index: 0 });
+        assert_eq!(handle_at(on_corner.clone(), -20.0, -10.0, 1.0), TransformHandle::Rotate);
         assert_eq!(handle_at(on_corner, 50.0, 50.0, 1.0), TransformHandle::Move);
-        // seen small, the box is moved from its middle, unless the pivot was put somewhere
-        let half = vec![0.5, 0.0, 0.0, 0.5, 0.0, 0.0];
-        let small = screen_box(corners.clone(), vec![50.0, 50.0], false, half.clone(), 1.0).unwrap();
-        assert!(small.pivot.is_empty());
-        assert_ne!(handle_at(small, 25.0, 25.0, 1.0), TransformHandle::Pivot);
-        let put = screen_box(corners, vec![200.0, 60.0], true, half, 1.0).unwrap();
-        assert_eq!(put.pivot, vec![100.0, 30.0]);
-        assert_eq!(handle_at(put, 101.0, 30.0, 1.0), TransformHandle::Pivot);
+        // off, there is none, wherever it was left: the box is moved from its middle
+        let off = screen_box(corners.clone(), vec![50.0, 50.0], false, view.clone(), 1.0).unwrap();
+        assert!(off.pivot.is_empty());
+        assert_eq!(handle_at(off, 50.0, 50.0, 1.0), TransformHandle::Move);
+        // on, it shows and is taken however far the canvas is zoomed out
+        for zoom in [0.5, 0.1, 0.01] {
+            let out = vec![zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+            for at in [vec![50.0, 50.0], vec![200.0, 60.0]] {
+                let small = screen_box(corners.clone(), at.clone(), true, out.clone(), 1.0).unwrap();
+                let (x, y) = (at[0] * zoom, at[1] * zoom);
+                assert_eq!(small.pivot, vec![x, y]);
+                assert_eq!(handle_at(small, x, y, 1.0), TransformHandle::Pivot, "{at:?} at {zoom}");
+            }
+        }
         // a warp's corner points, and its inner ones only with the advanced mesh
         let mesh: Vec<f32> = (0..16).flat_map(|i| [(i % 4) as f32 * 30.0, (i / 4) as f32 * 30.0]).collect();
         assert_eq!(

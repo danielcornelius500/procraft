@@ -1364,6 +1364,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Roundness Vertical Jitter", "縦方向の真円率ジッター"),
     ("Rubbing three fingers back and forth clears the layer", "3本指で往復してレイヤーの内容を消去"),
     ("SVG", "SVG"),
+    ("Same for all tools", "すべてのツールで共通"),
     ("Saturation", "彩度"),
     ("Save", "保存"),
     ("Save & Load", "保存と読み込み"),

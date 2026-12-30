@@ -1409,6 +1409,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Inaalis ang laman ng layer sa pabalik-balik na pagkuskos ng tatlong daliri",
     ),
     ("SVG", "SVG"),
+    ("Same for all tools", "Pareho sa lahat ng tool"),
     ("Saturation", "Saturation"),
     ("Save", "I-save"),
     ("Save & Load", "I-save at i-load"),

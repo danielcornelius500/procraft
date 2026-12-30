@@ -91,6 +91,8 @@ const TAB_IN_S: f32 = 0.2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     TipAttachment,
+    /// Pressure and Smoothing: the same for every tool, or each its own.
+    SmoothingSame,
     InsertFile,
     InsertPhoto,
     /// Insert a file or a photo, or Paste, swiped open: what they bring goes on a private layer.
@@ -586,21 +588,21 @@ fn plugins_list_height(ctx: &egui::Context, prefs: &Prefs, store: &StoreUi, fold
 }
 
 /// Pressure and Smoothing's sliders.
-fn smoothing_rows(prefs: &Prefs) -> Vec<Row> {
+fn smoothing_rows(set: &crate::prefs::Smoothing) -> Vec<Row> {
     let percent = |v: f32| if v <= 0.0 { tr("None").to_owned() } else { format!("{:.1}%", v * 100.0) };
     vec![
-        Row::Slide(tr("Stabilization"), percent(prefs.stabilization), prefs.stabilization, 64.0, Slid::Stabilization),
+        Row::Slide(tr("Stabilization"), percent(set.stabilization), set.stabilization, 64.0, Slid::Stabilization),
         Row::Slide(
             tr("Motion Filtering"),
-            percent(prefs.motion_filtering),
-            prefs.motion_filtering,
+            percent(set.motion_filtering),
+            set.motion_filtering,
             64.0,
             Slid::MotionFiltering,
         ),
         Row::Slide(
             tr("Motion Filtering Expression"),
-            percent(prefs.motion_expression),
-            prefs.motion_expression,
+            percent(set.motion_expression),
+            set.motion_expression,
             64.0,
             Slid::MotionExpression,
         ),
@@ -649,6 +651,8 @@ pub struct Actions {
     scaling_row: Option<Rect>,
     /// Pressure and Smoothing's curve.
     curve: crate::curve::CurveEditor,
+    /// The tool whose Pressure and Smoothing shows, while each has its own ([`crate::prefs::SMOOTHED`]).
+    smoothed: usize,
     /// The artwork paints on a model: its tabs have 3D in Video's place.
     model_tabs: bool,
     /// The rows with a private action swiped (by group and row), until the tab changes or the
@@ -1312,8 +1316,12 @@ impl Actions {
                     }
                     Page::Pressure => {
                         let curve = ACTIONS_WIDTH - 24.0 - 14.0;
+                        let tools = if prefs.smoothing_per_tool { SMOOTHED_HEIGHT + 16.0 } else { 0.0 };
                         let rows = 20.0
-                            + group_height(&smoothing_rows(prefs))
+                            + ROW_HEIGHT
+                            + 16.0
+                            + tools
+                            + group_height(&smoothing_rows(&prefs.smoothing))
                             + 16.0
                             + ROW_HEIGHT
                             + 24.0
@@ -1396,7 +1404,14 @@ impl Actions {
                 Some(Act::Prefs)
             }
             Some(Tapped::Act(Act::TipAttachment)) => {
-                prefs.tip_attached = !prefs.tip_attached;
+                let set = prefs.smoothing_of(self.smoothed);
+                set.tip_attached = !set.tip_attached;
+                Some(Act::Prefs)
+            }
+            Some(Tapped::Act(Act::SmoothingSame)) => {
+                prefs.set_smoothing_per_tool(!prefs.smoothing_per_tool);
+                self.smoothed = 0;
+                self.curve.close();
                 Some(Act::Prefs)
             }
             Some(Tapped::Act(Act::RightHanded)) => {
@@ -1412,7 +1427,7 @@ impl Actions {
                 Some(Act::Prefs)
             }
             Some(Tapped::Act(Act::ResetInput)) => {
-                prefs.reset_input();
+                prefs.smoothing_of(self.smoothed).reset();
                 Some(Act::Prefs)
             }
             Some(Tapped::Act(Act::PluginPlaced(i))) => self.plugin_placed(showing, prefs, i),
@@ -1432,9 +1447,9 @@ impl Actions {
                         prefs.rapid_undo_delay = RAPID_UNDO_MIN_S + at * (RAPID_UNDO_MAX_S - RAPID_UNDO_MIN_S);
                     }
                     Slid::SelectionVisibility => prefs.selection_visibility = at,
-                    Slid::Stabilization => prefs.stabilization = at,
-                    Slid::MotionFiltering => prefs.motion_filtering = at,
-                    Slid::MotionExpression => prefs.motion_expression = at,
+                    Slid::Stabilization => prefs.smoothing_of(self.smoothed).stabilization = at,
+                    Slid::MotionFiltering => prefs.smoothing_of(self.smoothed).motion_filtering = at,
+                    Slid::MotionExpression => prefs.smoothing_of(self.smoothed).motion_expression = at,
                     Slid::Plugin(_) => {}
                 }
                 Some(Act::Prefs)
@@ -1465,7 +1480,7 @@ impl Actions {
         if self.page != Page::Pressure {
             self.curve.close();
         }
-        if self.curve.menu(ctx, &mut prefs.curve) {
+        if self.curve.menu(ctx, &mut prefs.smoothing_of(self.smoothed).curve) {
             act = Some(Act::Prefs);
         }
         // another page: it slides in
@@ -2133,7 +2148,8 @@ impl Actions {
         changed.then_some(Tapped::Act(Act::Prefs))
     }
 
-    /// Pressure and Smoothing: the app's stabilization, motion filtering and its expression, Tip
+    /// Pressure and Smoothing: whether every tool's are the same and, if not, whose show; the
+    /// app's stabilization, motion filtering and its expression, Tip
     /// Attachment, the pressure curve every stroke goes through, and Reset all.
     fn pressure_page(&mut self, ui: &mut Ui, look: &mut Look, body: Rect, prefs: &mut Prefs) -> Option<Tapped> {
         if self.page_header(ui, look, body, tr("Pressure & Smoothing")) {
@@ -2152,11 +2168,24 @@ impl Actions {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     let width = ui.available_width();
                     ui.add_space(20.0);
-                    tapped = group_view(ui, &smoothing_rows(prefs), 0, &mut self.swipes).0;
+                    let same =
+                        [Row::Switch(tr("Same for all tools"), !prefs.smoothing_per_tool, Some(Act::SmoothingSame))];
+                    tapped = group_view(ui, &same, 3, &mut self.swipes).0;
+                    ui.add_space(16.0);
+                    if prefs.smoothing_per_tool {
+                        let (row, _) = ui.allocate_exact_size(vec2(width, SMOOTHED_HEIGHT), Sense::hover());
+                        if let Some(tool) = smoothed_tools(ui, row, self.smoothed) {
+                            self.smoothed = tool;
+                            self.curve.close();
+                        }
+                        ui.add_space(16.0);
+                    }
+                    let set = prefs.smoothing_of(self.smoothed);
+                    tapped = tapped.or(group_view(ui, &smoothing_rows(set), 0, &mut self.swipes).0);
                     ui.add_space(16.0);
                     // with no filtering it has nothing to do
-                    let can = (prefs.motion_filtering > 0.0).then_some(Act::TipAttachment);
-                    let tip = [Row::Switch(tr("Tip Attachment"), prefs.tip_attached, can)];
+                    let can = (set.motion_filtering > 0.0).then_some(Act::TipAttachment);
+                    let tip = [Row::Switch(tr("Tip Attachment"), set.tip_attached, can)];
                     tapped = tapped.or(group_view(ui, &tip, 1, &mut self.swipes).0);
                     ui.add_space(24.0);
                     let (label, _) = ui.allocate_exact_size(vec2(width, 19.0), Sense::hover());
@@ -2172,7 +2201,7 @@ impl Actions {
                     );
                     let (band, _) = ui.allocate_exact_size(vec2(width, width - 14.0), Sense::hover());
                     let square = band.shrink2(vec2(7.0, 0.0));
-                    if self.curve.show(ui, square, &mut prefs.curve, &crate::curve::ACTIONS, "pressure") {
+                    if self.curve.show(ui, square, &mut set.curve, &crate::curve::ACTIONS, "pressure") {
                         tapped = Some(Tapped::Act(Act::Prefs));
                     }
                     ui.add_space(27.0);
@@ -3291,6 +3320,31 @@ fn choice_group(ui: &Ui, rect: Rect, labels: &[&str], chosen: usize, g: usize) -
             tapped = Some(i);
         }
         y += CHOICE_HEIGHT;
+    }
+    tapped
+}
+
+/// How tall the row of tools over their own Pressure and Smoothing is.
+const SMOOTHED_HEIGHT: f32 = 40.0;
+
+/// The tools with Pressure and Smoothing of their own side by side in `rect`, the one showing in
+/// blue. Returns another one tapped.
+fn smoothed_tools(ui: &Ui, rect: Rect, shown: usize) -> Option<usize> {
+    let round = rect.height() / 2.0;
+    ui.painter().rect_filled(rect, round, argb(ACTIONS_GROUP));
+    let slot = rect.width() / crate::prefs::SMOOTHED.len() as f32;
+    let mut tapped = None;
+    for (i, label) in crate::prefs::SMOOTHED.into_iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(rect.left() + slot * i as f32, rect.top()), vec2(slot, rect.height()));
+        if i == shown {
+            ui.painter().rect_filled(cell.shrink(3.0), round - 3.0, argb(pc::ACCENT));
+        }
+        let ink = if i == shown { Color32::WHITE } else { argb(PANEL_TITLE) };
+        text_in(ui.painter(), cell.center(), Align2::CENTER_CENTER, tr(label), 16.0, Weight::Medium, ink, slot - 20.0);
+        let response = ui.interact(cell, ui.scope_id().with(("smoothed", i)), Sense::click());
+        if response.clicked() && i != shown {
+            tapped = Some(i);
+        }
     }
     tapped
 }

@@ -1355,6 +1355,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Roundness Vertical Jitter", "Dikey yuvarlaklık değişkenliği"),
     ("Rubbing three fingers back and forth clears the layer", "Üç parmağı ileri geri sürtmek katmanı temizler"),
     ("SVG", "SVG"),
+    ("Same for all tools", "Tüm araçlar için aynı"),
     ("Saturation", "Doygunluk"),
     ("Save", "Kaydet"),
     ("Save & Load", "Kaydet ve Yükle"),

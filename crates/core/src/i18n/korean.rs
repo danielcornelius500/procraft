@@ -1340,6 +1340,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Roundness Vertical Jitter", "세로 원형률 지터"),
     ("Rubbing three fingers back and forth clears the layer", "세 손가락으로 문질러 레이어 내용 지우기"),
     ("SVG", "SVG"),
+    ("Same for all tools", "모든 도구에 동일하게"),
     ("Saturation", "채도"),
     ("Save", "저장"),
     ("Save & Load", "저장 및 불러오기"),

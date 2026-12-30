@@ -1409,6 +1409,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Roundness Vertical Jitter", "Variação vertical do arredondamento"),
     ("Rubbing three fingers back and forth clears the layer", "Esfregue a tela com três dedos para limpar a camada"),
     ("SVG", "SVG"),
+    ("Same for all tools", "Igual para todas as ferramentas"),
     ("Saturation", "Saturação"),
     ("Save", "Salvar"),
     ("Save & Load", "Salvar e carregar"),

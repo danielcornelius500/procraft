@@ -20,6 +20,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "\n\nIt was the tablet's driver. ProCraft now starts without the driver's WinTab until it is updated: the pen's pressure comes through Windows Ink, if the tablet's settings have it on.",
         "\n\n它是平板電腦的驅動程式。 ProCraft 現在在沒有驅動程式 WinTab 的情況下啟動，直到它更新為止：筆的壓力來自 Windows Ink，如果平板電腦的設定已啟用。",
     ),
+    ("Same for all tools", "所有工具相同"),
     ("\n\nStart it again to try another graphics backend.", "\n\n重新啟動 ProCraft 以嘗試其他圖形後端。"),
     ("1 brush imported, {0} drawn by the built-in reader.", "已匯入 1 支筆刷，其中 {0} 支由內建讀取器渲染。"),
     ("1 brush imported.", "已匯入 1 支筆刷。"),

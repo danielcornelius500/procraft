@@ -1,5 +1,5 @@
 //! Transform, as the Android app's (ui/TransformUi.kt): the box over what moves (its dashed edges,
-//! its nodes, the rotate node above it and the box-turning node below it; a warp's lines and
+//! its nodes, a turn from just outside its corners, and the box-turning node below it; a warp's lines and
 //! control points), and the floating toolbar at the foot of the window (Freeform, Uniform,
 //! Distort and Warp; Snapping or Advanced Mesh, the flips, Rotate 45°, Fit to Canvas,
 //! Interpolation, Reset) with its popovers, and a node's numbers typed in (transform_numeric.rs).
@@ -21,8 +21,6 @@ use crate::look::{Look, Press, Themed, Weight, argb, mix, pc, tap_or_hold, text}
 use crate::transform_numeric::Numeric;
 
 pub(crate) const NODE_BLUE: u32 = 0xFF0171EA;
-const ROTATE_GREEN: u32 = 0xFF00E607;
-const ROTATE_LINE: u32 = 0xFF00E400;
 const TURN_ORANGE: u32 = 0xFFFEB800;
 const TURN_LINE: u32 = 0xFFFEBF00;
 pub(crate) const DASH: u32 = 0xE6000000;
@@ -55,6 +53,8 @@ const SEGMENT_GAP: f32 = 11.33;
 const SEGMENT_GAP_TIGHT: f32 = 2.0;
 /// The toolbar's buttons with room (narrower where the window is), and the gap between them.
 pub(crate) const BUTTON_ROOMY: f32 = 89.0;
+/// How many buttons the transform's toolbar has.
+const BUTTONS: usize = 8;
 const BUTTON_HEIGHT: f32 = 60.0;
 const BUTTON_GAP: f32 = 19.0;
 /// The popovers over the toolbar.
@@ -98,6 +98,7 @@ enum Asked {
     Action(TransformAction),
     Popup(Popup),
     AdvancedMesh,
+    Pin,
     Background,
     /// Reset held: the transform ends with it.
     ResetAndLeave,
@@ -111,6 +112,8 @@ pub struct Transform {
     interpolation: Interpolation,
     guides: GuideSettings,
     advanced: bool,
+    /// Turns, scales and flips are about the pin.
+    pinned: bool,
     popup: Popup,
     /// The node held and where (window pixels); a rotate or box-turning node let go, where, and when.
     held: Option<(TransformHandle, Pos2)>,
@@ -130,6 +133,7 @@ impl Default for Transform {
             interpolation: Interpolation::Bilinear,
             guides: GuideSettings::default(),
             advanced: false,
+            pinned: false,
             popup: Popup::None,
             held: None,
             let_go: None,
@@ -145,6 +149,7 @@ impl Transform {
     pub fn begin(&mut self, session: &CanvasSession) -> Result<(), String> {
         session.transform_set_interpolation(self.interpolation);
         session.transform_set_guides(self.guides);
+        session.transform_set_pinned(self.pinned);
         let Some(shown) = session.transform_begin() else { return Err(session.transform_refusal()) };
         // a warp lays its mesh over what began
         self.shown = session.transform_set_kind(self.kind).or(Some(shown));
@@ -192,12 +197,12 @@ impl Transform {
 
     pub fn let_go(&mut self, handle: TransformHandle, at: Pos2) {
         self.held = None;
-        if matches!(handle, TransformHandle::Rotate | TransformHandle::TurnBox) {
+        if handle == TransformHandle::TurnBox {
             self.let_go = Some((handle, at, Instant::now()));
         }
     }
 
-    /// A node tapped: its numbers to type, the angle's for the rotate node, beside it at `at`
+    /// A node tapped: its numbers to type, the angle's from just outside a corner, beside it at `at`
     /// (points), on the box's `right` side or its left.
     pub fn numbers(&mut self, angle: bool, at: Pos2, right: bool) {
         self.popup = Popup::None;
@@ -226,6 +231,11 @@ impl Transform {
                     self.advanced = !self.advanced;
                     session.set_touch_transforming(Some(TransformTouch { advanced_mesh: self.advanced }));
                 }
+                Asked::Pin => {
+                    self.popup = Popup::None;
+                    self.pinned = !self.pinned;
+                    self.moved(session.transform_set_pinned(self.pinned));
+                }
                 Asked::Background => self.popup = Popup::None,
                 Asked::ResetAndLeave => {
                     session.transform_apply(TransformAction::Reset);
@@ -248,7 +258,25 @@ impl Transform {
         }
     }
 
-    /// The box: dashed edges, its nodes, the rotate node and the box-turning node (or a warp's
+    /// Where the pointer turns the box: `pointer` (points) hovering just outside a corner, or
+    /// where a turn held has gone; and the way out from the box's middle there.
+    pub fn turning_at(&self, session: &CanvasSession, pointer: Option<Pos2>, ppp: f32) -> Option<(Pos2, egui::Vec2)> {
+        let b = self.shown.as_ref().filter(|_| self.on)?;
+        let warp = self.kind == TransformKind::Warp && b.mesh.len() == 32;
+        let s = procraft_core::screen_box(b.corners.clone(), b.pivot.clone(), b.pinned, session.view_matrix(), ppp)?;
+        let corners = s.corners.as_chunks::<2>().0;
+        let middle = corners.iter().fold(vec2(0.0, 0.0), |sum, &[x, y]| sum + vec2(x, y)) / (4.0 * ppp);
+        let at = match self.held {
+            Some((TransformHandle::Rotate, at)) => at / ppp,
+            Some(_) => return None,
+            None => pointer.filter(|p| {
+                !warp && procraft_core::handle_at(s, p.x * ppp, p.y * ppp, ppp) == TransformHandle::Rotate
+            })?,
+        };
+        Some((at, (at - middle.to_pos2()).normalized()))
+    }
+
+    /// The box: dashed edges, its nodes and the box-turning node (or a warp's
     /// lines and control points).
     fn overlay(&mut self, ctx: &egui::Context, session: &CanvasSession) {
         let Some(b) = self.shown.clone() else { return };
@@ -308,14 +336,14 @@ impl Transform {
         for &[x0, y0, x1, y1] in b.snap_lines.as_chunks::<4>().0 {
             painter.line_segment([point(x0, y0), point(x1, y1)], Stroke::new(1.0, argb(SNAP_GUIDE)));
         }
-        let Some(s) = procraft_core::screen_box(b.corners, b.pivot, b.pivot_moved, view, ppp) else { return };
+        let Some(s) = procraft_core::screen_box(b.corners, b.pivot, b.pinned, view, ppp) else { return };
         let at = |v: &[f32], i: usize| match (v.get(2 * i), v.get(2 * i + 1)) {
             (Some(&x), Some(&y)) => pos2(x, y) / ppp,
             _ => Pos2::ZERO,
         };
         let corners: Vec<Pos2> = (0..4).map(|i| at(&s.corners, i)).collect();
         let edges: Vec<Pos2> = (0..4).map(|i| at(&s.edges, i)).collect();
-        // the rotate and box-turning nodes follow the pointer while held, and spring back when let go
+        // the box-turning node follows the pointer while held, and springs back when let go
         if self.let_go.is_some_and(|(_, _, since)| since.elapsed().as_secs_f32() >= HANDLE_RETURN) {
             self.let_go = None;
         } else if self.let_go.is_some() {
@@ -332,14 +360,12 @@ impl Transform {
             }
             rest
         };
-        let rotate = placed(TransformHandle::Rotate, at(&s.rotate, 0));
         let turn = placed(TransformHandle::TurnBox, at(&s.turn, 0));
         let mut outline = corners.clone();
         outline.extend(corners.first());
         painter.extend(Shape::dashed_line_with_offset(&outline, Stroke::new(1.0, argb(DASH_GAP)), &[5.0], &[5.0], 5.0));
         painter.extend(Shape::dashed_line_with_offset(&outline, Stroke::new(1.0, argb(DASH)), &[5.0], &[5.0], 0.0));
-        if let (Some(&top), Some(&bottom)) = (edges.first(), edges.get(2)) {
-            painter.line_segment([top, rotate], Stroke::new(1.0, argb(ROTATE_LINE)));
+        if let Some(&bottom) = edges.get(2) {
             painter.line_segment([bottom, turn], Stroke::new(1.0, argb(TURN_LINE)));
         }
         for (i, &p) in corners.iter().enumerate() {
@@ -348,7 +374,6 @@ impl Transform {
         for (i, &p) in edges.iter().enumerate() {
             node(&painter, p, argb(NODE_BLUE), scale(TransformHandle::Edge { index: i as u8 }));
         }
-        node(&painter, rotate, argb(ROTATE_GREEN), scale(TransformHandle::Rotate));
         // the box-turning node is a square, turned with the box
         let k = scale(TransformHandle::TurnBox);
         let up = vec2(s.up.first().copied().unwrap_or(0.0), s.up.get(1).copied().unwrap_or(-1.0));
@@ -377,7 +402,7 @@ impl Transform {
         ];
         let all = [TransformKind::Freeform, TransformKind::Uniform, TransformKind::Distort, TransformKind::Warp];
         let warp = self.kind == TransformKind::Warp;
-        let buttons: [Button; 7] = [
+        let buttons: [Button; BUTTONS] = [
             if warp {
                 Button::new(&ADVANCED_MESH, tr("Advanced Mesh"), 28.8).active(self.advanced)
             } else {
@@ -389,6 +414,8 @@ impl Transform {
             Button::new(&icons::FIT_TO_CANVAS, tr("Fit to Canvas"), 35.0),
             Button::new(&icons::INTERPOLATION, interpolation_name(self.interpolation, true), 44.0)
                 .active(self.popup == Popup::Interpolation),
+            // (a warp has no pin)
+            Button::new(&icons::SWIPE_PIN, tr("Pin"), 25.0).active(self.pinned && !warp).enabled(!warp),
             Button::new(&icons::TRANSFORM_RESET, tr("Reset"), 44.0).holds(),
         ];
         let tapped = floating_toolbar(ctx, look, "transform toolbar", BUTTON_ROOMY, &kinds, &buttons, 43.0)?;
@@ -402,6 +429,7 @@ impl Transform {
             Tapped::Button(3) => Asked::Action(TransformAction::Rotate45),
             Tapped::Button(4) => Asked::Action(TransformAction::FitToCanvas),
             Tapped::Button(5) => Asked::Popup(Popup::Interpolation),
+            Tapped::Button(6) => Asked::Pin,
             Tapped::Button(_) => Asked::Action(TransformAction::Reset),
             Tapped::Held => Asked::ResetAndLeave,
         })
@@ -413,7 +441,7 @@ impl Transform {
             return;
         }
         let index = if self.popup == Popup::Snapping { 0 } else { 5 };
-        let (tip_x, tip_y) = button_tip(ctx, BUTTON_ROOMY, index, 7);
+        let (tip_x, tip_y) = button_tip(ctx, BUTTON_ROOMY, index, BUTTONS);
         let screen = ctx.content_rect();
         let body_height = match self.popup {
             Popup::Interpolation => 40.0 + 10.0 + 40.0 * 3.0 + 2.0,
@@ -555,7 +583,7 @@ impl Transform {
     }
 }
 
-/// The pivot (what turns, scales and flips are about): a ring with a dot in it and four
+/// The pin (what turns, scales and flips are about while it is on): a ring with a dot in it and four
 /// short arms out of it, blue edged in white, so that it shows on any artwork and is told from the
 /// nodes; `scale` times its size.
 fn pivot_mark(painter: &egui::Painter, at: Pos2, scale: f32) {
@@ -568,6 +596,30 @@ fn pivot_mark(painter: &egui::Painter, at: Pos2, scale: f32) {
         painter.circle_stroke(at, ring, stroke);
         for way in [vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0), vec2(0.0, -1.0)] {
             painter.line_segment([at + way * ring, at + way * (arm + past)], stroke);
+        }
+    }
+}
+
+/// The pointer where a drag turns the box, at `at`: an arc with an arrowhead at each end, bowed
+/// `out` from the box as its corner is, dark on a light edge.
+pub(crate) fn turn_pointer(painter: &egui::Painter, at: Pos2, out: egui::Vec2) {
+    const RADIUS: f32 = 11.0;
+    const SPREAD: f32 = 0.95;
+    const HEAD: f32 = 5.0;
+    let middle = at - out * RADIUS * 0.8;
+    let way = |turn: f32| egui::emath::Rot2::from_angle(turn) * out;
+    let arc: Vec<Pos2> = (0..=16).map(|i| middle + way(SPREAD * (i as f32 / 8.0 - 1.0)) * RADIUS).collect();
+    for (past, colour) in [(1.5, Color32::WHITE), (0.0, Color32::BLACK)] {
+        painter.add(PathShape::line(arc.clone(), Stroke::new(1.75 + 2.0 * past, colour)));
+        for side in [-1.0, 1.0] {
+            let end = way(SPREAD * side);
+            // on along the arc, a little in as it bends
+            let on = (end.rot90() * side - end * 0.25).normalized();
+            let across = on.rot90();
+            let base = middle + end * RADIUS - on * (0.5 + past);
+            let (tip, wide) = (HEAD + 2.6 * past, HEAD * 0.75 + 1.4 * past);
+            let head = vec![base + on * tip, base + across * wide, base - across * wide];
+            painter.add(Shape::convex_polygon(head, colour, Stroke::NONE));
         }
     }
 }
@@ -956,7 +1008,7 @@ mod tests {
 
     /// The transform toolbar's and the selection toolbar's layouts in a window `width` wide.
     fn transform(width: f32) -> ToolbarFit {
-        toolbar_layout(width, 7, BUTTON_ROOMY, 50.0)
+        toolbar_layout(width, BUTTONS, BUTTON_ROOMY, 50.0)
     }
 
     fn selection(width: f32) -> ToolbarFit {
@@ -966,7 +1018,7 @@ mod tests {
     #[test]
     fn with_room_the_toolbars_are_as_measured_in_landscape() {
         for width in [1133.0, 1280.0, 2000.0] {
-            assert_eq!((transform(width).width, transform(width).button), (769.0, 89.0));
+            assert_eq!((transform(width).width, transform(width).button), (877.0, 89.0));
             assert_eq!((selection(width).width, selection(width).button), (829.0, 83.0));
             assert!(transform(width).names && selection(width).names);
         }
@@ -974,10 +1026,10 @@ mod tests {
 
     #[test]
     fn an_upright_window_has_the_toolbars_measured_upright() {
-        // 728 wide on a 744 window: buttons 83 wide, and the selection's 70 wide
+        // 728 wide on a 744 window: buttons 70 wide
         let (t, s) = (transform(744.0), selection(744.0));
         assert_eq!((t.width, s.width), (728.0, 728.0));
-        assert!((t.button - 83.0).abs() < 0.5 && (s.button - 70.0).abs() < 0.5, "{t:?} {s:?}");
+        assert!((t.button - 70.0).abs() < 0.5 && (s.button - 70.0).abs() < 0.5, "{t:?} {s:?}");
         assert!(t.names && s.names && t.icon_scale == 1.0 && s.icon_scale == 1.0);
     }
 
@@ -988,7 +1040,7 @@ mod tests {
     fn the_toolbars_fit_every_window_and_their_buttons_never_overlap() {
         for w in 300..=2000 {
             let width = w as f32;
-            for (fit, count, icon) in [(transform(width), 7.0, 50.0), (selection(width), 8.0, 44.0)] {
+            for (fit, count, icon) in [(transform(width), BUTTONS as f32, 50.0), (selection(width), 8.0, 44.0)] {
                 assert!(fit.width <= width - 16.0 + 0.01, "{w}");
                 let row = fit.button * count + BUTTON_GAP * (count - 1.0) + 32.0;
                 assert!((fit.width - row).abs() < 0.01, "{w}");

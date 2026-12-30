@@ -10826,6 +10826,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         transformBox = session?.transformApply(action) ?: transformBox
     }
 
+    /** The pin on or off: turns, scales and flips all about it, wherever it is put. */
+    fun toggleTransformPin() {
+        transformPopup = TransformPopup.NONE
+        transformBox = session?.transformSetPinned(transformBox?.pinned != true) ?: transformBox
+    }
+
     /** The box after a drag step on the canvas. */
     fun transformMoved(box: TransformBox?) {
         if (box != null) transformBox = box

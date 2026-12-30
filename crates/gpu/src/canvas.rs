@@ -7682,14 +7682,14 @@ impl Canvas {
     }
 
     /// Whether the open stroke can show its tip laid in place (see [`Canvas::set_in_place_tip`]): a
-    /// stroke painting its layer as it goes (wet or dry, a dual brush's too), where it can go back
-    /// over what it laid (compute passes, not into a layer's store).
+    /// stroke painting its layer as it goes (wet or dry, a dual brush's too) or smudging it, where it
+    /// can go back over what it laid (compute passes, not into a layer's store).
     pub fn shows_in_place_tip(&self) -> bool {
         self.tips_ahead
             && self.rewinds
             && self.pipelines.compute.is_some()
             && self.pipelines.fragments.is_none()
-            && self.active.is_some_and(|a| !a.pencil && a.style.paints_in_place() && a.style.store == 0)
+            && self.active.is_some_and(|a| !a.pencil && a.style.in_place() && a.style.store == 0)
     }
 
     /// The open stroke's tip, one painting in place: its stamps as they'd be laid were it to end
@@ -13383,11 +13383,12 @@ impl Canvas {
                 .get(&target)
                 .is_some_and(|l| l.texture.usage().contains(wgpu::TextureUsages::STORAGE_BINDING));
         // (and to take off its tip laid in place, see `Canvas::set_in_place_tip`)
-        let relays = self.may_lay_again;
+        // (a smudge is never laid again: only for its tip)
+        let relays = self.may_lay_again && wet_paint;
         // (with what the stroke before worked in, where the canvas keeps it)
         let (kept_wet, kept_marks) =
             self.kept_stroke.take().map_or((None, None), |kept| kept.take(encoder, tile, keeps.amount));
-        let rewind = (wet_paint && self.rewinds && (relays || self.tips_ahead) && !in_fragments && store.is_none())
+        let rewind = (self.rewinds && (relays || self.tips_ahead) && !in_fragments && store.is_none())
             .then(|| rewind::Rewind::new(self.low_memory(), self.rewind_most, tile, relays).taking(kept_marks));
         self.smudge = Some(Smudge {
             layer: target,
@@ -13511,6 +13512,10 @@ impl Canvas {
                 rewind.laid(ready.len());
             }
             return;
+        }
+        // (told of a symmetry's copies, with which it keeps nothing for a tip)
+        if let Some(rewind) = self.smudge.as_mut().and_then(|s| s.rewind.as_mut()).filter(|_| !tip) {
+            rewind.give(instances.iter().zip(wet).zip(times).map(|((s, w), t)| (*s, *w, *t)));
         }
         // a smudge of its own is laid a pass a display frame, as wet paint is; one picking up
         // behind it (a plugin brush engine's dabs) stamp by stamp from the layer as it is

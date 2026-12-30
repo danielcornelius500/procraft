@@ -1430,6 +1430,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Frottez la toile d'avant en arrière avec trois doigts pour effacer le contenu du calque.",
     ),
     ("SVG", "SVG"),
+    ("Same for all tools", "Identique pour tous les outils"),
     ("Saturation", "Saturation"),
     ("Save", "Enregistrer"),
     ("Save & Load", "Enregistrer et charger"),

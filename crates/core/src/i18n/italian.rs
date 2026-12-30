@@ -1421,6 +1421,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Sfrega avanti e indietro con tre dita per svuotare il livello",
     ),
     ("SVG", "SVG"),
+    ("Same for all tools", "Uguale per tutti gli strumenti"),
     ("Saturation", "Saturazione"),
     ("Save", "Salva"),
     ("Save & Load", "Salva e carica"),

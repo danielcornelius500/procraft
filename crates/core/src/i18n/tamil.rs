@@ -23,6 +23,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "\n\nIt was the tablet's driver. ProCraft now starts without the driver's WinTab until it is updated: the pen's pressure comes through Windows Ink, if the tablet's settings have it on.",
         "\n\nஇது தட்டச்சு இயந்திரத்தின் இயக்கி. ProCraft இப்போது இயக்கி WinTab இல்லாமல் தொடங்குகிறது அது புதுப்பிக்கப்படும் வரை: எழுத்துருவின் அழுத்தம் Windows Ink வழியாக வருகிறது, தட்டச்சு இயந்திரத்தின் அமைப்புகள் அதை செயல்படுத்தினால்.",
     ),
+    ("Same for all tools", "எல்லாக் கருவிகளுக்கும் ஒன்றே"),
     ("\n\nStart it again to try another graphics backend.", "\n\nவேறொரு வரைகலைப் பின்தளத்தை முயற்சிக்க மீண்டும் தொடங்குங்கள்."),
     (
         "1 brush imported, {0} drawn by the built-in reader.",

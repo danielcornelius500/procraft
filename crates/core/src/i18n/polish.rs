@@ -1400,6 +1400,7 @@ pub(super) const MESSAGES: &super::Messages = &[
         "Pocieranie trzema palcami w obie strony czyści zawartość warstwy",
     ),
     ("SVG", "SVG"),
+    ("Same for all tools", "Takie same dla wszystkich narzędzi"),
     ("Saturation", "Nasycenie"),
     ("Save", "Zapisz"),
     ("Save & Load", "Zapisz i wczytaj"),

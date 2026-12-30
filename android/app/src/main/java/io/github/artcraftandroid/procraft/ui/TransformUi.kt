@@ -81,8 +81,6 @@ import io.github.artcraftandroid.procraft.core.TransformKind
 import kotlin.math.atan2
 import kotlin.math.roundToInt
 
-private val RotateGreen = Color(0xFF00E607)
-private val RotateLine = Color(0xFF00E400)
 private val TurnOrange = Color(0xFFFEB800)
 
 /** The lines a moved box (or the crop's frame) snapped onto, across the canvas. */
@@ -114,6 +112,9 @@ private val ButtonDimmed get() = if (Pc.light) Color(0xFF989898) else Color(0xFF
 private val SegmentGap = 11.33.dp
 /** The transform toolbar's buttons with room for all of it (landscape), its widest icon, and its ways' pill. */
 private val TransformButtonRoomy = 89.dp
+
+/** How many buttons the transform's toolbar has. */
+private const val TransformButtons = 8
 private val TransformIcon = 50.dp
 private val TransformPill = 481.dp
 internal val ButtonWidth = 83.dp
@@ -137,7 +138,7 @@ internal val MenuLine get() = if (Pc.light) Color(0xFFE2E2E2) else Color(0xFF373
 internal val MenuText: Color get() = if (Pc.light) Color(0xFF393939) else Color(0xFFC5C5C5)
 internal val MenuGroupCorner = 13.dp
 
-/** The transform box over the canvas: dashed edges, its nodes, the rotate node and the box-turning node. */
+/** The transform box over the canvas: dashed edges, its nodes and the box-turning node. */
 @Composable
 fun TransformOverlay(vm: CanvasViewModel) {
     val box = vm.transformBox ?: return
@@ -147,7 +148,7 @@ fun TransformOverlay(vm: CanvasViewModel) {
     }
     val density = LocalDensity.current.density
     val shown = boxOnScreen(box, vm.viewMatrix, density) ?: return
-    // a rotate or box-turning node let go away from its place springs back
+    // a box-turning node let go away from its place springs back
     val letGo = vm.transformLetGo
     val back = remember(letGo) { Animatable(0f) }
     LaunchedEffect(letGo) {
@@ -157,13 +158,12 @@ fun TransformOverlay(vm: CanvasViewModel) {
         }
     }
     val held = vm.transformHeld
-    // the rotate and box-turning nodes follow the touch while held
+    // the box-turning node follows the touch while held
     fun placed(handle: TransformHandle, rest: Offset): Offset = when {
         held?.first == handle -> held.second
         letGo?.first == handle -> lerp(letGo.second, rest, back.value)
         else -> rest
     }
-    val rotate = placed(TransformHandle.Rotate, shown.rotate)
     val turn = placed(TransformHandle.TurnBox, shown.turn)
     fun scale(handle: TransformHandle) = if (held?.first == handle) HELD_SCALE else 1f
     val m = vm.viewMatrix
@@ -183,11 +183,9 @@ fun TransformOverlay(vm: CanvasViewModel) {
         val width = 1.dp.toPx()
         drawPath(edge, DashGap, style = Stroke(width, pathEffect = PathEffect.dashPathEffect(floatArrayOf(dash, dash), dash)))
         drawPath(edge, Dash, style = Stroke(width, pathEffect = PathEffect.dashPathEffect(floatArrayOf(dash, dash), 0f)))
-        drawLine(RotateLine, shown.edges[0], rotate, width)
         drawLine(TurnLine, shown.edges[2], turn, width)
         c.forEachIndexed { i, p -> node(p, NodeBlue, scale(TransformHandle.Corner(i.toUByte()))) }
         shown.edges.forEachIndexed { i, p -> node(p, NodeBlue, scale(TransformHandle.Edge(i.toUByte()))) }
-        node(rotate, RotateGreen, scale(TransformHandle.Rotate))
         // the box-turning node is a square, turned with the box
         val k = scale(TransformHandle.TurnBox)
         rotateRad(atan2(shown.up.x, -shown.up.y), turn) {
@@ -266,7 +264,7 @@ internal fun Modifier.tap(onClick: () -> Unit): Modifier = composed {
 @Composable
 fun TransformToolbar(vm: CanvasViewModel, screenWidth: Dp, modifier: Modifier = Modifier) {
     FloatingToolbar(
-        toolbarLayout(screenWidth, 7, TransformButtonRoomy, TransformIcon, TransformPill),
+        toolbarLayout(screenWidth, TransformButtons, TransformButtonRoomy, TransformIcon, TransformPill),
         onBackground = { vm.transformPopup = TransformPopup.NONE },
         modifier = modifier,
         segments = {
@@ -293,6 +291,9 @@ fun TransformToolbar(vm: CanvasViewModel, screenWidth: Dp, modifier: Modifier = 
             ToolbarButton(PcIcons.Interpolation, interpolationName(vm.interpolation, short = true), active = popup == TransformPopup.INTERPOLATION, width = w, iconSize = 44.dp) {
                 vm.transformPopup = if (popup == TransformPopup.INTERPOLATION) TransformPopup.NONE else TransformPopup.INTERPOLATION
             }
+            // (a warp has no pin)
+            val warp = vm.transformKind == TransformKind.WARP
+            ToolbarButton(PcIcons.SwipePin, tr("Pin"), active = !warp && vm.transformBox?.pinned == true, width = w, iconSize = 25.dp, enabled = !warp) { vm.toggleTransformPin() }
             ToolbarButton(PcIcons.TransformReset, tr("Reset"), width = w, iconSize = 44.dp, onHold = { vm.resetTransformAndLeave() }) { vm.transformAction(TransformAction.RESET) }
     }
 }
@@ -468,7 +469,7 @@ private fun interpolationName(i: Interpolation, short: Boolean): String = when (
 fun TransformPopover(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     val popup = vm.transformPopup
     if (popup == TransformPopup.NONE) return
-    val layout = toolbarLayout(screenWidth, 7, TransformButtonRoomy, TransformIcon, TransformPill)
+    val layout = toolbarLayout(screenWidth, TransformButtons, TransformButtonRoomy, TransformIcon, TransformPill)
     val buttonCentre = toolbarButtonCentre(screenWidth, layout, if (popup == TransformPopup.SNAPPING) 0 else 5, 7)
     val left = (buttonCentre - MenuWidth / 2).coerceIn(0.dp, screenWidth - MenuWidth)
     MenuPopover(buttonCentre - left, left, bottom = toolbarButtonsTop(screenHeight), scrolls = true) {

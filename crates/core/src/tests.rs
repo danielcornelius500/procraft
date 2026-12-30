@@ -31212,13 +31212,29 @@ fn tip_drawn(name: &str, tips: bool) -> Option<(f32, Vec<u8>, bool)> {
 /// As [`tip_drawn`], with the app's motion filtering at `motion_filtering` (0: the brush's own
 /// smoothing alone).
 fn tip_drawn_with(name: &str, tips: bool, motion_filtering: f32) -> Option<(f32, Vec<u8>, bool)> {
+    tip_drawn_by(ToolKind::Paint, name, tips, 0.0, motion_filtering)
+}
+
+/// As [`tip_drawn_with`], drawn with `tool` (smudging, over bands of paint) and the app's
+/// stabilisation at `stabilisation` too.
+fn tip_drawn_by(
+    tool: ToolKind,
+    name: &str,
+    tips: bool,
+    stabilisation: f32,
+    motion_filtering: f32,
+) -> Option<(f32, Vec<u8>, bool)> {
     let side = 900u32;
     let (speed, rate, samples) = (2000.0f32, 240.0f64, 90usize);
     let s = session(side, side)?;
+    if tool == ToolKind::Smudge {
+        bands_of_paint(&s, side);
+    }
+    s.set_tool(tool);
     let (set, index) = library_brush(&s, |b| b.name == name)?;
     assert!(s.select_brush(set, index));
     s.set_brush_size(0.15);
-    s.set_input_settings(0.0, motion_filtering, 0.0, 0.0, true, Vec::new());
+    s.set_input_settings(stabilisation, motion_filtering, 0.0, 0.0, true, Vec::new());
     let zoom = s.shared.lock().view.map_or(1.0, |v| v.zoom());
     let frame = |s: &CanvasSession| {
         let mut guard = s.shared.lock();
@@ -31268,6 +31284,80 @@ fn tip_drawn_with(name: &str, tips: bool, motion_filtering: f32) -> Option<(f32,
     }
     s.stroke_end(vec![at(samples)]);
     Some((gap, frame(&s), shows))
+}
+
+/// Smudging and erasing each take smoothing and pressure of their own while they have them, a pen's
+/// eraser erasing's; else every tool takes the same. What the pen says of itself goes with all.
+#[test]
+fn a_tool_s_own_smoothing_and_pressure_are_its_strokes_alone() {
+    let own = |stabilization: f32, tip_attached: bool, curve: &[f32]| crate::StrokeInput {
+        stabilization,
+        motion_filtering: 0.4,
+        motion_expression: 0.5,
+        pressure_smoothing: 0.6,
+        tip_attached,
+        curve: curve.to_vec(),
+    };
+    let s = CanvasSession::new(64, 64);
+    s.set_input_settings(0.3, 0.1, 0.2, 0.0, true, Vec::new());
+    s.set_speed_distance(0.5);
+    s.set_pen_pressure_scale(4.0);
+    let of = |tool| s.shared.lock().stroke_input(tool);
+    let all = of(ToolKind::Paint);
+    assert_eq!((all.stabilization, all.motion_filtering, all.pressure_scale), (0.3, 0.1, 4.0));
+    assert_eq!((of(ToolKind::Smudge), of(ToolKind::Erase)), (all.clone(), all.clone()));
+    s.set_tool_input_settings(ToolKind::Smudge, Some(own(0.0, false, &[0.0, 0.0, 0.5, 0.9, 1.0, 1.0])));
+    s.set_tool_input_settings(ToolKind::Erase, Some(own(f32::NAN, true, &[])));
+    // painting has none apart from every tool's
+    s.set_tool_input_settings(ToolKind::Paint, Some(own(0.9, true, &[])));
+    let (smudge, erase) = (of(ToolKind::Smudge), of(ToolKind::Erase));
+    assert_eq!(of(ToolKind::Paint), all);
+    assert_eq!((smudge.stabilization, smudge.motion_filtering, smudge.tip_attached), (0.0, 0.4, false));
+    assert!((smudge.pressure_curve.eval(0.5) - 0.9).abs() < 0.02);
+    assert_eq!((erase.stabilization, erase.pressure_smoothing, erase.tip_attached), (0.0, 0.6, true));
+    // the pen's own, set after as before
+    s.set_pen_pressure_scale(2.0);
+    s.set_input_settings(0.7, 0.0, 0.0, 0.0, true, Vec::new());
+    let smudge = of(ToolKind::Smudge);
+    assert_eq!((smudge.stabilization, smudge.speed_distance, smudge.pressure_scale), (0.0, 0.5, 2.0));
+    s.set_tool_input_settings(ToolKind::Smudge, None);
+    assert_eq!(of(ToolKind::Smudge), of(ToolKind::Paint));
+    assert_eq!(of(ToolKind::Smudge).stabilization, 0.7);
+}
+
+/// The open layer filled with upright bands of paint, each its own colour, clear gaps among them:
+/// something for a smudge to move wherever it goes.
+fn bands_of_paint(s: &CanvasSession, side: u32) {
+    let px: Vec<u8> = (0..side * side)
+        .flat_map(|i| match (i % side / 12) % 4 {
+            0 => [200, 40, 30, 255],
+            1 => [30, 90, 200, 255],
+            2 => [0, 0, 0, 0],
+            _ => [240, 200, 40, 255],
+        })
+        .collect();
+    let mut st = s.shared.lock();
+    let id = st.doc.current();
+    st.canvas.as_mut().unwrap().write_layer(id, px);
+}
+
+/// Smudging reaches the pen as painting does, and leaves the layer pixel for pixel as it would
+/// without its tip: it showed only what the smoothing had settled, as far behind the pen as that
+/// holds the input back, whatever the brush.
+#[test]
+fn a_smudge_reaches_the_pen_and_ends_as_without_its_tip() {
+    for name in ["Round Pen", "Soft Airbrush", "Pangolin", "Hamilton", "Lundy", "Protea"] {
+        for (stabilisation, filtering) in [(0.0, 0.3), (0.156, 0.151)] {
+            let drawn = |tips| tip_drawn_by(ToolKind::Smudge, name, tips, stabilisation, filtering);
+            let (Some((with, a, shows)), Some((without, b, _))) = (drawn(true), drawn(false)) else { return };
+            println!("{name}, {stabilisation} and {filtering}: {with:.0} px behind with its tip, {without:.0} without");
+            let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            assert_eq!(differ, 0, "{name}: {differ} bytes of the smudge differ with its tip shown as it was drawn");
+            if shows {
+                assert!(with < 40.0 && without > 60.0, "{name}: {with} px behind with its tip, {without} without");
+            }
+        }
+    }
 }
 
 /// `names`' strokes reach the pen with their tips, and come out pixel for pixel as drawn without

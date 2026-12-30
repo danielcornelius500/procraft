@@ -12,15 +12,14 @@ fun toScreen(x: Float, y: Float, m: List<Float>): Offset = Offset(m[0] * x + m[2
 
 /**
  * The transform box on screen, in window pixels: its corners (top left, top right, bottom right,
- * bottom left), the middles of its edges (top, right, bottom, left), the rotate node above it, the
+ * bottom left), the middles of its edges (top, right, bottom, left), the
  * node below it that turns the box alone, the box's up direction, and the pivot turns and scales are
  * about (none where it doesn't show) (worked out by the shared core).
  */
-class BoxOnScreen(val corners: List<Offset>, val edges: List<Offset>, val rotate: Offset, val turn: Offset, val up: Offset, val pivot: Offset?) {
+class BoxOnScreen(val corners: List<Offset>, val edges: List<Offset>, val turn: Offset, val up: Offset, val pivot: Offset?) {
     internal fun shared() = io.github.artcraftandroid.procraft.core.ScreenBox(
         corners.flatMap { listOf(it.x, it.y) },
         edges.flatMap { listOf(it.x, it.y) },
-        listOf(rotate.x, rotate.y),
         listOf(turn.x, turn.y),
         listOf(up.x, up.y),
         pivot?.let { listOf(it.x, it.y) } ?: emptyList(),
@@ -31,8 +30,8 @@ private fun offsets(v: List<Float>): List<Offset> = v.chunked(2).map { (x, y) ->
 
 /** Where [box] (canvas pixels) shows through the view [m] (`[a, b, c, d, e, f]`); [density] is pixels per dp. */
 fun boxOnScreen(box: TransformBox, m: List<Float>, density: Float): BoxOnScreen? {
-    val s = io.github.artcraftandroid.procraft.core.screenBox(box.corners, box.pivot, box.pivotMoved, m, density) ?: return null
-    return BoxOnScreen(offsets(s.corners), offsets(s.edges), offsets(s.rotate)[0], offsets(s.turn)[0], offsets(s.up)[0], offsets(s.pivot).firstOrNull())
+    val s = io.github.artcraftandroid.procraft.core.screenBox(box.corners, box.pivot, box.pinned, m, density) ?: return null
+    return BoxOnScreen(offsets(s.corners), offsets(s.edges), offsets(s.turn)[0], offsets(s.up)[0], offsets(s.pivot).firstOrNull())
 }
 
 /** In a warp: the control point a touch at window point [p] takes, otherwise the surface under it (a move). */

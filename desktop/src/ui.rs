@@ -1100,6 +1100,7 @@ impl Interface {
         }
         self.hover_cursor(&ctx, session, &info, input);
         self.selection_pointer(&ctx, session, input);
+        self.turn_pointer(&ctx, session, input);
         if let Some(kind) = self.overlays.show(ui, &mut self.look, colour, true) {
             self.overlays.shape = session.quickshape_choose(kind).or(self.overlays.shape.take());
         }
@@ -1612,6 +1613,27 @@ impl Interface {
         ctx.request_repaint();
     }
 
+    /// While transforming, the pointer just outside a corner of the box shows that a drag from there
+    /// turns it, and goes on showing it through the turn, in place of the system's pointer.
+    fn turn_pointer(&mut self, ctx: &egui::Context, session: &CanvasSession, input: &Input) {
+        if !self.transform.on {
+            return;
+        }
+        let ppp = ctx.pixels_per_point();
+        let hovering = input.hovering().map(|(x, y)| egui::pos2(x, y) / ppp).filter(|&at| {
+            !self.popover_open
+                && self.canvas_rect.contains(at)
+                && ctx.layer_id_at(at).is_none_or(|l| l.order <= egui::Order::Middle)
+        });
+        let Some((at, out)) = self.transform.turning_at(session, hovering, ppp) else { return };
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+        egui::Area::new(egui::Id::unique("turn pointer"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(at)
+            .show(ctx, |ui| crate::transform::turn_pointer(ui.painter(), at, out));
+    }
+
     /// The brush's outline where the mouse hovers over the canvas, as the pen's hover shows it,
     /// while nothing is pressed (and while it would paint there). Where the canvas would paint, the
     /// system's pointer gives way to the outline; where none shows (the brush too small to see,
@@ -1669,7 +1691,7 @@ impl Interface {
             return;
         }
         // the outline or the cross follows the pointer, so its moves draw a frame
-        input.hover_shown = painting;
+        input.hover_shown = painting || self.transform.on;
         let ppp = ctx.pixels_per_point();
         let at = input.hovering().filter(|_| painting).map(|(x, y)| egui::pos2(x, y) / ppp).filter(|at| on_canvas(*at));
         // the system's pointer shows them where it can, so they go with it at once however long a
@@ -3914,6 +3936,7 @@ impl Interface {
                 Act::Page(_)
                 | Act::ScalingMenu
                 | Act::TipAttachment
+                | Act::SmoothingSame
                 | Act::LightInterface
                 | Act::RightHanded
                 | Act::BrushCursor

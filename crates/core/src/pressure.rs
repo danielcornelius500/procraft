@@ -370,7 +370,7 @@ mod tests {
         let scaled = st.brush_scale();
         let mut b = StrokeBuilder::with_seed(brush, diameter * scaled, Pointer::Stylus, 1)
             .scaled(scaled)
-            .with_input(st.input.clone());
+            .with_input(st.stroke_input(tool));
         for chunk in st.to_canvas(&samples).chunks(4) {
             b.add(chunk);
         }

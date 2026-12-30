@@ -1403,6 +1403,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Roundness Vertical Jitter", "Mkengeuko wa uviringo kwa wima"),
     ("Rubbing three fingers back and forth clears the layer", "Sugua kwa vidole vitatu ili kusafisha tabaka"),
     ("SVG", "SVG"),
+    ("Same for all tools", "Sawa kwa zana zote"),
     ("Saturation", "Ukolezi wa rangi"),
     ("Save", "Hifadhi"),
     ("Save & Load", "Hifadhi na pakia"),

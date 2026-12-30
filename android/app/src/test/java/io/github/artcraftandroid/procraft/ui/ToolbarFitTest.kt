@@ -9,7 +9,7 @@ import org.junit.Test
 
 class ToolbarFitTest {
     /** The transform toolbar's and the selection toolbar's layouts in a window [width] wide. */
-    private fun transform(width: Dp) = toolbarLayout(width, 7, 89.dp, 50.dp, 481.dp)
+    private fun transform(width: Dp) = toolbarLayout(width, 8, 89.dp, 50.dp, 481.dp)
     private fun selection(width: Dp) = toolbarLayout(width, 8, 83.dp, 44.dp, 524.dp)
 
     private fun widths(from: Int, to: Int) = (from..to).map { it.dp }
@@ -17,17 +17,17 @@ class ToolbarFitTest {
     @Test
     fun withRoomTheToolbarsAreAsMeasuredInLandscape() {
         for (width in listOf(1133.dp, 1280.dp, 2000.dp)) {
-            assertEquals(ToolbarLayout(769.dp, 89.dp), transform(width))
+            assertEquals(ToolbarLayout(877.dp, 89.dp), transform(width))
             assertEquals(ToolbarLayout(829.dp, 83.dp), selection(width))
         }
     }
 
     @Test
     fun anUprightWindowHasTheToolbarsMeasuredUpright() {
-        // 728 wide on a 744 window: buttons 83 wide, and the selection's 70 wide, 89.4 apart
+        // 728 wide on a 744 window: buttons 70 wide, 89.4 apart
         val t = transform(744.dp)
         assertEquals(728.dp, t.width)
-        assertEquals(83f, t.button.value, 0.5f)
+        assertEquals(70f, t.button.value, 0.5f)
         val s = selection(744.dp)
         assertEquals(728.dp, s.width)
         assertEquals(70f, s.button.value, 0.5f)
@@ -42,13 +42,13 @@ class ToolbarFitTest {
     @Test
     fun theToolbarsFitEveryWindowAndTheirButtonsFillThem() {
         for (width in widths(300, 2000)) {
-            for ((layout, count) in listOf(transform(width) to 7, selection(width) to 8)) {
+            for ((layout, count) in listOf(transform(width) to 8, selection(width) to 8)) {
                 assertTrue("$width", layout.width <= width - 16.dp)
                 val row = layout.button * count + 19.dp * (count - 1) + 32.dp
                 assertEquals("$width", layout.width.value, row.value, 0.01f)
             }
             // never wider than with room
-            assertTrue(transform(width).width <= 769.dp && selection(width).width <= 829.dp)
+            assertTrue(transform(width).width <= 877.dp && selection(width).width <= 829.dp)
         }
         // the widths that clipped (the buttons' row needed 629 and 608)
         assertEquals(612.dp, transform(628.dp).width)
@@ -76,8 +76,8 @@ class ToolbarFitTest {
                 if (pitch >= icon) assertEquals("$width", 1f, layout.iconScale)
             }
         }
-        // half of a portrait tablet: all as big as measured
-        assertEquals(1f, transform(400.dp).iconScale)
+        // half of a portrait tablet: as big as measured, or nearly
+        assertTrue(transform(400.dp).iconScale > 0.9f)
         assertEquals(1f, selection(400.dp).iconScale)
     }
 

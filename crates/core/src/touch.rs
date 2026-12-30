@@ -506,8 +506,8 @@ pub enum TouchCommand {
     },
     Filled,
     /// A transform's touch came down (its popovers close); the box as it now is; the node held and
-    /// where (window pixels), and let go of there (a rotate or box-turning node springs back); a
-    /// node tapped, whose numbers are typed beside it (`angle` for the rotate node, else the size),
+    /// where (window pixels), and let go of there (a box-turning node springs back); a
+    /// node tapped, whose numbers are typed beside it (`angle` just outside a corner, else the size),
     /// at (`x`, `y`), on the box's `right` side or its left.
     TransformTouched,
     TransformMoved {
@@ -3754,12 +3754,12 @@ impl CanvasSession {
                     // a tap off the nodes nudges the content a pixel towards it
                     out.push(TouchCommand::TransformMoved { transform: self.transform_nudge(at.0, at.1) });
                 } else if tapped && handle == crate::TransformHandle::Pivot {
-                    // a tap on the pivot puts it back at the box's centre
+                    // a tap on the pin puts it back at the box's centre
                     out.push(TouchCommand::TransformMoved { transform: self.transform_centre_pivot() });
                 } else if tapped && how.is_some() {
-                    // a tap on a node types its numbers beside it: the rotate node its angle, the
-                    // others the size
-                    if let Some(command) = self.numeric_at(handle) {
+                    // a tap on a node types the size beside it; one just outside a corner, where a
+                    // drag turns the box, its angle
+                    if let Some(command) = self.numeric_at(handle, at) {
                         out.push(command);
                     }
                 }
@@ -4156,20 +4156,23 @@ impl CanvasSession {
         if warping && !b.mesh.is_empty() {
             return crate::mesh_handle_at(b.mesh, view, at.0, at.1, density, how.advanced_mesh);
         }
-        crate::screen_box(b.corners, b.pivot, b.pivot_moved, view, density)
+        crate::screen_box(b.corners, b.pivot, b.pinned, view, density)
             .map_or(crate::TransformHandle::Move, |s| crate::handle_at(s, at.0, at.1, density))
     }
 
-    /// Typing a tapped node's numbers beside it: where the node is, and which side of the box.
-    fn numeric_at(&self, handle: crate::TransformHandle) -> Option<TouchCommand> {
+    /// Typing a node's numbers beside it, tapped at window point `at`: where the node is (the
+    /// corner nearest, to turn), and which side of the box.
+    fn numeric_at(&self, handle: crate::TransformHandle, at: (f32, f32)) -> Option<TouchCommand> {
         let (b, m, density) = {
             let st = self.shared.lock();
             (st.transform_box()?, st.view?.to_screen(), st.interface_scale())
         };
-        let s = crate::screen_box(b.corners, b.pivot, b.pivot_moved, vec![m.a, m.b, m.c, m.d, m.e, m.f], density)?;
+        let s = crate::screen_box(b.corners, b.pivot, b.pinned, vec![m.a, m.b, m.c, m.d, m.e, m.f], density)?;
         let point = |v: &[f32], i: usize| Some((*v.get(2 * i)?, *v.get(2 * i + 1)?));
         let node = match handle {
-            crate::TransformHandle::Rotate => point(&s.rotate, 0)?,
+            crate::TransformHandle::Rotate => (0..4)
+                .filter_map(|i| point(&s.corners, i))
+                .min_by(|a, b| (a.0 - at.0).hypot(a.1 - at.1).total_cmp(&(b.0 - at.0).hypot(b.1 - at.1)))?,
             crate::TransformHandle::Corner { index } => point(&s.corners, usize::from(index))?,
             crate::TransformHandle::Edge { index } => point(&s.edges, usize::from(index))?,
             _ => return None,
@@ -7900,6 +7903,45 @@ mod tests {
     }
 
     #[test]
+    fn a_transform_turns_from_just_outside_any_corner_and_types_its_angle_there() {
+        use procraft_engine::transform::{Transform, TransformMode};
+        for (i, (x, y)) in [(80.0, 80.0), (320.0, 80.0), (320.0, 320.0), (80.0, 320.0)].into_iter().enumerate() {
+            let s = session();
+            {
+                let mut st = s.shared.lock();
+                st.view = Some(procraft_engine::view::View::from_affine(procraft_engine::geom::Affine::IDENTITY));
+                st.transform = Some(Transform::new(100.0, 100.0, 200.0, 200.0, Vec::new()));
+                st.transform_mode = TransformMode::Freeform;
+            }
+            s.set_touch_transforming(Some(TransformTouch { advanced_mesh: false }));
+            let shown = |s: &CanvasSession| s.shared.lock().transform_box().unwrap();
+            // a tap there asks for the angle, beside that corner
+            s.touch_down(1, PointerKind::Finger, at(x, y, 0.0));
+            let out = s.touch_up(1, at(x, y, 40.0));
+            let typed = out.iter().find_map(|c| match c {
+                TouchCommand::TransformNumeric { angle, x, y, right } => Some((*angle, *x, *y, *right)),
+                _ => None,
+            });
+            let corner = shown(&s).corners[i * 2..i * 2 + 2].to_vec();
+            assert_eq!(typed, Some((true, corner[0], corner[1], x > 200.0)), "{out:?}");
+            // a drag from there a quarter of the way round turns it, its size and middle kept
+            s.touch_down(1, PointerKind::Finger, at(x, y, 1000.0));
+            let (dx, dy) = (x - 200.0, y - 200.0);
+            for k in 1..=30 {
+                let (sin, cos) = (std::f32::consts::FRAC_PI_2 * k as f32 / 30.0).sin_cos();
+                let to = (200.0 + dx * cos - dy * sin, 200.0 + dx * sin + dy * cos);
+                s.touch_move(1, at(to.0, to.1, 1000.0 + 16.0 * f64::from(k)));
+            }
+            s.touch_up(1, at(200.0 - dy, 200.0 + dx, 1600.0));
+            let b = shown(&s);
+            assert!(b.angle > 70.0 && b.angle < 91.0, "corner {i}: {b:?}");
+            assert!((b.width - 200.0).abs() < 0.1 && (b.height - 200.0).abs() < 0.1, "{b:?}");
+            assert!((b.corners[0] + b.corners[4] - 400.0).abs() < 0.1, "{b:?}");
+            s.set_touch_transforming(None);
+        }
+    }
+
+    #[test]
     fn a_transform_s_pivot_is_dragged_alone_turned_about_and_tapped_back() {
         use procraft_engine::transform::{Transform, TransformMode};
         let s = session();
@@ -7911,6 +7953,8 @@ mod tests {
         }
         s.set_touch_transforming(Some(TransformTouch { advanced_mesh: false }));
         let shown = |s: &CanvasSession| s.shared.lock().transform_box().unwrap();
+        assert!(!shown(&s).pinned, "off until asked for");
+        assert!(s.transform_set_pinned(true).unwrap().pinned);
         // from the centre to near the top left corner: onto it, the box as it was
         let was = shown(&s).corners;
         s.touch_down(1, PointerKind::Finger, at(200.0, 200.0, 0.0));
@@ -7921,7 +7965,7 @@ mod tests {
         let handle = crate::TransformHandle::Pivot;
         assert!(out.contains(&TouchCommand::TransformLetGo { handle, x: 103.0, y: 102.0 }), "{out:?}");
         let now = shown(&s);
-        assert_eq!((now.corners, now.pivot, now.pivot_moved), (was, vec![100.0, 100.0], true));
+        assert_eq!((now.corners, now.pivot, now.pinned), (was, vec![100.0, 100.0], true));
         // the toolbar's turn is about it
         let turned = s.transform_apply(crate::TransformAction::Rotate45).unwrap();
         assert!((turned.corners[0] - 100.0).abs() < 1e-3 && (turned.corners[1] - 100.0).abs() < 1e-3, "{turned:?}");
@@ -7930,8 +7974,18 @@ mod tests {
         s.touch_down(1, PointerKind::Finger, at(101.0, 101.0, 400.0));
         s.touch_up(1, at(101.0, 101.0, 440.0));
         let tapped = shown(&s);
-        assert!(!tapped.pivot_moved);
+        let middle = [0, 1].map(|i| (tapped.corners[i] + tapped.corners[i + 4]) / 2.0);
+        assert!((tapped.pivot[0] - middle[0]).hypot(tapped.pivot[1] - middle[1]) < 1e-2, "{tapped:?}");
+        assert!(tapped.pinned, "still on, at the centre");
         assert_eq!(tapped.corners, turned.corners);
+        // off, a drag from the middle moves the box
+        assert!(!s.transform_set_pinned(false).unwrap().pinned);
+        let (x, y) = (middle[0], middle[1]);
+        s.touch_down(1, PointerKind::Finger, at(x, y, 700.0));
+        s.touch_move(1, at(x + 40.0, y, 716.0));
+        s.touch_move(1, at(x + 60.0, y, 732.0));
+        s.touch_up(1, at(x + 60.0, y, 900.0));
+        assert!(shown(&s).corners[0] > tapped.corners[0] + 10.0);
         s.set_touch_transforming(None);
     }
 

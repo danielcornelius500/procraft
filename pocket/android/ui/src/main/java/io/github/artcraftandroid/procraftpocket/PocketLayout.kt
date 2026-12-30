@@ -263,6 +263,13 @@ fun stretched(measured: Dp, extra: Dp): Dp = (measured + extra).coerceAtLeast(0.
 fun spread(pitch: Dp, count: Int, extra: Dp): Dp = if (count < 2) pitch else pitch + extra.coerceAtLeast(0.dp) / (count - 1)
 
 /**
+ * The pitch of a tool sheet's [count] buttons: as measured for the six it was measured with (or
+ * fewer), and for more closer together, their row as wide as the six's.
+ */
+fun toolPitch(count: Int, extra: Dp): Dp =
+    if (count <= 6) spread(PocketSize.ToolIconPitch, count, extra) else spread(PocketSize.ToolIconPitch, 6, extra) * 5 / (count - 1)
+
+/**
  * The pitch of [count] [item]-wide buttons across [room] with [margin] at both ends: as measured
  * ([measured]) where they don't fit (the row then scrolls), spread where there is room.
  */

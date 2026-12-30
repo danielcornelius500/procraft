@@ -3352,7 +3352,7 @@ impl State {
         self.info.strokes = self.info.strokes.saturating_add(1);
         let seed = self.strokes.wrapping_mul(0x9e37_79b9);
         let builder =
-            StrokeBuilder::with_seed(brush.clone(), diameter, pointer.into(), seed).with_input(self.input.clone());
+            StrokeBuilder::with_seed(brush.clone(), diameter, pointer.into(), seed).with_input(self.stroke_input(tool));
         // (its samples in window pixels)
         let mut builder = self.pressing.applied(builder.scaled(zoom).seen_at(1.0), self.display_scale);
         // a brush engine's, drawn by it (on the screen's canvas, where it gets its tips)

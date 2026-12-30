@@ -9,6 +9,7 @@ use procraft_engine::brush::{
 use procraft_engine::brushfile::Texture;
 use procraft_engine::curve::Curve;
 use procraft_engine::geom::{Affine, Vec2};
+use procraft_engine::stroke::InputSettings;
 use procraft_engine::studio::{MAX_GRAIN_SCALE, SliderCurve};
 use procraft_engine::textures;
 use procraft_gpu::{SphereLook, SpherePreview, wgpu};
@@ -342,6 +343,57 @@ impl State {
     }
 }
 
+/// Smoothing and pressure for strokes, as [`CanvasSession::set_input_settings`] takes them, for
+/// one tool alone.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct StrokeInput {
+    pub stabilization: f32,
+    pub motion_filtering: f32,
+    pub motion_expression: f32,
+    pub pressure_smoothing: f32,
+    pub tip_attached: bool,
+    pub curve: Vec<f32>,
+}
+
+impl StrokeInput {
+    /// These as strokes take them, each held to 0..1, what is the pen's own as it starts.
+    fn settings(&self) -> InputSettings {
+        let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let pts: Vec<Vec2> = self.curve.as_chunks::<2>().0.iter().map(|&[x, y]| Vec2::new(unit(x), unit(y))).collect();
+        InputSettings {
+            stabilization: unit(self.stabilization),
+            motion_filtering: unit(self.motion_filtering),
+            motion_expression: unit(self.motion_expression),
+            pressure_smoothing: unit(self.pressure_smoothing),
+            pressure_curve: if pts.len() >= 2 { Curve::new(&pts) } else { Curve::linear() },
+            tip_attached: self.tip_attached,
+            ..InputSettings::default()
+        }
+    }
+}
+
+/// `own` with what the pen and the app say of every stroke whatever its tool, from `all`.
+fn with_pen_of(own: InputSettings, all: &InputSettings) -> InputSettings {
+    InputSettings {
+        speed_distance: all.speed_distance,
+        tilt_known: all.tilt_known,
+        pressure_scale: all.pressure_scale,
+        ..own
+    }
+}
+
+impl State {
+    /// The smoothing and pressure a stroke of `tool` takes: its own, where it has them.
+    pub(crate) fn stroke_input(&self, tool: ToolKind) -> InputSettings {
+        let own = match tool {
+            ToolKind::Paint => None,
+            ToolKind::Smudge => self.smudge_input.as_ref(),
+            ToolKind::Erase => self.erase_input.as_ref(),
+        };
+        own.map_or_else(|| self.input.clone(), |own| with_pen_of(own.clone(), &self.input))
+    }
+}
+
 #[uniffi::export]
 impl CanvasSession {
     /// Opens the studio on the brush the current tool uses (a studio already open is kept);
@@ -663,20 +715,21 @@ impl CanvasSession {
         tip_attached: bool,
         curve: Vec<f32>,
     ) {
-        let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-        let pts: Vec<Vec2> = curve.as_chunks::<2>().0.iter().map(|&[x, y]| Vec2::new(unit(x), unit(y))).collect();
-        self.shared.set_soon(move |st| {
-            st.input = procraft_engine::stroke::InputSettings {
-                stabilization: unit(stabilization),
-                motion_filtering: unit(motion_filtering),
-                motion_expression: unit(motion_expression),
-                pressure_smoothing: unit(pressure_smoothing),
-                pressure_curve: if pts.len() >= 2 { Curve::new(&pts) } else { Curve::linear() },
-                speed_distance: st.input.speed_distance,
-                tip_attached,
-                tilt_known: st.input.tilt_known,
-                pressure_scale: st.input.pressure_scale,
-            };
+        let own =
+            StrokeInput { stabilization, motion_filtering, motion_expression, pressure_smoothing, tip_attached, curve }
+                .settings();
+        self.shared.set_soon(move |st| st.input = with_pen_of(own, &st.input));
+    }
+
+    /// Smoothing and pressure of `tool`'s own for its strokes to come, in place of
+    /// [`CanvasSession::set_input_settings`]'s; none for the same as every tool's. Painting's are
+    /// always those (what else is drawn with them, an adjustment's Pencil say, goes by painting's).
+    pub fn set_tool_input_settings(&self, tool: ToolKind, own: Option<StrokeInput>) {
+        let own = own.map(|o| o.settings());
+        self.shared.set_soon(move |st| match tool {
+            ToolKind::Paint => {}
+            ToolKind::Smudge => st.smudge_input = own,
+            ToolKind::Erase => st.erase_input = own,
         });
     }
 
