@@ -1563,6 +1563,11 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         prefs.advancedMesh = advancedMesh
     }
 
+    /** The pin on or off: turns, scales and flips all about it, wherever it is put. */
+    fun toggleTransformPin() {
+        transformBox = session?.transformSetPinned(transformBox?.pinned != true) ?: transformBox
+    }
+
     /** Transform's Snapping page (kept between runs): Magnetics, Snapping, its distance and velocity. */
     var transformGuides by mutableStateOf(GuideSettings(prefs.magnetics, prefs.snapping, prefs.snapDistance, prefs.snapVelocity))
         private set
