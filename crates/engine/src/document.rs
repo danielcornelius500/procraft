@@ -218,6 +218,10 @@ pub struct LayerText {
     /// only ever moved (a move is the origin's), which isn't written.
     #[serde(skip_serializing_if = "is_identity")]
     pub transform: [f32; 6],
+    /// How far its lines bend, each letter upright on the curve: 1 nearly a whole circle, arching
+    /// up, -1 the other way up, 0 straight (which isn't written).
+    #[serde(skip_serializing_if = "is_straight")]
+    pub curve: f32,
 }
 
 /// The map that leaves text where it is laid out.
@@ -231,6 +235,10 @@ const TEXT_MOVE_MOST: f32 = 1.0e7;
 const TEXT_AREA_LEAST: f32 = 1.0e-8;
 /// A map's linear part this near the identity's only moves the text.
 const TEXT_UNTURNED: f32 = 1.0e-6;
+
+fn is_straight(curve: &f32) -> bool {
+    *curve == 0.0
+}
 
 fn is_identity(m: &[f32; 6]) -> bool {
     *m == TEXT_UNMOVED
@@ -323,6 +331,7 @@ impl Default for LayerText {
             width: 0.0,
             runs: Vec::new(),
             transform: TEXT_UNMOVED,
+            curve: 0.0,
         }
     }
 }
@@ -419,6 +428,8 @@ impl LayerText {
         self.leading = within(self.leading, text_offset_most(self.size));
         self.baseline = within(self.baseline, text_offset_most(self.size));
         self.opacity = if self.opacity.is_finite() { self.opacity.clamp(0.0, 1.0) } else { 1.0 };
+        // (hardly bent, it is straight)
+        self.curve = Some(within(self.curve, 1.0)).filter(|c| c.abs() >= 0.001).unwrap_or(0.0);
         self.color = self.color.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
         self.origin = self.origin.map(|c| if c.is_finite() { c.clamp(-1.0e6, 1.0e6) } else { 0.0 });
         self.width = if self.width.is_finite() { self.width.clamp(0.0, 1.0e6) } else { 0.0 };
@@ -510,6 +521,9 @@ pub struct Layer {
     /// a plugin's filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<LayerFilter>,
+    /// The layers it is linked with: what is painted on one of them is painted on them all.
+    #[serde(default, deserialize_with = "or_default", skip_serializing_if = "Option::is_none")]
+    pub link: Option<LayerLink>,
     /// Numbers plugins keep with the layer, each by the plugin's id (a colour label's, say): saved
     /// and undone with it, gone with it, and kept as they are while their plugin is off or gone.
     #[serde(default, deserialize_with = "or_default", skip_serializing_if = "BTreeMap::is_empty")]
@@ -518,6 +532,33 @@ pub struct Layer {
     /// the setting on; saved in a file of its own, never exported).
     #[serde(skip)]
     pub outside: Option<std::sync::Arc<crate::outside::Paint>>,
+}
+
+/// A layer's place among those it is linked with: which linking it is, the same for each of them,
+/// and where the picture they share lies on this one (`[a, b, c, d, e, f]`, as
+/// [`crate::geom::Affine`] has them).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LayerLink {
+    pub id: u64,
+    pub at: [f32; 6],
+}
+
+impl LayerLink {
+    pub fn matrix(&self) -> crate::geom::Affine {
+        let [a, b, c, d, e, f] = self.at;
+        crate::geom::Affine { a, b, c, d, e, f }
+    }
+
+    /// The picture carried on by `m`; as it was where that leaves nothing of it.
+    pub fn moved(self, m: crate::geom::Affine) -> LayerLink {
+        let t = self.matrix().then(m);
+        let at = [t.a, t.b, t.c, t.d, t.e, t.f];
+        if at.iter().all(|v| v.is_finite()) && (t.a * t.d - t.b * t.c).abs() > 1e-8 {
+            LayerLink { at, ..self }
+        } else {
+            self
+        }
+    }
 }
 
 /// What makes a layer a filter layer: the filter it runs over what is below it, as
@@ -635,6 +676,7 @@ impl Layer {
             plugin: None,
             filter: None,
             marks: BTreeMap::new(),
+            link: None,
             outside: None,
         }
     }
@@ -998,6 +1040,7 @@ impl Document {
     pub fn move_texts(&mut self, m: crate::geom::Affine) {
         for layer in &mut self.layers {
             layer.text = layer.text.take().map(|text| text.transformed(m));
+            layer.link = layer.link.map(|link| link.moved(m));
         }
     }
 
@@ -1351,6 +1394,7 @@ impl Document {
                 let mut c = l.clone();
                 c.id = renamed(l.id);
                 c.reference = false;
+                c.link = None;
                 c.parent = if l.id == *id { parent } else { l.parent.map(renamed) };
                 if l.kind != LayerKind::Group {
                     pairs.push((l.id, c.id));
@@ -2042,6 +2086,7 @@ impl Document {
                 let mut c = l.clone();
                 c.id = renamed(l.id);
                 c.reference = false;
+                c.link = None;
                 if l.id != id {
                     c.parent = l.parent.map(renamed);
                 }
@@ -2302,6 +2347,44 @@ impl Document {
             }
         }
         self.layer_mut(id).map(|l| l.locked = on).is_some()
+    }
+
+    /// Links layers `a` and `b`, both showing the same picture: `b` joins those `a` is linked with.
+    pub fn link(&mut self, a: LayerId, b: LayerId) -> bool {
+        let next = self.layers.iter().filter_map(|l| l.link).map(|l| l.id).max().unwrap_or(0) + 1;
+        let new = LayerLink { id: next, at: TEXT_UNMOVED };
+        let Some(link) = self.layer(a).map(|l| l.link.unwrap_or(new)) else { return false };
+        for id in [a, b] {
+            if let Some(l) = self.layer_mut(id) {
+                l.link = Some(link);
+            }
+        }
+        true
+    }
+
+    /// Lets layer `id` go from those it is linked with (and the last of them from itself).
+    pub fn unlink(&mut self, id: LayerId) -> bool {
+        let Some(link) = self.layer_mut(id).and_then(|l| l.link.take()) else { return false };
+        let mut left = self.layers.iter_mut().filter(|l| l.link.is_some_and(|l| l.id == link.id));
+        if let (Some(last), None) = (left.next(), left.next()) {
+            last.link = None;
+        }
+        true
+    }
+
+    /// The layers linked with `id`, itself with them; none for one on its own.
+    pub fn linked(&self, id: LayerId) -> Vec<LayerId> {
+        let Some(link) = self.layer(id).and_then(|l| l.link) else { return Vec::new() };
+        let all: Vec<LayerId> =
+            self.layers.iter().filter(|l| l.link.is_some_and(|l| l.id == link.id)).map(|l| l.id).collect();
+        if all.len() > 1 { all } else { Vec::new() }
+    }
+
+    /// Where layer `id`'s linked picture lies is moved by `m`.
+    pub fn move_link(&mut self, id: LayerId, m: crate::geom::Affine) {
+        if let Some(l) = self.layer_mut(id) {
+            l.link = l.link.map(|link| link.moved(m));
+        }
     }
 
     /// Clipping needs a paint layer below in the same group.

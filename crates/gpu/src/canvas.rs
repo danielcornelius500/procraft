@@ -4166,6 +4166,8 @@ enum Op {
     OutsideChange(String),
     /// Where the history is now is marked.
     Mark,
+    /// Where the history was before the last step to undo is marked.
+    MarkBack,
     /// The steps made since the mark become one.
     Collapse,
     /// Layers mirrored, left to right (`horizontal`) or top to bottom, together as one undo step.
@@ -5262,6 +5264,8 @@ pub struct Canvas {
     /// [`Canvas::set_dim_others`]), and what the screen shows while they are.
     dim_others: f32,
     trace: Option<Trace>,
+    /// The window shows the canvas again on every side of itself ([`Canvas::set_repeats`]).
+    repeats: bool,
     /// What the check of its display found, once it was first shown (see
     /// [`Canvas::check_display`]).
     display_check: Option<DisplayCheck>,
@@ -6048,6 +6052,7 @@ impl Canvas {
             crisp_bind,
             dim_others: 0.0,
             trace: None,
+            repeats: false,
             display_check: None,
             blank_display: false,
             blank_copies: false,
@@ -6790,6 +6795,7 @@ impl Canvas {
                     }
                 }
                 Op::Mark => mark = Some(undo.len()),
+                Op::MarkBack => mark = Some(undo.len().saturating_sub(1)),
                 Op::Collapse => {
                     let first = mark.take().unwrap_or(undo.len()).min(undo.len());
                     if undo.len() - first >= 2 {
@@ -6895,6 +6901,19 @@ impl Canvas {
     pub fn mark_steps(&mut self) {
         self.end_stroke();
         self.ops.push(Op::Mark);
+    }
+
+    /// Marks where the history was before the last step to undo, once the queued work is done: what
+    /// is made next, and [`Canvas::collapse_steps`] after it, becomes part of that step.
+    pub fn mark_last_step(&mut self) {
+        self.end_stroke();
+        self.ops.push(Op::MarkBack);
+    }
+
+    /// Where the last step to undo changed layer `id`; none if it can't be told, or it didn't.
+    pub fn last_step_changed(&self, id: LayerId) -> Option<IRect> {
+        let step = self.undo.last()?;
+        step.pixels.iter().filter(|s| s.layer == id).map(|s| s.rect).reduce(IRect::union)
     }
 
     /// Makes the steps still to undo that were made since the mark one step, which undoes them
@@ -10273,6 +10292,12 @@ impl Canvas {
     }
 
     /// Trace view: the layers but the current one dimmed by `dim` (0 to 1) on the screen alone.
+    /// The window shows the canvas again on every side of itself, as a seamless tile lies: what is
+    /// read, saved, exported or recorded is the canvas alone.
+    pub fn set_repeats(&mut self, on: bool) {
+        self.repeats = on;
+    }
+
     /// The screen shows the canvas faded that far toward its background (the paper's colour and
     /// depth too), and the current layer (a mask's layer, while the mask is current) over that as
     /// it is on its own: its opacity, blend mode, mask, clipping and any stroke or fill shown on
@@ -12298,6 +12323,7 @@ impl Canvas {
                 }
                 Op::Within(rects) => self.within = Some(rects),
                 Op::Mark => self.mark = Some(self.steps_made),
+                Op::MarkBack => self.mark = self.undo.last().map(|s| s.made.saturating_sub(1)),
                 Op::Name(name) => self.next_name = Some(name),
                 Op::Collapse => {
                     let since = self.mark.take().unwrap_or(u64::MAX);
@@ -17001,6 +17027,7 @@ impl Canvas {
             | Op::ShowProvisional { .. }
             | Op::EndProvisional
             | Op::Mark
+            | Op::MarkBack
             | Op::Name(_)
             | Op::OutsideChange(_)
             | Op::Collapse
@@ -17447,7 +17474,11 @@ impl Canvas {
         let (w, h) = (target.size.0.max(1) as f32, target.size.1.max(1) as f32);
         let to_clip = Affine { a: 2.0 / w, b: 0.0, c: 0.0, d: -2.0 / h, e: -1.0, f: 1.0 };
         let unit_to_canvas = Affine { a: self.width as f32, b: 0.0, c: 0.0, d: self.height as f32, e: 0.0, f: 0.0 };
-        let (m, display_uniform) = shown_uniform((self.width, self.height), target);
+        let (m, mut display_uniform) = shown_uniform((self.width, self.height), target);
+        let repeats = self.repeats && target.traced;
+        if repeats {
+            display_uniform.edge[3] = 1.0;
+        }
         // zoomed out, from copies of the composite where it has them made for it (see `Copies`)
         let copies = copy.and_then(|c| self.copies.bind(c).map(|bind| (c, bind)));
         let size = (self.width, self.height);
@@ -17553,7 +17584,7 @@ impl Canvas {
                 pass.draw(0..3, 0..1);
             }
             canvas_set(pass);
-            pass.draw(0..6, 0..1);
+            pass.draw(0..6, 0..if repeats { 9 } else { 1 });
         };
         // zoomed out and the view at rest, those are kept as the target shows them (see
         // `kept_view.rs`): read from there but where the canvas changed since
@@ -17566,7 +17597,7 @@ impl Canvas {
             surround: target.surround,
             grid: target.grid,
         };
-        let ours = target.traced && self.trace.is_none() && !crisp;
+        let ours = target.traced && self.trace.is_none() && !crisp && !repeats;
         let plan = self
             .kept_view
             .plan(through, size, target.to_screen, ours)

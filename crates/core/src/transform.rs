@@ -462,6 +462,8 @@ impl State {
             let moved = !unbent || t.placed() != source;
             moved.then(|| (corners_affine(source, t.placed()).filter(|_| flat && !texts.cut), quad_box(t.placed())))
         });
+        // (linked layers moved whole stay linked, from where they are)
+        self.links.moved = text_moved.as_ref().and_then(|m| m.0).filter(|_| commit && self.selection.is_none());
         if commit
             && !texts.layers.is_empty()
             && let Some((kept, shown)) = text_moved

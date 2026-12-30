@@ -293,6 +293,16 @@ pub struct Gallery {
     /// artworks shown one at a time (and which), and the alert asking before they are deleted.
     selecting: bool,
     picked: Vec<String>,
+    /// The entry last picked by itself, which a Shift-click picks from.
+    pick_from: Option<String>,
+    /// A drag across the artworks, picking all it covers.
+    band: Option<Band>,
+    /// How many artworks are shown side by side; 0 as many as suit the window.
+    pub columns: u32,
+    /// How far the wheel has turned towards another size.
+    wheeled: f32,
+    /// The grid as it was last laid out: its columns, a cell's side, and how far down it is scrolled.
+    laid: (usize, f32, f32),
     more_open: bool,
     preview: Option<(Vec<GalleryArtwork>, usize, bool, f32)>,
     /// The animation of the artwork shown in Preview, by its folder.
@@ -436,6 +446,22 @@ const PRESSED: (f32, f32) = (0.87, 0.15);
 const LIFTED: (f32, f32) = (1.07, 0.25);
 const DROPPED: (f32, f32) = (1.0, 0.25);
 
+/// A drag that picks what it covers: where it began and where it is now (down and across all of the
+/// grid, however far it is scrolled), and what was picked before it.
+struct Band {
+    from: egui::Vec2,
+    to: egui::Vec2,
+    before: Vec<String>,
+}
+
+/// How near the grid's top or foot a drag that picks scrolls it (points), and how fast at most
+/// (points a second).
+const EDGE: f32 = 90.0;
+const EDGE_SPEED: f32 = 1500.0;
+/// The most artworks side by side, and the narrowest one is shown.
+const MOST_COLUMNS: u32 = 12;
+const LEAST_CELL: f32 = 100.0;
+
 impl Gallery {
     /// The app's gallery. Artworks kept in it that it can't show (a newer version's, or damaged)
     /// are told once, from the window's thread; they are kept as they are.
@@ -483,6 +509,11 @@ impl Gallery {
             kinds: Vec::new(),
             screen_px: (1920, 1080),
             selecting: false,
+            pick_from: None,
+            band: None,
+            columns: 0,
+            wheeled: 0.0,
+            laid: (1, 1.0, 0.0),
             picked: Vec::new(),
             more_open: false,
             preview: None,
@@ -722,6 +753,9 @@ impl Gallery {
         let screen = ctx.content_rect();
         // (nothing is touched while artworks are on their way into the trash: a moment, if at all)
         let mut asked = self.page(ctx, look, Order::Background, 1.0, self.deletes.under_way());
+        if !self.new_open && self.custom.is_none() && self.preview.is_none() && !self.about {
+            self.size_slider(ctx, Rect::from_min_max(pos2(screen.left(), screen.top() + HEADER), screen.max));
+        }
         self.stack_flights(ctx, look);
         self.follow_clipboard(ctx);
         if self.new_open && self.custom.is_none() {
@@ -859,8 +893,161 @@ impl Gallery {
         }
     }
 
+    /// The entry in `dir` tapped with `modifiers` held (or while selecting): Shift picks all from the
+    /// one tapped before to it, else it is picked, or let go. With a key held, selecting starts.
+    fn pick_tapped(&mut self, dir: &str, modifiers: egui::Modifiers) {
+        self.selecting = true;
+        self.swiped = None;
+        let place = |of: &str| self.entries.iter().position(|e| entry_dir(e) == of);
+        let from = self.pick_from.as_deref().and_then(place);
+        if let (true, Some(a), Some(b)) = (modifiers.shift, from, place(dir)) {
+            for e in self.entries.iter().skip(a.min(b)).take(a.abs_diff(b) + 1) {
+                if !self.picked.iter().any(|d| d == entry_dir(e)) {
+                    self.picked.push(entry_dir(e).to_owned());
+                }
+            }
+            return;
+        }
+        self.toggle_pick(dir);
+        self.pick_from = Some(dir.to_owned());
+    }
+
+    /// The columns the grid has in `rect`: as many as were asked for, as far as they fit.
+    fn columns_in(&self, rect: Rect) -> usize {
+        let own = gallery_columns(rect.width(), rect.width() > rect.height() + HEADER).max(1);
+        if self.columns == 0 {
+            return own as usize;
+        }
+        let most = ((rect.width() / LEAST_CELL) as u32).clamp(1, MOST_COLUMNS);
+        self.columns.clamp(2.min(most), most) as usize
+    }
+
+    /// The drag that picks what it covers, over the grid in `rect`: near the top or the foot the grid
+    /// scrolls on under it, for as long as it is held there. Returns where the grid is to scroll.
+    fn band_moved(&mut self, ui: &Ui, rect: Rect) -> Option<f32> {
+        let (_, _, scroll) = self.laid;
+        let band = self.band.as_mut()?;
+        let (at, down, dt) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.stable_dt.min(0.05)));
+        let Some(at) = at.filter(|_| down) else {
+            self.band = None;
+            return None;
+        };
+        // the nearer the edge, the faster; past it, as fast as it goes
+        let reach = EDGE.min(rect.height() / 4.0);
+        let near = |from: f32| ((reach - from) / reach).clamp(0.0, 1.0);
+        let speed = (near(rect.bottom() - at.y) - near(at.y - rect.top())) * EDGE_SPEED;
+        ui.ctx().request_repaint();
+        let to = (scroll + speed * dt).max(0.0);
+        band.to = vec2(at.x - rect.left(), at.y.clamp(rect.top(), rect.bottom()) - rect.top() + to);
+        (speed != 0.0).then_some(to)
+    }
+
+    /// Picks what the band covers of the grid (`columns` cells of `pitch` a row), and what was picked
+    /// before it; where the band shows.
+    fn band_picks(&mut self, columns: usize, pitch: f32) -> Option<Rect> {
+        let band = self.band.as_ref()?;
+        let over = Rect::from_two_pos(band.from.to_pos2(), band.to.to_pos2());
+        let mut picked = band.before.clone();
+        for (i, e) in self.entries.iter().enumerate() {
+            let at = pos2((i % columns) as f32 * pitch, (i / columns) as f32 * pitch);
+            let cell = Self::thumb_box(Rect::from_min_size(at, vec2(pitch, pitch)));
+            if over.intersects(cell) && !picked.iter().any(|d| d == entry_dir(e)) {
+                picked.push(entry_dir(e).to_owned());
+            }
+        }
+        self.picked = picked;
+        Some(over)
+    }
+
+    /// Keys over the gallery: Ctrl A picks everything shown, Escape ends selecting, and Ctrl with +,
+    /// - or the wheel shows the artworks bigger or smaller.
+    fn keys(&mut self, ui: &Ui, grid: Rect) {
+        let free = !ui.ctx().egui_wants_keyboard_input()
+            && !self.new_open
+            && self.custom.is_none()
+            && self.preview.is_none()
+            && self.renaming.is_none()
+            && self.sharing.is_none()
+            && !self.alert.is_open();
+        if !free {
+            return;
+        }
+        let command = egui::Modifiers::COMMAND;
+        let (all, escape, bigger, smaller, wheel) = ui.input_mut(|i| {
+            let zoomed = i.zoom_delta();
+            (
+                i.consume_key(command, egui::Key::A),
+                self.selecting && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                i.consume_key(command, egui::Key::Plus) || i.consume_key(command, egui::Key::Equals),
+                i.consume_key(command, egui::Key::Minus),
+                if i.multi_touch().is_none() { zoomed } else { 1.0 },
+            )
+        });
+        if all && !self.entries.is_empty() {
+            self.selecting = true;
+            self.picked = self.entries.iter().map(|e| entry_dir(e).to_owned()).collect();
+        }
+        if escape {
+            self.end_selecting();
+        }
+        // (a wheel's notch or a few of a trackpad's moves, one size)
+        self.wheeled += wheel.ln();
+        let turned = if self.wheeled.abs() > 0.12 { self.wheeled.signum() as i32 } else { 0 };
+        if turned != 0 {
+            self.wheeled = 0.0;
+        }
+        let by = i32::from(smaller) - i32::from(bigger) - turned;
+        if by != 0 {
+            let now = self.columns_in(grid) as u32;
+            self.columns = now.saturating_add_signed(by).clamp(2, MOST_COLUMNS);
+            self.columns = self.columns_in(grid) as u32;
+        }
+    }
+
+    /// How big the artworks show, at the foot of the window on the right: a slider between small and
+    /// big.
+    fn size_slider(&mut self, ctx: &egui::Context, grid: Rect) {
+        let most = ((grid.width() / LEAST_CELL) as u32).clamp(1, MOST_COLUMNS);
+        if most <= 2 || self.entries.is_empty() {
+            return;
+        }
+        let now = self.columns_in(grid) as u32;
+        let size = vec2(196.0, 40.0);
+        let at = Rect::from_min_size(grid.max - size - vec2(22.0, 18.0), size);
+        egui::Area::new(Id::unique("gallery size")).fixed_pos(at.min).order(Order::Middle).show(ctx, |ui| {
+            ui.allocate_rect(at, Sense::click_and_drag());
+            let painter = ui.painter().clone();
+            painter.rect_filled(at, 20.0, argb(CAPSULE));
+            painter.rect_stroke(at, 20.0, Stroke::new(1.0, argb(CAPSULE_EDGE)), egui::StrokeKind::Inside);
+            let ink = argb(SIZE);
+            for (x, n, side) in [(at.left() + 22.0, 3, 3.4_f32), (at.right() - 22.0, 2, 6.0)] {
+                let gap = 1.6;
+                let whole = n as f32 * side + (n - 1) as f32 * gap;
+                for k in 0..n * n {
+                    let from = pos2(x - whole / 2.0, at.center().y - whole / 2.0)
+                        + vec2((k % n) as f32, (k / n) as f32) * (side + gap);
+                    painter.rect_filled(Rect::from_min_size(from, vec2(side, side)), 1.0, ink);
+                }
+            }
+            let (x0, x1, y) = (at.left() + 44.0, at.right() - 44.0, at.center().y);
+            let t = 1.0 - (now - 2) as f32 / (most - 2) as f32;
+            painter.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(2.0, argb(CAPSULE_EDGE)));
+            painter.circle_filled(pos2(x0 + (x1 - x0) * t, y), 7.5, Color32::WHITE);
+            let track = Rect::from_min_max(pos2(x0 - 12.0, at.top()), pos2(x1 + 12.0, at.bottom()));
+            let response = ui.interact(track, ui.scope_id().with("size"), Sense::click_and_drag());
+            if response.is_pointer_button_down_on()
+                && let Some(p) = response.interact_pointer_pos()
+            {
+                let t = ((p.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                self.columns = 2 + ((1.0 - t) * (most - 2) as f32).round() as u32;
+            }
+        });
+    }
+
     fn end_selecting(&mut self) {
         self.selecting = false;
+        self.band = None;
+        self.pick_from = None;
         self.picked.clear();
         self.more_open = false;
         self.refresh();
@@ -1623,9 +1810,24 @@ impl Gallery {
     /// The artworks and stacks, three across (four on a wide window, fewer and bigger on a narrow
     /// one), scrolling.
     fn grid(&mut self, ui: &mut Ui, rect: Rect) -> Option<Asked> {
-        let columns = gallery_columns(rect.width(), rect.width() > rect.height() + HEADER).max(1) as usize;
+        self.keys(ui, rect);
+        let columns = self.columns_in(rect);
         let pitch = rect.width() / columns as f32;
         let rows = self.entries.len().div_ceil(columns);
+        // another size: what was at the top stays there
+        let (columns_were, pitch_was, scroll_was) = self.laid;
+        let mut scroll_to = (columns_were != columns && self.band.is_none()).then(|| {
+            let first = (scroll_was / pitch_was.max(1.0)).round() as usize * columns_were;
+            (first / columns) as f32 * pitch
+        });
+        if let Some(to) = self.band_moved(ui, rect) {
+            let foot = (rows as f32 * pitch + 24.0 - rect.height()).max(0.0);
+            scroll_to = Some(to.min(foot));
+        }
+        let covered = self.band_picks(columns, pitch);
+        let modifiers = ui.input(|i| i.modifiers);
+        let keyed = modifiers.command || modifiers.shift;
+        let mut began = None;
         let mut asked = None;
         let mut into_stack = false;
         let entries = self.entries.clone();
@@ -1643,11 +1845,17 @@ impl Gallery {
             self.opening_stack = None;
         }
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-            let grid = ScrollArea::vertical()
+            // (selecting, a drag picks: the wheel scrolls, and the drag itself at the edges)
+            let picks = self.selecting || keyed || self.band.is_some();
+            let mut grid = ScrollArea::vertical()
                 .id_salt("gallery grid")
-                .scroll_child_drags(self.lifted.is_none() && self.spreading.is_none());
+                .scroll_child_drags(self.lifted.is_none() && self.spreading.is_none() && !picks);
+            if let Some(to) = scroll_to {
+                grid = grid.vertical_scroll_offset(to);
+            }
             grid.show(ui, |ui| {
                 let (all, _) = ui.allocate_exact_size(vec2(rect.width(), rows as f32 * pitch + 24.0), Sense::hover());
+                self.laid = (columns, pitch, rect.top() - all.top());
                 for (i, entry) in entries.iter().enumerate() {
                     let (row, column) = (i / columns, i % columns);
                     let cell = Rect::from_min_size(
@@ -1667,11 +1875,15 @@ impl Gallery {
                     }
                     let response = ui.interact(cell, ui.scope_id().with(("gallery cell", i)), Sense::click_and_drag());
                     cells.push((i, cell));
+                    if picks && response.drag_started() && self.lifted.is_none() && self.spreading.is_none() {
+                        let from = ui.input(|i| i.pointer.press_origin());
+                        began = from.map(|p| p - all.min);
+                    }
                     // held still, it lifts; a lift let go where it was is no tap
                     // (what a search finds is in no order of its own to be moved in)
                     if self.lifted.is_none()
                         && self.spreading.is_none()
-                        && !self.selecting
+                        && !picks
                         && !self.searching()
                         && response.is_pointer_button_down_on()
                         && !response.dragged()
@@ -1687,7 +1899,12 @@ impl Gallery {
                             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(HOLD_S - held));
                         }
                     }
-                    let tapped = response.clicked() && self.lifted.is_none();
+                    let mut tapped = response.clicked() && self.lifted.is_none();
+                    // selecting, or with Ctrl or Shift held, a tap picks
+                    if tapped && picks {
+                        self.pick_tapped(entry_dir(entry), modifiers);
+                        tapped = false;
+                    }
                     // its picture shrinks under a press and grows as it lifts
                     let dir = entry_dir(entry);
                     let pressed = ui.input(|inp| inp.pointer.press_start_time().map_or(0.0, |t| inp.time - t));
@@ -1707,7 +1924,7 @@ impl Gallery {
                         GalleryEntry::Artwork { artwork } => {
                             self.artwork_cell(ui, cell, artwork, scale);
                             // under its thumbnail (on its name and size), a tap renames it
-                            let below = cell.top() + 39.0 + Self::thumb_box(cell).height() + 8.0;
+                            let below = Self::thumb_box(cell).bottom() + 8.0;
                             let on_name = response.interact_pointer_pos().is_some_and(|p| p.y > below);
                             // dragged across, its actions show (left) or go (right)
                             if response.drag_started() {
@@ -1715,7 +1932,7 @@ impl Gallery {
                             }
                             self.dragged += response.drag_delta();
                             if response.drag_stopped()
-                                && !self.selecting
+                                && !picks
                                 && self.lifted.is_none()
                                 && self.dragged.x.abs() > self.dragged.y.abs()
                             {
@@ -1728,15 +1945,12 @@ impl Gallery {
                             if open > 0.0 {
                                 self.swipe_actions(ui, cell, &Swiped::artwork(artwork), open, swiped);
                             }
-                            // selecting, a tap picks it (or lets it go); a tap puts away actions
-                            // showing
+                            // a tap puts away actions showing
                             if tapped && self.swiped.is_some() {
                                 self.swiped = None;
                             } else if tapped && on_name && !self.selecting {
                                 self.renaming = Some((artwork.clone(), artwork.name.clone(), false));
                                 self.renaming_stack = None;
-                            } else if tapped && self.selecting {
-                                self.toggle_pick(&artwork.dir);
                             } else if tapped {
                                 asked = Some(Asked::Open(artwork.dir.clone()));
                             }
@@ -1749,7 +1963,7 @@ impl Gallery {
                         GalleryEntry::Stack { dir, name, artworks } => {
                             self.stack_cell(ui, cell, dir, name, artworks);
                             // on its name, a tap renames it, as an artwork's does
-                            let below = cell.top() + 39.0 + Self::thumb_box(cell).height() + 8.0;
+                            let below = Self::thumb_box(cell).bottom() + 8.0;
                             let on_name = response.interact_pointer_pos().is_some_and(|p| p.y > below);
                             // dragged across, its actions show (left) or go (right), as an artwork's
                             if response.drag_started() {
@@ -1757,7 +1971,7 @@ impl Gallery {
                             }
                             self.dragged += response.drag_delta();
                             if response.drag_stopped()
-                                && !self.selecting
+                                && !picks
                                 && self.lifted.is_none()
                                 && self.dragged.x.abs() > self.dragged.y.abs()
                             {
@@ -1780,9 +1994,6 @@ impl Gallery {
                                 let shown = GalleryArtwork { name: name.clone(), ..top.clone() };
                                 self.renaming = Some((shown, name.clone(), false));
                                 self.renaming_stack = Some(dir.clone());
-                            } else if tapped && self.selecting {
-                                // selecting, a tap picks it (or lets it go), as an artwork's
-                                self.toggle_pick(dir);
                             } else if tapped {
                                 self.stack = Some((dir.clone(), name.clone()));
                                 self.opening_stack = Some((cell, Instant::now()));
@@ -1794,6 +2005,18 @@ impl Gallery {
                 }
             });
         });
+        if let Some(from) = began {
+            self.selecting = true;
+            self.swiped = None;
+            self.band = Some(Band { from, to: from, before: self.picked.clone() });
+            ui.ctx().request_repaint();
+        }
+        if let Some(over) = covered {
+            let shown = over.translate(vec2(rect.left(), rect.top() - self.laid.2));
+            let painter = ui.painter().with_clip_rect(rect);
+            painter.rect_filled(shown, 4.0, argb(PICKED).gamma_multiply(0.18));
+            painter.rect_stroke(shown, 4.0, Stroke::new(1.0, argb(PICKED)), egui::StrokeKind::Inside);
+        }
         self.drag(ui, &entries, &cells);
         self.drawn_cells = drawn;
         if into_stack {
@@ -2219,8 +2442,10 @@ impl Gallery {
 
     /// The box a cell's thumbnail fits in: the cell's width less 40, its height less 82, 39 down.
     fn thumb_box(cell: Rect) -> Rect {
-        let (w, h) = (cell.width() - 40.0, cell.height() - 82.0);
-        Rect::from_min_size(pos2(cell.center().x - w / 2.0, cell.top() + 39.0), vec2(w, h))
+        // (shown small, less room is left round it)
+        let k = ((cell.width() - 60.0) / 90.0).clamp(0.4, 1.0);
+        let (w, h) = (cell.width() - 40.0 * k, cell.height() - 43.0 - 39.0 * k);
+        Rect::from_min_size(pos2(cell.center().x - w / 2.0, cell.top() + 39.0 * k), vec2(w, h))
     }
 
     /// The artwork's picture as large as fits in `frame`, at its bottom middle.
@@ -3568,6 +3793,66 @@ mod tests {
         shown.gallery.refused_answered(Answer::Action);
         assert!(!there(&c) && std::path::Path::new(&stack).exists());
         assert_eq!(shown.gallery.entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Selecting, a drag picks what it covers, and held near the foot it scrolls on and picks what
+    /// comes, until it is let go; Shift picks from the last tapped, Ctrl one more or fewer; another
+    /// size shows more or fewer side by side.
+    #[test]
+    fn a_drag_picks_all_it_covers_and_scrolls_on_held_at_the_foot() {
+        let (mut shown, _, root) = with_a_stack("band");
+        let store = Arc::clone(&shown.gallery.store);
+        for i in 0..40 {
+            let dir = store.new_folder(None);
+            let kept = format!(r#"{{"name":"Test {i}","document":{{"width":64,"height":64}}}}"#);
+            std::fs::write(std::path::Path::new(&dir).join("artwork.json"), kept).unwrap();
+        }
+        shown.gallery.refresh();
+        shown.gallery.selecting = true;
+        shown.frame(Vec::new());
+        let all = shown.gallery.entries.len();
+        let first = shown.gallery.drawn_cells[0].1.center();
+        let foot = pos2(shown.size.x - 20.0, shown.size.y - 10.0);
+        let seen = shown.gallery.drawn_cells.len();
+        assert!(seen < all);
+        // over the first two alone
+        let second = shown.gallery.drawn_cells[1].1.center();
+        shown.frame(vec![Event::PointerMoved(first), Shown::button(first, true)]);
+        shown.frame(vec![Event::PointerMoved(first.lerp(second, 0.5))]);
+        shown.frame(vec![Event::PointerMoved(second)]);
+        shown.frame(vec![Event::PointerMoved(second)]);
+        assert_eq!(shown.gallery.picked.len(), 2);
+        // held at the foot: it goes on to the last
+        shown.frame(vec![Event::PointerMoved(foot)]);
+        shown.frame(Vec::new());
+        let at_once = shown.gallery.picked.len();
+        assert!(at_once < all);
+        for _ in 0..600 {
+            shown.frame(Vec::new());
+        }
+        assert_eq!(shown.gallery.picked.len(), all, "all of them, from {at_once}");
+        // (a pen's pointer goes as it lifts)
+        shown.frame(vec![Shown::button(foot, false), Event::PointerGone]);
+        shown.frame(Vec::new());
+        assert!(shown.gallery.band.is_none() && shown.gallery.picked.len() == all);
+        shown.gallery.end_selecting();
+        let dir = |shown: &Shown, i: usize| entry_dir(&shown.gallery.entries[i]).to_owned();
+        let (ctrl, shift) = (egui::Modifiers::COMMAND, egui::Modifiers::SHIFT);
+        let (three, seven, one) = (dir(&shown, 3), dir(&shown, 7), dir(&shown, 1));
+        shown.gallery.pick_tapped(&three, ctrl);
+        assert!(shown.gallery.selecting);
+        shown.gallery.pick_tapped(&seven, shift);
+        assert_eq!(shown.gallery.picked.len(), 5);
+        shown.gallery.pick_tapped(&one, ctrl);
+        shown.gallery.pick_tapped(&seven, ctrl);
+        assert_eq!(shown.gallery.picked.len(), 5);
+        shown.gallery.columns = 8;
+        shown.frame(Vec::new());
+        assert_eq!(shown.gallery.laid.0, 8);
+        shown.gallery.columns = 2;
+        shown.frame(Vec::new());
+        assert_eq!(shown.gallery.laid.0, 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 

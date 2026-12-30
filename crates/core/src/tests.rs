@@ -11884,6 +11884,7 @@ fn text_is_edited_as_one_step_and_rasterized() {
         y: 2.0,
         width: 0.0,
         runs: Vec::new(),
+        curve: 0.0,
     };
     let red = [255u8, 0, 0, 255].repeat(40 * 40);
     let id = s.text_begin(None, info.clone()).unwrap();
@@ -18712,6 +18713,7 @@ pub(crate) fn text_info(text: &str) -> crate::TextInfo {
         y: 10.0,
         width: 0.0,
         runs: Vec::new(),
+        curve: 0.0,
     }
 }
 
@@ -32049,4 +32051,166 @@ fn shapes_and_gradients_are_drawn_on_as_one_step_each() {
     assert_eq!(s.layers().len(), layers + 2);
     s.undo();
     assert_eq!(s.layers().len(), layers + 1);
+}
+
+/// Painted as a seamless tile, a stroke over one side comes in at the other, as it does over a
+/// corner and from off the canvas; with the tile let go it doesn't. Each is one step.
+#[test]
+fn a_seamless_tile_s_strokes_come_in_at_the_other_side() {
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 128, 128);
+    no_streamline(&s);
+    s.set_brush_size(0.1);
+    s.set_color(1.0, 0.0, 0.0);
+    let stroke = |from: (f32, f32), to: (f32, f32)| {
+        let at = |k: f32| sample(from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k, f64::from(k) * 100.0);
+        s.stroke_begin(PointerKind::Stylus, vec![at(0.0)]);
+        s.stroke_add((1..10).map(|k| at(k as f32 / 10.0)).collect());
+        s.stroke_end(vec![at(1.0)]);
+    };
+    let red = |x: u32, y: u32| pixel(&s, x, y)[1] < 128;
+    stroke((100.0, 40.0), (127.0, 40.0));
+    let went = (0..20).filter(|&x| red(x, 40)).count();
+    s.undo();
+    assert_eq!(went, 0, "no tile");
+    s.set_seamless(true);
+    stroke((100.0, 40.0), (150.0, 40.0));
+    assert!(red(110, 40) && red(10, 40) && !red(60, 40));
+    s.undo();
+    assert!(!red(110, 40) && !red(10, 40), "one step");
+    // wholly off the canvas
+    stroke((-60.0, 40.0), (-30.0, 40.0));
+    assert!(red(80, 40) && !red(20, 40));
+    s.undo();
+    stroke((128.0, 100.0), (128.0, 156.0));
+    assert!(red(1, 126) && red(126, 1) && red(1, 1) && red(126, 126), "a corner");
+    s.set_seamless(false);
+}
+
+/// Paint on a linked layer goes onto those linked with it, where each was moved, in the stroke's own
+/// step; undone and done again they stay the same, and one unlinked goes its own way.
+#[test]
+fn linked_layers_are_painted_together_wherever_each_was_moved() {
+    use procraft_engine::document::LayerId;
+    use procraft_engine::geom::IRect;
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 128, 128);
+    no_streamline(&s);
+    s.set_brush_size(0.2);
+    s.set_color(1.0, 0.0, 0.0);
+    let dab = |x: f32, y: f32| {
+        s.stroke_begin(PointerKind::Stylus, vec![sample(x - 6.0, y, 0.0)]);
+        s.stroke_add((1..12).map(|k| sample(x - 6.0 + k as f32, y, f64::from(k) * 10.0)).collect());
+        s.stroke_end(vec![sample(x + 6.0, y, 120.0)]);
+        s.sync_linked_now();
+    };
+    let on = |id: u64, x: usize, y: usize| {
+        let px = s.shared.lock().layer_part(LayerId(id), IRect::from_size(128, 128)).unwrap();
+        px[(y * 128 + x) * 4 + 3] > 128
+    };
+    s.sync_linked_now();
+    dab(30.0, 30.0);
+    let first = s.layers().iter().find(|l| l.current).unwrap().id;
+    let copy = s.linked_copy().unwrap();
+    s.sync_linked_now();
+    assert!(s.current_linked() && on(copy, 30, 30));
+    // the copy moved right: it alone goes
+    s.transform_begin();
+    // (a pixel each)
+    for _ in 0..50 {
+        s.transform_nudge(10_000.0, 30.0);
+    }
+    s.transform_end(true);
+    s.sync_linked_now();
+    assert!(on(copy, 80, 30) && !on(copy, 30, 30) && on(first, 30, 30) && !on(first, 80, 30));
+    // painted on the copy, it shows on the first where it lies there
+    dab(90.0, 60.0);
+    assert!(on(copy, 90, 60) && on(first, 40, 60) && !on(first, 90, 60));
+    s.undo();
+    s.sync_linked_now();
+    assert!(!on(copy, 90, 60) && !on(first, 40, 60) && on(first, 30, 30) && on(copy, 80, 30), "one step");
+    s.redo();
+    s.sync_linked_now();
+    assert!(on(copy, 90, 60) && on(first, 40, 60));
+    s.undo();
+    s.undo();
+    s.sync_linked_now();
+    assert!(on(copy, 30, 30), "moved back");
+    dab(60.0, 90.0);
+    assert!(on(copy, 60, 90) && on(first, 60, 90), "and linked from there");
+    assert!(s.unlink_layer() && !s.current_linked());
+    dab(100.0, 100.0);
+    assert!(on(copy, 100, 100) && !on(first, 100, 100));
+}
+
+/// An array is one step, on the layer or on a layer for each copy.
+#[test]
+fn an_array_is_painted_as_one_step() {
+    use procraft_engine::array::{Array, Kind};
+    use procraft_engine::document::LayerId;
+    use procraft_engine::geom::{IRect, Vec2};
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 128, 128);
+    no_streamline(&s);
+    s.set_brush_size(0.2);
+    assert!(s.array_of().is_none(), "nothing painted");
+    s.stroke_begin(PointerKind::Stylus, vec![sample(14.0, 20.0, 0.0)]);
+    s.stroke_add((1..12).map(|k| sample(14.0 + k as f32, 20.0, f64::from(k) * 10.0)).collect());
+    s.stroke_end(vec![sample(26.0, 20.0, 120.0)]);
+    let id = s.layers().iter().find(|l| l.current).unwrap().id;
+    let of = s.array_of().unwrap();
+    let step = Vec2::new(30.0, 0.0);
+    let a = Array {
+        kind: Kind::Line,
+        count: 3,
+        columns: 1,
+        rows: 1,
+        step,
+        centre: step,
+        sweep: 1.0,
+        turns: false,
+        turn: 0.0,
+        size: 1.0,
+        fade: 0.0,
+        spread: step,
+        unalike: 0.0,
+        seed: 1,
+    };
+    let copies = a.copies(Vec2::new(20.0, 20.0));
+    let on = |x: usize| {
+        let px = s.shared.lock().layer_part(LayerId(id), IRect::from_size(128, 128)).unwrap();
+        px[(20 * 128 + x) * 4 + 3] > 128
+    };
+    assert_eq!(s.draw_array(&of, &copies, false), Some(0));
+    assert!(on(20) && on(50) && on(80) && !on(35));
+    s.undo();
+    assert!(on(20) && !on(50));
+    let layers = s.layers().len();
+    assert_eq!(s.draw_array(&of, &copies, true), Some(2));
+    assert_eq!(s.layers().len(), layers + 2);
+    s.undo();
+    assert_eq!(s.layers().len(), layers);
+}
+
+/// Saved as WebP, a picture opens again the same to the pixel, its clear parts clear.
+#[test]
+fn a_webp_opens_again_as_it_was_saved() {
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 48, 32);
+    s.set_background_visible(false);
+    let mut rgba = Vec::new();
+    for i in 0..48u32 * 48 {
+        let a = if i % 5 == 0 { 0 } else { 255 };
+        rgba.extend([(i % 256) as u8 & a, (i / 9 % 256) as u8 & a, 40 & a, a]);
+    }
+    s.paste(crate::ThumbnailImage { width: 48, height: 48, rgba }).unwrap();
+    let (webp, png) = (std::env::temp_dir().join("procraft-test.webp"), std::env::temp_dir().join("procraft-test.png"));
+    s.export_webp(webp.to_string_lossy().into_owned()).unwrap();
+    s.export_png(png.to_string_lossy().into_owned()).unwrap();
+    let read = |p: &std::path::Path| image::load_from_memory(&std::fs::read(p).unwrap()).unwrap().to_rgba8();
+    let (a, b) = (read(&webp), read(&png));
+    assert_eq!(a.dimensions(), b.dimensions());
+    let seen = |i: &image::RgbaImage| i.pixels().map(|p| if p[3] == 0 { [0; 4] } else { p.0 }).collect::<Vec<_>>();
+    assert_eq!(seen(&a), seen(&b));
+    assert!(a.pixels().any(|p| p[3] == 0) && a.pixels().any(|p| p[3] == 255));
 }

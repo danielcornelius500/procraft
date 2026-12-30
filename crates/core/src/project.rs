@@ -4289,6 +4289,7 @@ pub fn import_pages(
             plugin: None,
             filter: None,
             marks: Default::default(),
+            link: None,
             outside: None,
         });
     }

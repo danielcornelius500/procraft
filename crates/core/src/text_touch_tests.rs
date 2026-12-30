@@ -38,6 +38,7 @@ fn text(words: &str, x: f32, y: f32) -> TextInfo {
         y,
         width: 0.0,
         runs: Vec::new(),
+        curve: 0.0,
     }
 }
 

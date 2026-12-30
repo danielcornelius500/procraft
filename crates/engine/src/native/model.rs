@@ -407,6 +407,7 @@ fn plain(id: LayerId, kind: LayerKind, parent: Option<LayerId>) -> Layer {
         plugin: None,
         filter: None,
         marks: Default::default(),
+        link: None,
         outside: None,
     }
 }

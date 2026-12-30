@@ -13,6 +13,7 @@ macro_rules! message {
 pub mod abr;
 pub mod animation;
 pub mod applz4;
+pub mod array;
 pub mod base64;
 pub mod board;
 pub mod brush;

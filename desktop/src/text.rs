@@ -351,6 +351,7 @@ impl TextEditor {
             y: 0.0,
             width: 0.0,
             runs: Vec::new(),
+            curve: 0.0,
         };
         // a medium sans, sized and placed as new text looks on screen
         let (screen, ppp) = (ctx.content_rect(), ctx.pixels_per_point());
@@ -585,10 +586,21 @@ impl TextEditor {
         }
         let g = self.geometry.as_ref()?;
         let [l, t, w, h] = g.bounds;
-        let corners = [(l, t), (l + w, t), (l + w, t + h), (l, t + h)].map(|(x, y)| to_window(m, ppp, x, y));
+        // (bent, its box bends with it: along its top, then back along its foot)
+        let bent = info.curve != 0.0 && !info.vertical;
+        let corners: Vec<Pos2> = if bent {
+            let along = |y: f32| (0..=48).map(move |k| (l + w * k as f32 / 48.0, y));
+            let round: Vec<(f32, f32)> = along(t).chain(along(t + h).rev()).collect();
+            procraft_core::text_bent(&info, &round).into_iter().map(|(x, y)| to_window(m, ppp, x, y)).collect()
+        } else {
+            [(l, t), (l + w, t), (l + w, t + h), (l, t + h)].map(|(x, y)| to_window(m, ppp, x, y)).to_vec()
+        };
         let upright = Rect::from_points(&corners);
         let caret = |c: &[f32]| match c {
-            [x, top, bottom] => Some((to_window(m, ppp, *x, *top), to_window(m, ppp, *x, *bottom))),
+            [x, top, bottom] => match procraft_core::text_bent(&info, &[(*x, *top), (*x, *bottom)])[..] {
+                [(ax, ay), (bx, by)] => Some((to_window(m, ppp, ax, ay), to_window(m, ppp, bx, by))),
+                _ => None,
+            },
             _ => None,
         };
         let (from, to) = (caret(&g.start), caret(&g.end));
@@ -634,8 +646,8 @@ impl TextEditor {
                     }
                 }
                 let painter = ui.painter();
-                painter.add(Shape::closed_line(corners.to_vec(), Stroke::new(1.0, outline)));
-                for (a, b) in [(0, 3), (1, 2)] {
+                painter.add(Shape::closed_line(corners.clone(), Stroke::new(1.0, outline)));
+                for (a, b) in [(0, 3), (1, 2)].into_iter().filter(|_| !bent) {
                     if let (Some(p), Some(q)) = (corners.get(a), corners.get(b)) {
                         painter.circle_filled(p.lerp(*q, 0.5), SIDE_DOT / 2.0, outline);
                     }
@@ -1153,6 +1165,7 @@ impl TextEditor {
                 y: 0.0,
                 width: 0.0,
                 runs: Vec::new(),
+                curve: 0.0,
             };
             let b = procraft_core::text_box(info.clone());
             let (w, h) = (
@@ -1179,18 +1192,20 @@ impl TextEditor {
         let inside = Self::card(ui, rect, "Design", CornerRadius::same(CARD_CORNER));
         let dpi = session.info().dpi.max(1.0);
         let pt = |px: f32| px * 72.0 / dpi;
-        let rows: [(&str, f32, String, bool); 6] = [
+        let rows: [(&str, f32, String, bool); 7] = [
             ("Size", ((chosen.size - 1.0) / 1999.0).clamp(0.0, 1.0).sqrt(), format!("{:.1}pt", pt(chosen.size)), false),
             ("Kerning", chosen.kerning / 2.0 + 0.5, format!("{:.1}%", chosen.kerning * 100.0), true),
             ("Tracking", chosen.tracking / 2.0 + 0.5, format!("{:.1}%", chosen.tracking * 100.0), true),
             (tr("Leading"), info.leading / 2.0 + 0.5, format!("{}pt", pt(info.leading * info.size).round()), true),
             ("Baseline", chosen.baseline / 2.0 + 0.5, format!("{}pt", pt(chosen.baseline * chosen.size).round()), true),
             ("Opacity", chosen.opacity, format!("{:.1}%", chosen.opacity * 100.0), false),
+            (tr("Curve"), info.curve / 2.0 + 0.5, format!("{}%", (info.curve * 100.0).round()), true),
         ];
+        let pitch = (inside.height() / rows.len() as f32).min(58.5);
         let (x0, x1) = (inside.left() + 4.0 + 16.0, inside.right() - 4.0 - 16.0);
         let ink = argb(SHEET_INK);
         for (k, (label, value, shown, from_middle)) in rows.into_iter().enumerate() {
-            let top = inside.top() + 58.5 * k as f32 + 1.5;
+            let top = inside.top() + pitch * k as f32 + 1.5;
             let cy = top + 12.0;
             let painter = ui.painter();
             text(painter, pos2(x0, cy), Align2::LEFT_CENTER, label, 15.0, Weight::Regular, ink);
@@ -1228,6 +1243,12 @@ impl TextEditor {
                     "Tracking" => TextStyleChange::Tracking { value: v * 2.0 - 1.0 },
                     "Baseline" => TextStyleChange::Baseline { value: v * 2.0 - 1.0 },
                     "Opacity" => TextStyleChange::Opacity { value: v },
+                    _ if label == tr("Curve") => {
+                        // (straight within a little of the middle)
+                        let curve = v * 2.0 - 1.0;
+                        self.change(session, |t| t.curve = if curve.abs() < 0.03 { 0.0 } else { curve });
+                        continue;
+                    }
                     _ => {
                         self.change(session, |t| t.leading = v * 2.0 - 1.0);
                         continue;

@@ -2,9 +2,10 @@
 //! own, a gradient on the current layer or a new one, each one undo step and only where something is
 //! selected, if anything is. (The desktop's; not in the apps' bindings.)
 
+use procraft_engine::array;
 use procraft_engine::document::{LayerId, LayerKind};
 use procraft_engine::figure::{Figure, Paint};
-use procraft_engine::geom::{IRect, Vec2};
+use procraft_engine::geom::{Affine, IRect, Vec2};
 use procraft_engine::gradient_fill::Gradient;
 
 use crate::CanvasSession;
@@ -35,7 +36,30 @@ fn cut(pixels: &mut [u8], by: &[u8]) {
     }
 }
 
+impl crate::State {
+    /// The canvas's size while it is painted as a seamless tile.
+    pub(crate) fn tile_size(&self) -> Option<[f32; 2]> {
+        self.seamless.then(|| [self.doc.width() as f32, self.doc.height() as f32])
+    }
+}
+
 impl CanvasSession {
+    /// The canvas painted as a seamless tile, or not: the window shows it again on every side, and
+    /// a stroke that goes off one side comes in at the other, wherever it is drawn. A way of seeing
+    /// and painting the artwork, not part of it.
+    pub fn set_seamless(&self, on: bool) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.finish_stroke();
+        st.seamless = on;
+        st.doc.guide.tile = st.tile_size();
+        self.shared.frame(st);
+    }
+
+    pub fn seamless(&self) -> bool {
+        self.shared.lock().seamless
+    }
+
     /// Where something drawn on the current layer (or, `new_layer`, on one of its own) would show:
     /// what is selected, and what is painted if the layer's alpha is locked; none if everywhere.
     /// No side longer than `longest`.
@@ -178,5 +202,108 @@ impl CanvasSession {
         st.revision += 1;
         self.shared.frame(st);
         Some(id)
+    }
+}
+
+/// What an array repeats: what is painted on the current layer (where something is selected, only
+/// that), and where it lies.
+pub struct ArrayOf {
+    pub rect: IRect,
+    /// Premultiplied RGBA8.
+    pub pixels: Vec<[u8; 4]>,
+}
+
+impl CanvasSession {
+    /// What an array of the current layer repeats; none with nothing painted there.
+    pub fn array_of(&self) -> Option<ArrayOf> {
+        self.keep_text_and_fill();
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let id = st.doc.current();
+        let mask = st.reach_selection();
+        let painted = st.painted_box(id)?;
+        let rect = mask.as_ref().map_or(Some(painted), |m| mask_rect(m).map(|r| r.intersect(painted)))?;
+        if rect.is_empty() {
+            return None;
+        }
+        let mut part = st.layer_part(id, rect)?;
+        drop(guard);
+        if let Some(mask) = &mask {
+            cut(&mut part, &mask_part(mask, rect));
+        }
+        Some(ArrayOf { rect, pixels: part.as_chunks::<4>().0.to_vec() })
+    }
+
+    /// `of` painted again at each of `copies` but the first (itself), over the current layer or
+    /// (`own_layers`, or on one that can't be painted on) each on a new layer named as its own with a
+    /// number. One undo step; how many layers it added, or none if it couldn't be done.
+    pub fn draw_array(&self, of: &ArrayOf, copies: &[(Affine, f32)], own_layers: bool) -> Option<usize> {
+        self.keep_text_and_fill();
+        let step = crate::message!("array");
+        let full = {
+            let st = self.shared.lock();
+            IRect::from_size(st.doc.width(), st.doc.height())
+        };
+        let copies = copies.get(1..).unwrap_or_default();
+        let drawn = |copies: &[(Affine, f32)], under: Option<Vec<u8>>, rect: IRect| -> Vec<u8> {
+            let mut out = under.map_or_else(
+                || vec![[0u8; 4]; rect.width() as usize * rect.height() as usize],
+                |u| u.as_chunks::<4>().0.to_vec(),
+            );
+            array::draw(&mut out, rect, &of.pixels, of.rect, copies);
+            out.into_flattened()
+        };
+        if !own_layers && self.paints_current() {
+            let rect = array::reach(of.rect, copies, full);
+            if rect.is_empty() {
+                return Some(0);
+            }
+            let (id, under) = {
+                let mut st = self.shared.lock();
+                let id = st.doc.current();
+                (id, st.layer_part(id, rect)?)
+            };
+            let part = drawn(copies, Some(under), rect);
+            let mut guard = self.shared.lock();
+            let st = &mut *guard;
+            if let Some(canvas) = st.canvas.as_mut() {
+                canvas.name_next_step(step);
+            }
+            st.rewrite_layer(id, rect, part);
+            self.shared.frame(st);
+            return Some(0);
+        }
+        // a layer each, or one for them all on a layer that can't be painted on
+        let lots: Vec<(&[(Affine, f32)], IRect)> = if own_layers {
+            copies.chunks(1).map(|c| (c, array::reach(of.rect, c, full))).filter(|(_, r)| !r.is_empty()).collect()
+        } else {
+            vec![(copies, array::reach(of.rect, copies, full))].into_iter().filter(|(_, r)| !r.is_empty()).collect()
+        };
+        if lots.is_empty() {
+            return Some(0);
+        }
+        let ids: Vec<u64> = self.change(step, |d| {
+            let name = d.layer(d.current()).map(|l| l.name.clone()).unwrap_or_default();
+            d.has_room(lots.len()).then(|| {
+                (0..lots.len())
+                    .map(|i| {
+                        let id = d.add_layer();
+                        d.rename(id, &if lots.len() > 1 { format!("{name} {}", i + 2) } else { name.clone() });
+                        id.0
+                    })
+                    .collect()
+            })
+        })?;
+        for (id, (copies, rect)) in ids.iter().zip(&lots) {
+            let part = drawn(copies, None, *rect);
+            let mut guard = self.shared.lock();
+            let st = &mut *guard;
+            if let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) {
+                canvas.upload_layer_part(gpu, LayerId(*id), *rect, &part).ok()?;
+            }
+            st.revision += 1;
+            self.shared.frame(st);
+        }
+        Some(ids.len())
     }
 }

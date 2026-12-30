@@ -140,6 +140,7 @@ mod layout;
 mod library_preview_tests;
 #[cfg(test)]
 mod limited_gpu_tests;
+mod links;
 mod liquify;
 mod liquify_steps;
 mod list_slider;
@@ -380,7 +381,7 @@ pub use crop_edit::{CropReadout, CropShown};
 pub use cursor_edge::outline_edges;
 pub use cursor_turn::{CursorHover, CursorPen};
 pub use device::keep_device;
-pub use drawn_on::DrawnReach;
+pub use drawn_on::{ArrayOf, DrawnReach};
 pub use filter_layers::PluginLayerFilter;
 pub use floating::{
     FloatingPanel, FloatingRoom, FloatingSizes, FloatingWindow, floating_at, floating_fitted, floating_kept,
@@ -525,8 +526,8 @@ pub use text_draw::{InterfaceRun, InterfaceText, draw_interface_text};
 pub use text_draw::{
     TextPicture, TextStyleFace, TextTypeface, add_system_text_fonts, add_text_font, add_text_font_file,
     draw_chosen_text, draw_chosen_text_phone, draw_text, import_text_font, set_text_family_alias, set_text_font_folder,
-    text_box, text_caret, text_families, text_index_from_utf16, text_index_to_utf16, text_style_faces, text_styles,
-    text_typefaces,
+    text_bent, text_box, text_caret, text_families, text_index_from_utf16, text_index_to_utf16, text_style_faces,
+    text_styles, text_typefaces,
 };
 pub use text_runs::TextStyleChange;
 pub use timelapse::{
@@ -1299,6 +1300,10 @@ pub(crate) struct State {
     transform_pinned: bool,
     /// Selecting by colour takes it wherever it is ([`CanvasSession::set_select_everywhere`]).
     select_everywhere: bool,
+    /// The canvas is painted as a seamless tile ([`CanvasSession::set_seamless`]).
+    seamless: bool,
+    /// Linked layers as last seen the same (see `links.rs`).
+    links: links::Links,
     /// Pictures brought in are clipped to the layer under them
     /// ([`CanvasSession::clip_next_pictures`]).
     clips_pictures: bool,
@@ -4020,6 +4025,8 @@ impl CanvasSession {
             transform_guides: transform::GuideSettings::default(),
             transform_pinned: false,
             select_everywhere: false,
+            seamless: false,
+            links: links::Links::default(),
             clips_pictures: false,
             snap_pending: None,
             selection: None,
@@ -4403,6 +4410,7 @@ impl CanvasSession {
         }
         // radial symmetry in as many parts as a plugin says, for this stroke
         st.doc.guide.radial = st.hooks.as_ref().and_then(|hooks| hooks.radial_segments());
+        st.doc.guide.tile = st.tile_size();
         // a fill still spreading in shows all of itself before anything is drawn over it
         st.end_reveal();
         // the graphics stopped (perhaps while the app was away, its notice long gone): nothing
@@ -5576,8 +5584,10 @@ impl CanvasSession {
 
     /// [`CanvasSession::undo`], waiting for nothing.
     pub(crate) fn undo_now_noted(&self) -> Option<String> {
+        self.sync_linked_now();
         let before = self.steps_ahead();
         let name = self.undo_now();
+        self.shared.lock().links.stepped = true;
         self.note_step(trail::Act::Undo, before, name.as_deref());
         name
     }
@@ -5671,8 +5681,10 @@ impl CanvasSession {
 
     /// [`CanvasSession::redo`], waiting for nothing.
     pub(crate) fn redo_now_noted(&self) -> Option<String> {
+        self.sync_linked_now();
         let before = self.steps_ahead();
         let name = self.redo_now();
+        self.shared.lock().links.stepped = true;
         self.note_step(trail::Act::Redo, before, name.as_deref());
         name
     }

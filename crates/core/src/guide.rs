@@ -169,6 +169,13 @@ pub(crate) fn mirrored<'s>(guide: &Guide, stamps: &'s [Stamp]) -> std::borrow::C
     let mut out = stamps.to_vec();
     for s in stamps {
         for (k, (at, turn, mirror)) in guide.copies(s.center).into_iter().enumerate() {
+            // (a tile's copies, all but one or two of them wholly off the canvas)
+            if let Some([w, h]) = guide.tile {
+                let reach = s.radius * std::f32::consts::SQRT_2 + 2.0;
+                if at.x + reach < 0.0 || at.y + reach < 0.0 || at.x - reach > w || at.y - reach > h {
+                    continue;
+                }
+            }
             let mut copy = *s;
             copy.center = at;
             copy.copy = u8::try_from(k + 1).unwrap_or(u8::MAX);

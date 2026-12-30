@@ -30,6 +30,8 @@ pub enum BarButton {
     Shapes,
     Gradient,
     Text,
+    Array,
+    Tile,
     Paint,
     Smudge,
     Erase,
@@ -47,6 +49,8 @@ pub struct Lit {
     pub layers: bool,
     /// Shapes, gradients and text have buttons of their own, where the bar has room for them.
     pub drawing: bool,
+    /// The canvas is painted as a seamless tile.
+    pub tile: bool,
     /// A panel takes the highlight from the current tool while open.
     pub panel_open: bool,
 }
@@ -69,10 +73,12 @@ impl Bar {
 
 /// The buttons past Transform's, where the bar has room: what they open, and their glyphs (each in a
 /// frame of 24).
-const DRAWING: [(BarButton, icons::Icon); 3] = [
+const DRAWING: [(BarButton, icons::Icon); 5] = [
     (BarButton::Shapes, crate::draw_tool::SHAPES_ICON),
     (BarButton::Gradient, crate::draw_tool::GRADIENT_ICON),
     (BarButton::Text, crate::draw_tool::TEXT_ICON),
+    (BarButton::Array, crate::array_tool::ARRAY_ICON),
+    (BarButton::Tile, crate::draw_tool::TILE_ICON),
 ];
 
 /// The colour button's brightness under which it is ringed on the dark bar.
@@ -166,8 +172,11 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
             }
             let rect = button(x, pc::BAR_BUTTON_WIDTH);
             tap(ui, *which, rect);
-            ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, argb(pc::ACTION_DISC));
-            look.icon(ui, icon, rect.center(), 23.0, argb(pc::ACTION_GLYPH));
+            let on = *which == BarButton::Tile && lit.tile;
+            let l = highlight(&ctx, ui.scope_id().with(("lit", which)), on);
+            let disc = mix(argb(pc::ACTION_DISC), argb(pc::BAR_GLYPH_SELECTED), l);
+            ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, disc);
+            look.icon(ui, icon, rect.center(), 23.0, mix(argb(pc::ACTION_GLYPH), Color32::WHITE, l));
             x += pc::BAR_BUTTON_WIDTH + action_gap;
         }
 

@@ -853,11 +853,232 @@ fn glyph_image(
     Some((image, physical.x, physical.y))
 }
 
+/// The curve bent text stands on: a circle through the middle of its first line's baseline.
+/// Every line keeps its distance from the first, and every letter stands upright on its own.
+struct Bend {
+    /// The middle of the letters across, and the first line's baseline down (the canvas's, as text
+    /// lies before any transform).
+    mid: f32,
+    base: f32,
+    /// How far the circle's middle is below that; above it for text arching down.
+    radius: f32,
+    /// Each line's top, foot and baseline, down the canvas: along each its letters keep their own
+    /// spacing, however far in or out of the first it is.
+    lines: Vec<(f32, f32, f32)>,
+}
+
+impl Bend {
+    fn of(info: &TextInfo, laid: &Laid) -> Option<Bend> {
+        if info.curve == 0.0 || info.vertical {
+            return None;
+        }
+        let glyphs = laid.lines.iter().flat_map(|l| &l.glyphs);
+        let (x0, x1) = glyphs.fold((f32::MAX, f32::MIN), |(a, b), g| (a.min(g.x), b.max(g.x + g.w)));
+        let first = laid.lines.first()?.baseline;
+        let last = laid.lines.last()?.baseline;
+        if x1 <= x0 {
+            return None;
+        }
+        // (never so tight that a line's letters would come round the circle's middle)
+        let least = if info.curve > 0.0 { last - first } else { first } + info.size * 0.25;
+        let round = (x1 - x0) / (info.curve.abs() * std::f32::consts::TAU * 0.97);
+        let top = info.y - info.baseline * info.size;
+        let radius = round.max(least).copysign(info.curve);
+        let lines = laid.lines.iter().map(|l| (top + l.top, top + l.bottom, top + l.baseline)).collect();
+        Some(Bend { mid: info.x + (x0 + x1) / 2.0, base: top + first, radius, lines })
+    }
+
+    /// The circle the line at `y` stands on.
+    fn round(&self, y: f32) -> f32 {
+        let off = |l: &(f32, f32, f32)| (l.0 - y).max(y - l.1).max(0.0);
+        let line = self.lines.iter().min_by(|a, b| off(a).total_cmp(&off(b)));
+        self.radius - (line.map_or(self.base, |l| l.2) - self.base)
+    }
+
+    /// Where straight text's (`x`, `y`) comes, and the turn there.
+    fn at(&self, x: f32, y: f32) -> (f32, f32, f32) {
+        let turn = (x - self.mid) / self.round(y);
+        let r = self.radius - (y - self.base);
+        (self.mid + r * turn.sin(), self.base + self.radius - r * turn.cos(), turn)
+    }
+
+    /// The point of straight text that comes to (`x`, `y`).
+    fn back(&self, x: f32, y: f32) -> (f32, f32) {
+        let way = self.radius.signum();
+        let (dx, dy) = ((x - self.mid) * way, (self.base + self.radius - y) * way);
+        let r = dx.hypot(dy) * way;
+        let flat = self.base + self.radius - r;
+        (self.mid + dx.atan2(dy) * self.round(flat), flat)
+    }
+
+    /// Straight text's space carried where the letter `glyph`, on a line whose baseline is at `y`,
+    /// stands.
+    fn carry(&self, left: f32, y: f32, glyph: &LayoutGlyph) -> Affine {
+        let x = left + glyph.x + glyph.w / 2.0;
+        let (px, py, turn) = self.at(x, y);
+        let (sin, cos) = turn.sin_cos();
+        Affine { a: cos, b: sin, c: -sin, d: cos, e: px - cos * x + sin * y, f: py - sin * x - cos * y }
+    }
+
+    fn reach(&self, info: &TextInfo, laid: &Laid) -> IRect {
+        let (left, top) = (info.x, info.y - info.baseline * info.size);
+        let margin = laid.looks.iter().map(|l| l.size).fold(info.size.abs(), f32::max) * 0.6 + 4.0;
+        let n = |v: f32| if v.is_finite() { v.clamp(-1e9, 1e9) as i32 } else { 0 };
+        let mut reach = IRect::EMPTY;
+        for line in &laid.lines {
+            let y = top + line.baseline;
+            for glyph in &line.glyphs {
+                let Some(look) = laid.looks.get(glyph.metadata) else { continue };
+                let base = y - look.raise;
+                let flat = IRect::new(
+                    n(left + glyph.x - margin),
+                    n(base - look.ascent - margin),
+                    n(left + glyph.x + glyph.w.max(0.0) + margin),
+                    n(base + look.descent + margin),
+                );
+                let there = carried_box(flat, self.carry(left, y, glyph));
+                reach = if reach.is_empty() { there } else { reach.union(there) };
+            }
+        }
+        reach
+    }
+}
+
+/// Where the point (`x`, `y`) of text laid out straight comes with its lines bent as `info` says.
+pub fn text_bent(info: &TextInfo, points: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    if info.curve == 0.0 {
+        return points.to_vec();
+    }
+    let info = sane(info.clone());
+    let laid = lay_out(&mut fonts(), &info);
+    let Some(bend) = Bend::of(&info, &laid) else { return points.to_vec() };
+    points.iter().map(|&(x, y)| bend.at(x, y)).map(|(x, y, _)| (x, y)).collect()
+}
+
+/// [`draw_text_within`] for text whose lines bend: each letter drawn upright, twice as big as it
+/// shows, and looked back at from where it stands on its curve. Only those `chosen` (told a letter's
+/// paragraph and the letter), ringed as well with `ring` (see [`draw_chosen_text`]).
+fn draw_bent(
+    info: &TextInfo,
+    matrix: Affine,
+    region: IRect,
+    chosen: impl Fn(usize, &LayoutGlyph) -> bool,
+    ring: Option<(u32, ChosenRing)>,
+) -> Vec<u8> {
+    let mut out = Picture::new(region.width(), region.height());
+    let (a, b, c, d) = (matrix.a, matrix.b, matrix.c, matrix.d);
+    let stretch = a.hypot(b).max(c.hypot(d));
+    let sizes: Vec<f32> = info.each_run().iter().map(|r| r.size.max(1.0)).chain([info.size.max(1.0)]).collect();
+    let (tallest, smallest) = sizes.iter().fold((1.0f32, f32::MAX), |(t, s), &v| (t.max(v), s.min(v)));
+    let s = (2.0 * stretch).min(CARRIED_TALLEST / tallest).max(CARRIED_SMALLEST / smallest).clamp(1.0e-3, 1.0e3);
+    if !s.is_finite() || region.is_empty() {
+        return out.rgba;
+    }
+    let big = scaled(info, s);
+    let mut guard = fonts();
+    let f = &mut *guard;
+    let laid = lay_out(f, &big);
+    let Some(bend) = Bend::of(&big, &laid) else { return out.rgba };
+    let shown = Affine { a: 1.0 / s, b: 0.0, c: 0.0, d: 1.0 / s, e: 0.0, f: 0.0 }.then(matrix);
+    let (left, top) = (big.x, big.y - big.baseline * big.size);
+    // the rings first, so that no letter's lies over the letter before it
+    for ringing in [true, false] {
+        if ringing && ring.is_none() {
+            continue;
+        }
+        for line in &laid.lines {
+            let y = top + line.baseline;
+            for glyph in line.glyphs.iter().filter(|g| chosen(line.paragraph, g)) {
+                let Some(look) = laid.looks.get(glyph.metadata) else { continue };
+                let place = bend.carry(left, y, glyph).then(shown);
+                let (stroke, colour, opacity) = match ring.filter(|_| ringing) {
+                    Some((argb, rule)) => {
+                        let [alpha, r, g, b] = argb.to_be_bytes().map(|v| f32::from(v) / 255.0);
+                        (Some(chosen_ring_stroke(look.size, rule)), [r, g, b], alpha)
+                    }
+                    None => (look.stroke, look.colour, look.opacity),
+                };
+                if let Some((image, x, y)) = glyph_image(f, glyph, left, y - look.raise, stroke) {
+                    let (gx, gy) = (x + image.placement.left, y - image.placement.top);
+                    let (w, h) = (image.placement.width as i32, image.placement.height as i32);
+                    let mut mask = vec![0.0f32; w.max(0) as usize * h.max(0) as usize];
+                    each_pixel(&image, 0, 0, |px, py, cover| {
+                        let at =
+                            (py + image.placement.top) as usize * w as usize + (px - image.placement.left) as usize;
+                        if let Some(m) = mask.get_mut(at) {
+                            *m = cover;
+                        }
+                    });
+                    let read = |x: f32, y: f32| covered(&mask, w, h, x - gx as f32, y - gy as f32);
+                    let flat = IRect::new(gx, gy, gx + w, gy + h);
+                    lay_carried(&mut out, region, flat, place, colour, opacity, read);
+                }
+                // its share of the line under it
+                if let Some((offset, thickness)) = look.underline.filter(|_| !ringing) {
+                    let (x0, y0) = (left + glyph.x, y - look.raise + offset);
+                    let (x1, y1) = (x0 + glyph.w, y0 + thickness.max(1.0));
+                    let n = |v: f32| v.clamp(-1e9, 1e9) as i32;
+                    let flat = IRect::new(n(x0.floor()), n(y0.floor()), n(x1.ceil()), n(y1.ceil()));
+                    let read = |x: f32, y: f32| f32::from(u8::from(x >= x0 && x < x1 && y >= y0 && y < y1));
+                    lay_carried(&mut out, region, flat, place, look.colour, look.opacity, read);
+                }
+            }
+        }
+    }
+    out.rgba
+}
+
+/// How much of a mask `w` × `h` covers the place (`x`, `y`) on it, between its four nearest.
+fn covered(mask: &[f32], w: i32, h: i32, x: f32, y: f32) -> f32 {
+    let (x, y) = (x - 0.5, y - 0.5);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let at = |px: i32, py: i32| {
+        if px < 0 || py < 0 || px >= w || py >= h {
+            return 0.0;
+        }
+        mask.get(py as usize * w as usize + px as usize).copied().unwrap_or(0.0)
+    };
+    let (x0, y0) = (x0 as i32, y0 as i32);
+    let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1, y0) * fx;
+    let foot = at(x0, y0 + 1) * (1.0 - fx) + at(x0 + 1, y0 + 1) * fx;
+    top * (1.0 - fy) + foot * fy
+}
+
+/// What covers `flat` as `read` says, laid on `out` (the canvas's `region`) where `place` carries it.
+fn lay_carried(
+    out: &mut Picture,
+    region: IRect,
+    flat: IRect,
+    place: Affine,
+    colour: [f32; 3],
+    opacity: f32,
+    read: impl Fn(f32, f32) -> f32,
+) {
+    let Some(back) = place.inverse() else { return };
+    let there = carried_box(flat, place).intersect(region);
+    for y in there.y0..there.y1 {
+        for x in there.x0..there.x1 {
+            let mut cover = 0.0;
+            for (lx, ly) in CARRIED_LOOKS {
+                let p = back.apply(Vec2::new(x as f32 + lx, y as f32 + ly));
+                cover += read(p.x, p.y);
+            }
+            if cover > 0.0 {
+                out.over(x - region.x0, y - region.y0, colour, cover / 4.0 * opacity);
+            }
+        }
+    }
+}
+
 /// Where `info`'s letters may reach on the canvas: its laid-out box and each letter where it
 /// lands (tight kerning or tracking can take letters out of the box), with a letter's height
 /// around them (slanted and overhanging letters, the underline, an outline).
 pub(crate) fn text_reach(info: &TextInfo) -> IRect {
     let laid = lay_out(&mut fonts(), info);
+    if let Some(bend) = Bend::of(info, &laid) {
+        return bend.reach(info, &laid);
+    }
     let (left, top) = (info.x, info.y - info.baseline * info.size);
     let margin = laid.looks.iter().map(|l| l.size).fold(info.size.abs(), f32::max) + 4.0;
     let n = |v: f32| if v.is_finite() { v.clamp(-1e9, 1e9) as i32 } else { 0 };
@@ -903,6 +1124,9 @@ fn carried_box(rect: IRect, m: Affine) -> IRect {
 /// The text drawn over transparency within `region` of the canvas, its own space carried there by
 /// `matrix` (where a transform has it, still text): that region's pixels only, premultiplied RGBA8.
 pub(crate) fn draw_text_within(info: &TextInfo, matrix: Affine, region: IRect) -> Vec<u8> {
+    if info.curve != 0.0 && !info.vertical {
+        return draw_bent(info, matrix, region, |_, _| true, None);
+    }
     if matrix != Affine::IDENTITY {
         return draw_carried(info, matrix, region);
     }
@@ -1045,6 +1269,9 @@ fn draw_carried(info: &TextInfo, matrix: Affine, region: IRect) -> Vec<u8> {
 #[uniffi::export]
 pub fn draw_text(info: TextInfo, width: u32, height: u32) -> Vec<u8> {
     let info = sane(info);
+    if info.curve != 0.0 && !info.vertical {
+        return draw_text_within(&info, Affine::IDENTITY, IRect::from_size(width, height));
+    }
     let mut out = Picture::new(width, height);
     let mut guard = fonts();
     let f = &mut *guard;
@@ -1325,6 +1552,7 @@ pub(crate) fn index_at(info: &TextInfo, x: f32, y: f32) -> Option<usize> {
     }
     let info = &sane(info.clone());
     let laid = lay_out(&mut fonts(), info);
+    let (x, y) = Bend::of(info, &laid).map_or((x, y), |b| b.back(x, y));
     let (bx, by) = (x - info.x, y - (info.y - info.baseline * info.size));
     let off = |l: &Line| if by < l.top { l.top - by } else { (by - l.bottom).max(0.0) };
     let line = laid.lines.iter().min_by(|a, b| off(a).total_cmp(&off(b)))?;
@@ -1446,6 +1674,21 @@ fn chosen_text(info: TextInfo, start: u32, end: u32, ring: u32, rule: ChosenRing
         let before_end = paragraph < to.0 || (paragraph == to.0 && g.start < to.1);
         after_start && before_end
     };
+    if Bend::of(&info, &laid).is_some() {
+        drop(guard);
+        let reach = text_reach(&info);
+        if reach.is_empty() || i64::from(reach.width()) * i64::from(reach.height()) > CHOSEN_MOST {
+            return None;
+        }
+        let ringed = draw_bent(&info, Affine::IDENTITY, reach, chosen, Some((ring, rule)));
+        return Some(TextPicture {
+            x: reach.x0,
+            y: reach.y0,
+            width: reach.width(),
+            height: reach.height(),
+            rgba: ringed,
+        });
+    }
     // each line's chosen stretch, from its line's top to its bottom (box pixels), and as far as
     // letters raised or lowered go
     let rects: Vec<[f32; 4]> = laid
@@ -1626,6 +1869,7 @@ mod tests {
             y: 0.0,
             width,
             runs: Vec::new(),
+            curve: 0.0,
         }
     }
 
@@ -1777,5 +2021,43 @@ mod tests {
         // a map that squashes it flat draws nothing
         let flat = super::draw_text_within(&info, Affine { a: 1.0, b: 1.0, c: 1.0, d: 1.0, e: 0.0, f: 0.0 }, whole);
         assert!(flat.iter().all(|&v| v == 0));
+    }
+
+    /// Bent text keeps each letter whole on its curve: no paint lost, its ends lower than its middle
+    /// arching up and higher the other way, and a place on it found back where it was typed.
+    #[test]
+    fn bent_text_stands_on_its_curve() {
+        use super::{draw_text, index_at, text_bent, text_box, text_caret, text_reach};
+        inter();
+        let straight = TextInfo { size: 40.0, x: 150.0, y: 200.0, ..text("curved words", 0.0) };
+        let sum = |t: &TextInfo| -> (f32, f32, f32) {
+            let px = draw_text(t.clone(), 600, 600);
+            let rows = |x0: usize, x1: usize| {
+                let (mut n, mut at) = (0.0f32, 0.0f32);
+                for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
+                    if (x0..x1).contains(&(i % 600)) {
+                        n += f32::from(p[3]);
+                        at += f32::from(p[3]) * (i / 600) as f32;
+                    }
+                }
+                (n, at / n.max(1.0))
+            };
+            let middle = straight.x + text_box(straight.clone())[2] / 2.0;
+            (rows(0, 600).0, rows(0, middle as usize - 60).1, rows(middle as usize - 30, middle as usize + 30).1)
+        };
+        let flat = sum(&straight);
+        for curve in [0.3, -0.3, 0.9] {
+            let bent = TextInfo { curve, ..straight.clone() };
+            let (paint, ends, middle) = sum(&bent);
+            assert!((paint / flat.0 - 1.0).abs() < 0.03, "{curve}: {paint} of {}", flat.0);
+            assert!((ends - middle) * curve > 0.0, "{curve}: {ends} {middle}");
+            for index in [0, 3, 7, 12] {
+                let c = text_caret(bent.clone(), index);
+                let at = text_bent(&bent, &[(c[0], (c[1] + c[2]) / 2.0)])[0];
+                assert_eq!(index_at(&bent, at.0, at.1), Some(index as usize), "{curve}");
+            }
+            let reach = text_reach(&bent);
+            assert!(reach.width() < 600 && reach.height() < 600);
+        }
     }
 }

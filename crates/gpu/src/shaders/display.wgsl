@@ -11,7 +11,8 @@ struct DisplayUniform {
     c1: vec4<f32>,
     c2: vec4<f32>,
     // how far the quad reaches past the canvas's sides (its 0..1 across and down), then 1 to
-    // smooth the edge over that; all 0 for a quad drawn exactly
+    // smooth the edge over that, then 1 where the canvas shows again on every side of itself (each
+    // instance a canvas over, cut exactly at its sides); all 0 for a quad drawn exactly
     edge: vec4<f32>,
     // a look the colours go through, in linear light (the display only): rows red, green and
     // blue, each three weights and what is added
@@ -44,7 +45,7 @@ struct Out {
 }
 
 @vertex
-fn vs_display(@builtin(vertex_index) vi: u32) -> Out {
+fn vs_display(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Out {
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
@@ -52,7 +53,10 @@ fn vs_display(@builtin(vertex_index) vi: u32) -> Out {
     // pushed out past each side as far as the edge is smoothed (not at all for a quad drawn exactly)
     let uv = corners[vi % 6u] * (1.0 + 2.0 * du.edge.xy) - du.edge.xy;
     var o: Out;
-    o.pos = vec4<f32>(du.m0.x * uv.x + du.m0.z * uv.y + du.m1.x, du.m0.y * uv.x + du.m0.w * uv.y + du.m1.y, 0.0, 1.0);
+    // (the canvas itself first, then the eight round it)
+    let cell = (ii % 9u + 4u) % 9u;
+    let at = uv + vec2<f32>(f32(cell % 3u), f32(cell / 3u)) - 1.0;
+    o.pos = vec4<f32>(du.m0.x * at.x + du.m0.z * at.y + du.m1.x, du.m0.y * at.x + du.m0.w * at.y + du.m1.y, 0.0, 1.0);
     o.uv = uv;
     return o;
 }
@@ -78,6 +82,9 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 fn edge_cover(uv: vec2<f32>) -> f32 {
     if (du.edge.z <= 0.5) {
         return 1.0;
+    }
+    if (du.edge.w > 0.5) {
+        return select(0.0, 1.0, all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)));
     }
     let inside = min(uv, vec2<f32>(1.0) - uv) / max(du.edge.xy, vec2<f32>(1e-9));
     let covered = clamp(inside + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));

@@ -107,6 +107,8 @@ pub enum Act {
     LightingStudio,
     AddText,
     Draw(crate::draw_tool::Tool),
+    /// The canvas painted as a seamless tile, or not.
+    Tile,
     Flip {
         horizontal: bool,
     },
@@ -337,6 +339,8 @@ pub struct Showing {
     pub time_lapse_recorded: bool,
     pub reference: bool,
     pub comparing: bool,
+    /// The canvas is painted as a seamless tile.
+    pub tile: bool,
     pub guide: bool,
     pub side_bar: bool,
     /// The artwork paints on a model: whether its 2D texture shows flat, and strokes reach
@@ -435,6 +439,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                 Button(tr("Add text"), None, Some(Act::AddText)),
                 Button(tr("Add shapes"), None, Some(Act::Draw(crate::draw_tool::Tool::Shapes))),
                 Button(tr("Gradient fill"), None, Some(Act::Draw(crate::draw_tool::Tool::Gradient))),
+                Button(tr("Array"), None, Some(Act::Draw(crate::draw_tool::Tool::Array))),
             ],
             vec![
                 Button(tr("Cut"), None, Some(Act::Cut)),
@@ -461,6 +466,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
             vec![
                 Switch(tr("Reference"), showing.reference, Some(Act::Reference)),
                 Switch(tr("Before and after"), showing.comparing, Some(Act::Compare)),
+                Switch(tr("Seamless tile"), showing.tile, Some(Act::Tile)),
             ],
             vec![
                 Button(tr("Flip horizontal"), None, Some(Act::Flip { horizontal: true })),

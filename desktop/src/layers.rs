@@ -33,6 +33,29 @@ use crate::overlays::ease;
 use crate::panel::{self, PANEL_GLYPH, PANEL_TITLE};
 
 pub(crate) const LAYERS_WIDTH: f32 = 384.0;
+/// Linked layers' mark, and the menu's for a linked copy; and for letting one go.
+const LINK: icons::Icon = icons::Icon {
+    name: "layer-link",
+    width: 40.0,
+    height: 40.0,
+    parts: &[icons::Part {
+        d: "M18.6 14.5L20.7 12.4C22.6 10.5 25.7 10.5 27.6 12.4C29.5 14.3 29.5 17.4 27.6 19.3L23.9 23C22 24.9 18.9 24.9 17 23M21.4 25.5L19.3 27.6C17.4 29.5 14.3 29.5 12.4 27.6C10.5 25.7 10.5 22.6 12.4 20.7L16.1 17C18 15.1 21.1 15.1 23 17",
+        stroke: 1.8,
+        fill: false,
+        even_odd: false,
+    }],
+};
+const UNLINK: icons::Icon = icons::Icon {
+    name: "layer-unlink",
+    width: 40.0,
+    height: 40.0,
+    parts: &[icons::Part {
+        d: "M18.6 14.5L20.7 12.4C22.6 10.5 25.7 10.5 27.6 12.4C29.5 14.3 29.5 17.4 27.6 19.3L25.2 21.7M21.4 25.5L19.3 27.6C17.4 29.5 14.3 29.5 12.4 27.6C10.5 25.7 10.5 22.6 12.4 20.7L14.8 18.3M12 12L28 28",
+        stroke: 1.8,
+        fill: false,
+        even_odd: false,
+    }],
+};
 const HEADER_HEIGHT: f32 = 64.0;
 const ROW_HEIGHT: f32 = 69.0;
 /// A layer with a mask, and the mask, are a little shorter.
@@ -236,6 +259,8 @@ pub struct Layers {
     renaming: Option<(u64, String, bool)>,
     /// The picked layers being named together.
     rename_many: Option<crate::rename_many::RenameMany>,
+    /// Something to tell of what was tapped.
+    pub said: Option<&'static str>,
     blend: Option<Blend>,
     /// A press on a row; how far each row is slid (points, left negative); the row slid open.
     press: Option<RowPress>,
@@ -821,6 +846,12 @@ impl Layers {
         }
         entries.push(Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink));
         entries.push(Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink));
+        if !picked {
+            entries.push(Entry::Item(&LINK, procraft_core::message!("Linked Copy"), ink));
+        }
+        if session.current_linked() {
+            entries.push(Entry::Item(&UNLINK, procraft_core::message!("Unlink"), ink));
+        }
         entries.push(menu::DIVIDER);
         entries.push(Entry::Item(&icons::MENU_TRASH, procraft_core::message!("Delete"), menu::DANGER));
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
@@ -847,6 +878,17 @@ impl Layers {
             "Group" => _ = session.group_picked(),
             "Merge" => _ = session.merge_picked(),
             "Share" => self.share = true,
+            "Linked Copy" => {
+                if session.linked_copy().is_none() {
+                    let stats = session.layer_stats();
+                    if stats.used < stats.maximum {
+                        self.said = Some(tr("Only a painted layer can have linked copies"));
+                    } else {
+                        crate::files::no_room(session);
+                    }
+                }
+            }
+            "Unlink" => _ = session.unlink_layer(),
             "Duplicate" => {
                 if !session.duplicate_picked() {
                     crate::files::no_room(session);
@@ -1853,6 +1895,10 @@ impl Layers {
         let mut x = row.left() + looks.indent + GROUP_INDENT * l.depth as f32;
         if l.clipped {
             look.icon(ui, &icons::CLIP, pos2(x + 8.0, row.center().y), 16.0, ink);
+            x += 18.0;
+        }
+        if l.linked {
+            look.icon(ui, &LINK, pos2(x + 7.0, row.center().y), 32.0, ink);
             x += 18.0;
         }
         // a mask's thumbnail and its layer's join into one
