@@ -274,6 +274,12 @@ impl CanvasSession {
         self.add_picture(image, fit, false, Some(FROM_SELECTION))
     }
 
+    /// Whether pictures pasted or brought in from now on are clipped to the layer they go above
+    /// (each on a layer of its own, even with the current one empty).
+    pub fn clip_next_pictures(&self, on: bool) {
+        self.shared.lock().clips_pictures = on;
+    }
+
     /// Whether what is pasted now goes into the current mask: through a plugin a row at a time, which
     /// on a big canvas takes a moment.
     pub fn pastes_into_mask(&self) -> bool {
@@ -465,13 +471,13 @@ impl CanvasSession {
     /// none: as a new layer is), or in the current layer if it is empty and `named` says so.
     fn add_picture(&self, image: ThumbnailImage, fit: bool, private: bool, named: Option<Named>) -> Option<u64> {
         self.keep_text_and_fill();
-        let (w, h) = {
+        let (w, h, clips) = {
             let st = self.shared.lock();
-            (st.doc.width(), st.doc.height())
+            (st.doc.width(), st.doc.height(), st.clips_pictures)
         };
         let pixels = placed(image, w, h, fit)?;
         let (name, step) = named.map_or((None, crate::message!("new layer")), |n| (Some(n.layer), n.step));
-        if named.is_some_and(|n| n.fills_empty)
+        if named.is_some_and(|n| n.fills_empty && !clips)
             && let Some(id) = self.fill_empty_current(&pixels, private, step)
         {
             return Some(id);
@@ -481,6 +487,9 @@ impl CanvasSession {
             d.has_room(1).then(|| {
                 let id = d.add_layer();
                 d.set_private(id, private);
+                if clips {
+                    d.set_clipped(id, true);
+                }
                 if let Some(name) = name {
                     d.rename(id, name);
                 }

@@ -149,6 +149,26 @@ pub struct LayerOptionRow {
     pub switch_on: Option<bool>,
 }
 
+/// `count` names made of `name`, numbered from 1: its last run of `#` is the number, padded to as
+/// many digits; with none the number follows it, two digits at least.
+pub fn numbered_names(name: &str, count: u32) -> Vec<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let digits = count.to_string().len();
+    let (before, wide, after) = match name.rfind('#') {
+        Some(end) => {
+            let head = name.get(..=end).unwrap_or(name);
+            let before = head.trim_end_matches('#');
+            (before.to_owned(), (head.len() - before.len()).max(digits), name.get(end + 1..).unwrap_or(""))
+        }
+        None if name.ends_with(['_', '-', '.']) => (name.to_owned(), digits.max(2), ""),
+        None => (format!("{name} "), digits.max(2), ""),
+    };
+    (1..=count).map(|n| format!("{before}{n:0wide$}{after}")).collect()
+}
+
 /// A row of the layers panel where it is laid out (its top and bottom, any unit, down the
 /// screen), to place a drop by.
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
@@ -1266,6 +1286,23 @@ impl CanvasSession {
     pub fn rename_layer(&self, id: u64, name: String) -> bool {
         self.change(crate::message!("rename layer"), |d| {
             changed(d, id, |l| l.name != name.trim()).then(|| d.rename(LayerId(id), &name)).filter(|ok| *ok).map(|_| ())
+        })
+        .is_some()
+    }
+
+    /// Names the current and picked layers after `name`, numbered ([`numbered_names`]) from the top
+    /// one down, or from the bottom up: one undo step.
+    pub fn rename_chosen(&self, name: String, from_top: bool) -> bool {
+        self.change(crate::message!("rename layers"), |d| {
+            let mut ids = d.chosen().to_vec();
+            if from_top {
+                ids.reverse();
+            }
+            let mut any = false;
+            for (id, name) in ids.iter().zip(numbered_names(&name, ids.len() as u32)) {
+                any |= d.layer(*id).is_some_and(|l| l.name != name) && d.rename(*id, &name);
+            }
+            any.then_some(())
         })
         .is_some()
     }

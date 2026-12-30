@@ -359,6 +359,7 @@ fn carry_over(st: &mut State, old: &mut State) {
     swap(&mut st.interpolation, &mut old.interpolation);
     swap(&mut st.transform_guides, &mut old.transform_guides);
     swap(&mut st.transform_pinned, &mut old.transform_pinned);
+    swap(&mut st.select_everywhere, &mut old.select_everywhere);
     swap(&mut st.simplified_undos, &mut old.simplified_undos);
     swap(&mut st.keep_off_canvas, &mut old.keep_off_canvas);
     swap(&mut st.forgets_history, &mut old.forgets_history);

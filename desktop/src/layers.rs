@@ -234,6 +234,8 @@ pub struct Layers {
     locked: Alert,
     /// A layer renamed in place: which, the name as typed, and whether it has been focused.
     renaming: Option<(u64, String, bool)>,
+    /// The picked layers being named together.
+    rename_many: Option<crate::rename_many::RenameMany>,
     blend: Option<Blend>,
     /// A press on a row; how far each row is slid (points, left negative); the row slid open.
     press: Option<RowPress>,
@@ -401,6 +403,7 @@ impl Layers {
         self.title_menu.close();
         self.add_menu.close();
         self.renaming = None;
+        self.rename_many = None;
         self.blend = None;
         self.press = None;
         self.slid.clear();
@@ -787,6 +790,9 @@ impl Layers {
             _ = session.delete_layer(id);
         }
         self.locked.show(ctx, look);
+        if self.rename_many.as_mut().is_some_and(|r| r.show(ctx, session)) {
+            self.rename_many = None;
+        }
         match hang {
             panel::Hang::Button(_) => rect,
             panel::Hang::Floating(window) => window,
@@ -808,6 +814,7 @@ impl Layers {
         let mut entries =
             vec![Entry::Item(&icons::MENU_SELECT_ALL, procraft_core::message!("Select All"), ink), menu::DIVIDER];
         if picked {
+            entries.push(Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Rename"), ink));
             entries.push(Entry::Item(&icons::MENU_GROUP, procraft_core::message!("Group"), ink));
             entries.push(Entry::Item(&icons::MENU_MERGE, procraft_core::message!("Merge"), ink));
             entries.push(menu::DIVIDER);
@@ -836,6 +843,7 @@ impl Layers {
         self.title_menu.close();
         match *label {
             "Select All" => _ = session.pick_all_layers(),
+            "Rename" => self.rename_many = Some(crate::rename_many::RenameMany::new(session)),
             "Group" => _ = session.group_picked(),
             "Merge" => _ = session.merge_picked(),
             "Share" => self.share = true,

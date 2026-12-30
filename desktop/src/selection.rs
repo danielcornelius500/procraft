@@ -46,6 +46,8 @@ pub struct Selection {
     removes: bool,
     /// The colour selection's threshold, kept from one to the next; while slid, where and how far.
     threshold: f32,
+    /// Selecting by colour takes it wherever it is on the layer, not only where it is joined.
+    everywhere: bool,
     sliding: Option<(Pos2, f32)>,
     /// A rectangle or ellipse being dragged out (window pixels).
     drag: Option<(Pos2, Pos2)>,
@@ -86,6 +88,7 @@ impl Default for Selection {
             kind: SelectKind::Freehand,
             removes: false,
             threshold: 0.5,
+            everywhere: false,
             sliding: None,
             drag: None,
             has: false,
@@ -131,6 +134,7 @@ impl Selection {
     /// The touches select as the tool is set: selecting by colour always adds, and so does anything
     /// with nothing selected yet.
     fn touches(&self, session: &CanvasSession) {
+        session.set_select_everywhere(self.everywhere);
         session.set_touch_selecting(Some(SelectTouch {
             kind: self.kind,
             join: self.join(),
@@ -264,6 +268,11 @@ impl Selection {
                 .enabled(has || drawing),
             Button::new(&icons::COLOR_FILL, tr("Color Fill"), 37.0).active(self.color_fill),
         ];
+        // by colour: all of it on the layer, joined or not
+        let everywhere_at = (self.kind == SelectKind::Automatic).then_some(buttons.len());
+        if everywhere_at.is_some() {
+            buttons.push(Button::new(&icons::MENU_SELECT_ALL, tr("Everywhere"), 44.0).active(self.everywhere));
+        }
         // on a model: a selection reaches every surface under it
         if model {
             buttons.push(Button::new(&icons::X_RAY, tr("X-Ray"), 44.0).active(session.selection_x_ray()));
@@ -299,7 +308,11 @@ impl Selection {
                 self.color_fill = !self.color_fill;
                 self.look(session);
             }
-            Some(Tapped::Button(7)) if model => {
+            Some(Tapped::Button(k)) if everywhere_at == Some(k) => {
+                self.everywhere = !self.everywhere;
+                self.touches(session);
+            }
+            Some(Tapped::Button(k)) if model && k == 7 + usize::from(everywhere_at.is_some()) => {
                 let on = !session.selection_x_ray();
                 session.set_selection_x_ray(on);
                 x_ray_set = Some(on);
@@ -357,7 +370,7 @@ impl Selection {
             return;
         }
         let index = if self.popup == Popup::Feather { 4 } else { 5 };
-        let (tip_x, tip_y) = button_tip(ctx, BUTTON_ROOMY, index, 8);
+        let (tip_x, tip_y) = button_tip(ctx, BUTTON_ROOMY, index, 8 + usize::from(self.kind == SelectKind::Automatic));
         let width = if self.popup == Popup::Feather { FEATHER_WIDTH } else { MENU_WIDTH };
         let height = if self.popup == Popup::Feather { 40.0 + 4.0 + 59.0 + 16.0 } else { 40.0 + 8.0 + 172.0 } + 20.0;
         let screen = ctx.content_rect();

@@ -99,6 +99,8 @@ pub enum Act {
     InsertPrivateFile,
     InsertPrivatePhoto,
     PastePrivate,
+    /// Pasted on a layer clipped to the current one.
+    PasteClipped,
     /// On a model: its 2D texture shown flat, strokes reaching through it, the lighting studio.
     ModelFlat,
     PaintThrough,
@@ -138,6 +140,8 @@ pub enum Act {
     TimeLapseRecording,
     ExportTimeLapse,
     Reference,
+    /// The artwork as it was opened beside how it is now.
+    Compare,
     DrawingGuide,
     EditGuide,
     Crop,
@@ -331,6 +335,7 @@ pub struct Showing {
     /// Something has been recorded (Replay and Export need it).
     pub time_lapse_recorded: bool,
     pub reference: bool,
+    pub comparing: bool,
     pub guide: bool,
     pub side_bar: bool,
     /// The artwork paints on a model: whether its 2D texture shows flat, and strokes reach
@@ -438,6 +443,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                     showing.can_paste.then_some(Act::Paste),
                     showing.can_paste.then_some(Act::PastePrivate),
                 ),
+                Button(tr("Paste to clipping mask"), None, showing.can_paste.then_some(Act::PasteClipped)),
             ],
         ],
         1 => vec![
@@ -449,7 +455,10 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                 // greyed until the guide is on
                 Button(tr("Edit Drawing Guide"), None, showing.guide.then_some(Act::EditGuide)),
             ],
-            vec![Switch(tr("Reference"), showing.reference, Some(Act::Reference))],
+            vec![
+                Switch(tr("Reference"), showing.reference, Some(Act::Reference)),
+                Switch(tr("Before and after"), showing.comparing, Some(Act::Compare)),
+            ],
             vec![
                 Button(tr("Flip horizontal"), None, Some(Act::Flip { horizontal: true })),
                 Button(tr("Flip vertical"), None, Some(Act::Flip { horizontal: false })),
@@ -472,6 +481,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                 Button(tr("JPEG"), None, Some(Act::Share(Format::Jpeg))),
                 Button(tr("PNG"), None, Some(Act::Share(Format::Png))),
                 Button(tr("TIFF"), None, Some(Act::Share(Format::Tiff))),
+                Button("WebP", None, Some(Act::Share(Format::Webp))), // i18n: literal (a file format's name)
             ]
             .into_iter()
             .chain(showing.svg.then_some(Button(tr("SVG"), None, Some(Act::Share(Format::Svg)))))

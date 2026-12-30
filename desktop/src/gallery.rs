@@ -40,6 +40,9 @@ const SEARCH_HEIGHT: f32 = 37.0;
 const SEARCH_WIDTH: f32 = 300.0;
 const SEARCH_LEAST: f32 = 150.0;
 const SEARCH_GAP: f32 = 6.0;
+/// Select All, right of the search while selecting: how wide, and the gap between.
+const ALL_WIDTH: f32 = 112.0;
+const ALL_GAP: f32 = 8.0;
 /// The New canvas list: light, hanging from +.
 const NEW_WIDTH: f32 = 347.0;
 const LIGHT_PANEL: u32 = 0xFFD5D5D5;
@@ -220,7 +223,7 @@ impl ShareRow {
 }
 
 /// Share's formats, as their list shows them, the animated ones last.
-const SHARE_ROWS: [ShareRow; 11] = [
+const SHARE_ROWS: [ShareRow; 12] = [
     ShareRow::Still(crate::files::Format::Procraft),
     ShareRow::Still(crate::files::Format::Package),
     ShareRow::Still(crate::files::Format::Psd),
@@ -228,6 +231,7 @@ const SHARE_ROWS: [ShareRow; 11] = [
     ShareRow::Still(crate::files::Format::Jpeg),
     ShareRow::Still(crate::files::Format::Png),
     ShareRow::Still(crate::files::Format::Tiff),
+    ShareRow::Still(crate::files::Format::Webp),
     ShareRow::Animated(Animated::Gif),
     ShareRow::Animated(Animated::Png),
     ShareRow::Animated(Animated::Mp4),
@@ -670,6 +674,9 @@ impl Gallery {
                 let tapped = self.header(ui, look, screen);
                 let search = self.search_place(screen);
                 self.search_field(ui, search);
+                if self.selecting {
+                    self.select_all(ui, search);
+                }
                 // (in a row of its own, the artworks start under it)
                 let under = (search.top() >= screen.top() + HEADER).then_some(search.bottom() + SEARCH_GAP);
                 let top = under.unwrap_or(screen.top() + HEADER);
@@ -939,13 +946,35 @@ impl Gallery {
         let from = self.title_end + 24.0;
         let to = self.header_fit.as_ref().map_or(0.0, |fit| fit.capsule_left - 16.0);
         let top = screen.top() + 10.0 + (45.0 - SEARCH_HEIGHT) / 2.0;
-        if to - from < SEARCH_LEAST {
+        // (Select All beside it while selecting)
+        let aside = if self.selecting { ALL_WIDTH + ALL_GAP } else { 0.0 };
+        if to - from < SEARCH_LEAST + aside {
             let row = pos2(screen.left() + 20.0, screen.top() + HEADER + SEARCH_GAP);
-            return Rect::from_min_size(row, vec2(screen.width() - 40.0, SEARCH_HEIGHT));
+            return Rect::from_min_size(row, vec2(screen.width() - 40.0 - aside, SEARCH_HEIGHT));
         }
-        let width = (to - from).min(SEARCH_WIDTH);
-        let left = ((screen.width() - width) / 2.0).clamp(from, to - width);
+        let width = (to - from - aside).min(SEARCH_WIDTH);
+        let left = ((screen.width() - width - aside) / 2.0).clamp(from, to - width - aside);
         Rect::from_min_size(pos2(screen.left() + left, top), vec2(width, SEARCH_HEIGHT))
+    }
+
+    /// Select All, right of the search in `field`: picks all that shows (what a search finds, while
+    /// one is typed); all of it picked, Deselect All.
+    fn select_all(&mut self, ui: &Ui, field: Rect) {
+        let at = Rect::from_min_size(pos2(field.right() + ALL_GAP, field.top()), vec2(ALL_WIDTH, SEARCH_HEIGHT));
+        let all =
+            !self.entries.is_empty() && self.entries.iter().all(|e| self.picked.iter().any(|d| d == entry_dir(e)));
+        ui.painter().rect_filled(at, SEARCH_HEIGHT / 2.0, argb(CAPSULE));
+        ui.painter().rect_stroke(
+            at,
+            SEARCH_HEIGHT / 2.0,
+            Stroke::new(1.0, argb(CAPSULE_EDGE)),
+            egui::StrokeKind::Inside,
+        );
+        let said = if all { tr("Deselect All") } else { tr("Select All") };
+        text(ui.painter(), at.center(), Align2::CENTER_CENTER, said, 15.0, Weight::Medium, argb(TITLE));
+        if ui.interact(at, ui.scope_id().with("select all"), Sense::click()).clicked() {
+            self.picked = if all { Vec::new() } else { self.entries.iter().map(|e| entry_dir(e).to_owned()).collect() };
+        }
     }
 
     /// The search in `field`: a magnifier, what is typed (or "Search"), and once typed a button that

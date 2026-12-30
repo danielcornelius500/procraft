@@ -234,6 +234,9 @@ pub struct Interface {
     canvas_info: Option<crate::canvas_info::CanvasInfo>,
     /// The reference window.
     reference: crate::reference::Reference,
+    compare: crate::compare::Compare,
+    /// What Paste is bringing in is clipped to the layer under it.
+    paste_clips: bool,
     /// The Reference windows opened besides the artwork's own, while a plugin lets more be open.
     more_references: Vec<crate::reference::Reference>,
     /// Crop and Resize.
@@ -394,6 +397,8 @@ impl Interface {
             gesture_controls: crate::gesture_controls::GestureControls::default(),
             canvas_info: None,
             reference: crate::reference::Reference::default(),
+            compare: crate::compare::Compare::default(),
+            paste_clips: false,
             more_references: Vec::new(),
             crop: crate::crop::Crop::default(),
             guide_editor: crate::guide_editor::GuideEditor::default(),
@@ -501,6 +506,7 @@ impl Interface {
         self.more_references =
             (1..session.reference_window_count()).map(|i| crate::reference::Reference::at(session, i)).collect();
         self.model = session.model_info().is_some();
+        self.compare.begin(session, self.model);
         self.lighting.forget();
         // brush files given while no canvas was open
         self.library.add_brushes(session, crate::files::take_pending_brushes(), true, &mut self.export_card);
@@ -1101,6 +1107,7 @@ impl Interface {
         self.hover_cursor(&ctx, session, &info, input);
         self.selection_pointer(&ctx, session, input);
         self.turn_pointer(&ctx, session, input);
+        self.compare.show(&ctx, session, self.canvas_rect);
         if let Some(kind) = self.overlays.show(ui, &mut self.look, colour, true) {
             self.overlays.shape = session.quickshape_choose(kind).or(self.overlays.shape.take());
         }
@@ -2817,6 +2824,11 @@ impl Interface {
             Some(Pasted::Files { paths, private }) => self.insert_files(session, paths, private),
             None => {}
         }
+        // all of it in: what comes next isn't clipped
+        if self.paste_clips && !self.system_clipboard.busy() && self.inserting.is_empty() {
+            self.paste_clips = false;
+            session.clip_next_pictures(false);
+        }
         self.system_clipboard.busy()
     }
 
@@ -3786,6 +3798,7 @@ impl Interface {
             time_lapse: self.time_lapse.recording(),
             time_lapse_recorded: self.time_lapse.recorded(),
             reference: self.reference.on,
+            comparing: self.compare.on,
             guide: session.guide().on,
             side_bar: self.side_bar_shown,
             model: self.model,
@@ -3908,6 +3921,10 @@ impl Interface {
                 self.gesture_controls.open = true;
             }
             Some(Act::Reference) => self.reference.on = !self.reference.on,
+            Some(Act::Compare) => {
+                self.open = None;
+                self.compare.on = !self.compare.on;
+            }
             Some(Act::DrawingGuide) => _ = session.set_guide_on(!session.guide().on),
             Some(Act::EditGuide) => {
                 self.open = None;
@@ -3931,6 +3948,11 @@ impl Interface {
             Some(Act::CopyCanvas) => self.copy_canvas(session),
             Some(Act::Paste) => self.paste(ctx, false),
             Some(Act::PastePrivate) => self.paste(ctx, true),
+            Some(Act::PasteClipped) => {
+                self.paste(ctx, false);
+                self.paste_clips = true;
+                session.clip_next_pictures(true);
+            }
             // the panel does these itself
             Some(
                 Act::Page(_)

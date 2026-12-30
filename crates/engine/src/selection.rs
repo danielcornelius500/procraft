@@ -354,6 +354,19 @@ impl ColourFlood {
         }
     }
 
+    /// Every pixel whose colour is within `threshold` (0..1) of the seed's, joined to it or not.
+    pub fn mask_everywhere(&self, threshold: f32) -> Mask {
+        let cut = threshold_cut(threshold);
+        let w = self.width as usize;
+        let mut m = Mask::empty(self.width, self.height);
+        by_bands(&mut m.data, w, |first, rows| {
+            for (v, &d) in rows.iter_mut().zip(self.apart.iter().skip(first * w)) {
+                *v = if d <= cut { 255 } else { 0 };
+            }
+        });
+        m
+    }
+
     /// [`ColourFlood::mask`] by a flood on this thread: scanlines from the seed, each span selected
     /// whole, then the runs above and below it seeded, each row looked along as a slice; none once
     /// it has selected more than `most` pixels (a large one is quicker on every core,
@@ -1110,5 +1123,17 @@ mod tests {
         assert_eq!(Mask::by_colour(side, side, &slit, (32, 32), 0.5).data[0], 255, "through the slit");
         let m = Mask::by_colour(side, side, &slit, (32, 32), 0.25);
         assert_eq!((m.data[inside], m.data[0]), (255, 0), "held at a quarter");
+    }
+
+    /// Selecting by colour everywhere takes what isn't joined too, by the same measure.
+    #[test]
+    fn a_colour_is_selected_wherever_it_is() {
+        // red, blue, red, a red nearly the same
+        let px = [[255u8, 0, 0, 255], [0, 0, 255, 255], [255, 0, 0, 255], [245, 0, 0, 255]].concat();
+        let flood = ColourFlood::new(4, 1, &px, (0, 0)).unwrap();
+        assert_eq!(flood.mask(0.0).data, [255, 0, 0, 0]);
+        assert_eq!(flood.mask_everywhere(0.0).data, [255, 0, 255, 0]);
+        assert_eq!(flood.mask_everywhere(0.05).data, [255, 0, 255, 255]);
+        assert_eq!(flood.mask_everywhere(1.0).data, [255; 4]);
     }
 }

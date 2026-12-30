@@ -31286,6 +31286,54 @@ fn tip_drawn_by(
     Some((gap, frame(&s), shows))
 }
 
+/// Layers renamed together are numbered from the end asked for, the number where `#` says or after
+/// the name, one step to undo.
+#[test]
+fn chosen_layers_are_renamed_together_and_numbered() {
+    use crate::layers::numbered_names;
+    assert_eq!(numbered_names("arm_", 3), ["arm_01", "arm_02", "arm_03"]);
+    assert_eq!(numbered_names(" Leg ", 2), ["Leg 01", "Leg 02"]);
+    assert_eq!(numbered_names("f###_b", 2), ["f001_b", "f002_b"]);
+    assert_eq!(numbered_names("x#", 10).last().map(String::as_str), Some("x10"));
+    assert!(numbered_names("  ", 3).is_empty());
+    let s = CanvasSession::new(32, 32);
+    for _ in 0..2 {
+        s.add_layer();
+    }
+    let names = |s: &CanvasSession| s.layers().into_iter().map(|l| l.name).collect::<Vec<_>>();
+    let before = names(&s);
+    assert!(s.pick_all_layers());
+    assert!(s.rename_chosen("arm_".into(), true));
+    let mut down = names(&s);
+    let up = {
+        s.rename_chosen("arm_".into(), false);
+        names(&s)
+    };
+    down.reverse();
+    assert_eq!(down, up);
+    assert!(up.iter().all(|n| n.starts_with("arm_0")));
+    assert!(!s.rename_chosen(" ".into(), true));
+    s.undo();
+    s.undo();
+    assert_eq!(names(&s), before);
+}
+
+/// Pictures brought in while they are to be clipped each go on a layer of their own clipped to the
+/// one under it, an empty current layer left as it is; no longer, they come in as before.
+#[test]
+fn a_picture_pasted_to_a_clipping_mask_is_clipped_to_the_layer_it_goes_above() {
+    let s = CanvasSession::new(32, 32);
+    let image = || crate::ThumbnailImage { width: 8, height: 8, rgba: vec![255; 8 * 8 * 4] };
+    s.clip_next_pictures(true);
+    let id = s.paste(image()).unwrap();
+    let clipped = |s: &CanvasSession, id: u64| s.layers().iter().find(|l| l.id == id).map(|l| l.clipped);
+    assert_eq!(clipped(&s, id), Some(true));
+    assert_eq!(s.layers().len(), 2);
+    s.clip_next_pictures(false);
+    let id = s.paste(image()).unwrap();
+    assert_eq!(clipped(&s, id), Some(false));
+}
+
 /// Smudging and erasing each take smoothing and pressure of their own while they have them, a pen's
 /// eraser erasing's; else every tool takes the same. What the pen says of itself goes with all.
 #[test]

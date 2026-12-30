@@ -2554,6 +2554,26 @@ impl CanvasSession {
         run.end(made, |_| file_said(&path))
     }
 
+    /// Writes the flattened picture, full size with its transparency, to `path` as a lossless WebP,
+    /// with the canvas's colour profile.
+    pub fn export_webp(&self, path: String) -> Result<(), MobileError> {
+        let run = self.begin_export("WebP");
+        let made = (|| {
+            let (w, h, straight, icc) = self.finished_picture(&run)?;
+            self.exported(0.7);
+            run.stage("encoding", "")?;
+            let bytes = webp_bytes(w, h, &straight, &icc)?;
+            self.exported(0.95);
+            run.stage("writing", "")?;
+            write_atomically(Path::new(&path), |p| {
+                crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("saving"), e))
+            })?;
+            self.exported(1.0);
+            Ok(())
+        })();
+        run.end(made, |_| file_said(&path))
+    }
+
     /// Opens a layered artwork package (as the Share menu's first row writes) from `path`.
     #[uniffi::constructor]
     pub fn open_package(path: String) -> Result<Arc<CanvasSession>, MobileError> {
@@ -3779,6 +3799,20 @@ pub(crate) fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// A PNG of straight RGBA8 pixels, carrying `icc` if it isn't empty.
+/// A picture (straight RGBA8) as a lossless WebP carrying `icc`.
+fn webp_bytes(width: u32, height: u32, rgba: &[u8], icc: &[u8]) -> Result<Vec<u8>, MobileError> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+    if !icc.is_empty() {
+        encoder.set_icc_profile(icc.to_vec()).map_err(|e| file_error(crate::message!("saving"), e))?;
+    }
+    encoder
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| file_error(crate::message!("saving"), e))?;
+    Ok(out)
+}
+
 fn png_bytes(width: u32, height: u32, rgba: &[u8], icc: &[u8]) -> Result<Vec<u8>, MobileError> {
     let mut out = Vec::new();
     let mut info = png::Info::with_size(width, height);

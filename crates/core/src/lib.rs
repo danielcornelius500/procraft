@@ -415,8 +415,8 @@ pub use layer_bundle::{LayerBundle, LayerDrop};
 pub use layers::{
     BlendModeInfo, Blocked, HiddenBy, LayerInfo, LayerOption, LayerOptionRow, LayerType, ROW_HOLD_SECONDS,
     ROW_SWIPE_OPENS, ROW_SWIPE_SHUTS, RowDrop, ShownRow, ThumbnailImage, blend_modes, brush_blend_modes,
-    combine_blend_modes, grain_blend_modes, layer_row_opens, layers_for, row_hold_seconds, set_layer_budget,
-    set_resident_budget,
+    combine_blend_modes, grain_blend_modes, layer_row_opens, layers_for, numbered_names, row_hold_seconds,
+    set_layer_budget, set_resident_budget,
 };
 pub use layout::{
     BeltShown, LayoutDock, LayoutInsets, LayoutPiece, LayoutRect, PanelLayout, PanelLayoutLook, PieceShown, PieceSizes,
@@ -1295,6 +1295,11 @@ pub(crate) struct State {
     transform_guides: transform::GuideSettings,
     /// Transforms begin with their pin on ([`CanvasSession::transform_set_pinned`]).
     transform_pinned: bool,
+    /// Selecting by colour takes it wherever it is ([`CanvasSession::set_select_everywhere`]).
+    select_everywhere: bool,
+    /// Pictures brought in are clipped to the layer under them
+    /// ([`CanvasSession::clip_next_pictures`]).
+    clips_pictures: bool,
     /// An open transform's layers, while what its box snaps onto (the other layers' bounds) isn't
     /// found yet: snapping was off as it began; found when snapping comes on.
     snap_pending: Option<Vec<procraft_engine::document::LayerId>>,
@@ -4012,6 +4017,8 @@ impl CanvasSession {
             interpolation: transform::Interpolation::Bilinear,
             transform_guides: transform::GuideSettings::default(),
             transform_pinned: false,
+            select_everywhere: false,
+            clips_pictures: false,
             snap_pending: None,
             selection: None,
             saved_selections: Vec::new(),

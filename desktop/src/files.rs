@@ -25,6 +25,7 @@ pub enum Format {
     Png,
     Jpeg,
     Tiff,
+    Webp,
     /// Each layer a page, or a PNG file in a folder.
     LayersPdf,
     LayerPngs,
@@ -57,6 +58,7 @@ impl Format {
             Format::Jpeg | Format::ModelJpeg => "JPEG",
             Format::ModelObj => "OBJ",
             Format::ModelUsdz => "USDZ",
+            Format::Webp => "WebP",
             Format::Svg => "SVG",
         }
     }
@@ -78,6 +80,7 @@ impl Format {
             Format::Tiff | Format::ModelTiff => "tiff",
             Format::Jpeg | Format::ModelJpeg => "jpg",
             Format::ModelObj => "zip",
+            Format::Webp => "webp",
             Format::Svg => "svg",
             Format::ModelUsdz => "usdz",
         }
@@ -1057,6 +1060,7 @@ pub fn export(
             Format::Png => session.export_png(at),
             Format::Tiff => session.export_tiff(at),
             Format::Jpeg => session.export_jpeg(at),
+            Format::Webp => session.export_webp(at),
             Format::ModelJpeg => session.export_model_jpeg(at),
             Format::ModelObj => session.export_model_obj(at),
             Format::ModelUsdz => session.export_model_usdz(at),
@@ -1416,6 +1420,7 @@ fn write_artwork_open(
             Format::Pdf | Format::LayersPdf => s.export_pdf(path, false, pdf_quality),
             Format::Tiff => s.export_tiff(path),
             Format::Jpeg => s.export_jpeg(path),
+            Format::Webp => s.export_webp(path),
             _ => s.export_png(path),
         }
         .map_err(|e| e.to_string())

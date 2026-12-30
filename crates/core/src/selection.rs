@@ -370,6 +370,7 @@ impl CanvasSession {
     pub fn select_by_colour(&self, x: f32, y: f32, threshold: f32, join: SelectionJoin, live: bool) {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        let everywhere = st.select_everywhere;
         let Some(seed) = st.window_texel(x, y) else { return };
         let (w, h) = (st.doc.width(), st.doc.height());
         let current = st.doc.current();
@@ -393,14 +394,14 @@ impl CanvasSession {
         };
         let Some(flood) = flood.or_else(|| {
             let flood = ColourFlood::new(w, h, &pixels, seed)?;
-            if live {
+            if live && !everywhere {
                 flood.work_out_reach();
             }
             Some(flood)
         }) else {
             return;
         };
-        let shape = flood.mask(threshold);
+        let shape = if everywhere { flood.mask_everywhere(threshold) } else { flood.mask(threshold) };
         let before = st.selection_before.clone().flatten();
         st.selection = before.clone();
         if live {
@@ -414,6 +415,12 @@ impl CanvasSession {
             st.record_selection(before, crate::message!("Automatic Selection"));
         }
         self.shared.frame(st);
+    }
+
+    /// Whether selecting by colour takes every part of the layer of that colour, or (as at first)
+    /// only what is joined to where it is touched.
+    pub fn set_select_everywhere(&self, on: bool) {
+        self.shared.lock().select_everywhere = on;
     }
 
     /// Selection mask visibility, 0..1 (a quarter by default).
