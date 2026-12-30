@@ -28,6 +28,7 @@ mod copy_paste;
 mod crop;
 mod curve;
 mod custom_canvas;
+mod draw_tool;
 mod drawn;
 mod edit_layout;
 mod export_card;

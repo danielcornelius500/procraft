@@ -243,6 +243,7 @@ pub struct Interface {
     crop: crate::crop::Crop,
     /// The drawing guide's editor.
     guide_editor: crate::guide_editor::GuideEditor,
+    draw_tool: crate::draw_tool::DrawTool,
     /// The artwork's folder in the gallery.
     pub artwork_dir: Option<String>,
     /// Layers lifted out of the layers panel, held by the pointer (across the gallery, into
@@ -402,6 +403,7 @@ impl Interface {
             more_references: Vec::new(),
             crop: crate::crop::Crop::default(),
             guide_editor: crate::guide_editor::GuideEditor::default(),
+            draw_tool: crate::draw_tool::DrawTool::default(),
             artwork_dir: None,
             held: None,
             gallery_button: None,
@@ -545,6 +547,7 @@ impl Interface {
         if self.guide_editor.open {
             self.guide_editor.end(session, true);
         }
+        self.draw_tool.close();
         self.crop.let_go(session);
         // a plugin's panel goes with the artwork it was open over
         self.prefs.plugins.close_panel();
@@ -815,6 +818,7 @@ impl Interface {
         let lit = Lit {
             actions: self.open == Some(Popover::Actions),
             transform: self.transform.on,
+            drawing: !self.model,
             // while the selection tool is open, or while something is selected
             selection: self.selection.on || session.has_selection(),
             adjustments: self.open == Some(Popover::Adjustments)
@@ -914,6 +918,20 @@ impl Interface {
             self.popover_open = self.guide_editor.menu_open();
             return;
         }
+        // shapes and gradients: the canvas, what is set out on it and the tool alone (which takes the
+        // presses on the canvas itself)
+        if self.draw_tool.open {
+            self.canvas_rect = Rect::NOTHING;
+            guide_lines(ui.painter(), session);
+            let ended = self.draw_tool.show(&ctx, &mut self.look, session, &self.colours, &self.gradients);
+            if let Some(crate::draw_tool::Ended::NoRoom) = ended {
+                crate::files::no_room(session);
+            }
+            self.overlays.show(ui, &mut self.look, colour, false);
+            session.set_backdrops(Vec::new());
+            self.popover_open = true;
+            return;
+        }
         // the drawing guide over the canvas, under the bars (and shown full screen too)
         guide_lines(ui.painter(), session);
         if self.bars_hidden {
@@ -1010,6 +1028,12 @@ impl Interface {
                 }
             }
             Some(BarButton::Transform) => self.toggle_transform(session),
+            Some(BarButton::Shapes) => self.begin_drawing(session, crate::draw_tool::Tool::Shapes),
+            Some(BarButton::Gradient) => self.begin_drawing(session, crate::draw_tool::Tool::Gradient),
+            Some(BarButton::Text) => {
+                self.switch_modes(session, ModeButton::Panel { colour: false });
+                self.add_text(&ctx, session);
+            }
             Some(BarButton::Selection) => self.toggle_selection(session),
             Some(BarButton::Adjustments) => self.adjustments_pressed(session),
             Some(BarButton::Colour) | None => {}
@@ -1594,6 +1618,19 @@ impl Interface {
         }
     }
 
+    /// Opens shapes or gradients (what else is open ends first): a gradient asks for a layer that
+    /// takes changes, a shape makes its own.
+    fn begin_drawing(&mut self, session: &CanvasSession, tool: crate::draw_tool::Tool) {
+        if tool == crate::draw_tool::Tool::Gradient && !self.takes_changes(session) {
+            return;
+        }
+        self.switch_modes(session, ModeButton::Panel { colour: false });
+        self.open = None;
+        session.set_pick_next(false);
+        let info = session.info();
+        self.draw_tool.begin(session, tool, to_hex(self.colours.rgb()), (info.width, info.height));
+    }
+
     /// While selecting, the pointer over the canvas shows the selection tool's mark where it points
     /// (four short bars round a gap, as the pen's hover shows it), in place of the system's pointer,
     /// and an open lasso's next side is pulled to it. Nothing beside it: the bottom bar shows the
@@ -1972,7 +2009,7 @@ impl Interface {
     /// Undo (`undo`) or redo with Crop and Resize or the guide editor open: the core steps the
     /// editor's own changes, the artwork under it staying as it is. False with neither open.
     fn step_editor(&mut self, session: &CanvasSession, undo: bool) -> bool {
-        if !self.crop.open && !self.guide_editor.open {
+        if !self.crop.open && !self.guide_editor.open && !self.draw_tool.open {
             return false;
         }
         // (a handle's menu goes with the handle)
@@ -2298,7 +2335,7 @@ impl Interface {
         }
         self.library.add_brushes(session, brushes, true, &mut self.export_card);
         // (a picture isn't put on the artwork under Crop and Resize or the guide editor)
-        if !pictures.is_empty() && !self.crop.open && !self.guide_editor.open {
+        if !pictures.is_empty() && !self.crop.open && !self.guide_editor.open && !self.draw_tool.open {
             self.open = None;
             self.insert_files(session, pictures, false);
         }
@@ -3894,6 +3931,7 @@ impl Interface {
             }
             Some(Act::Flip { horizontal }) => session.flip_canvas(horizontal),
             Some(Act::AddText) => self.add_text(ctx, session),
+            Some(Act::Draw(tool)) => self.begin_drawing(session, tool),
             Some(act @ (Act::InsertFile | Act::InsertPhoto | Act::InsertPrivateFile | Act::InsertPrivatePhoto)) => {
                 self.open = None;
                 let photo = matches!(act, Act::InsertPhoto | Act::InsertPrivatePhoto);
@@ -4369,6 +4407,7 @@ impl Interface {
             || self.lighting.open
             || self.crop.open
             || self.guide_editor.open
+            || self.draw_tool.open
             || self.gesture_controls.open
             || self.canvas_info.is_some()
             || self.actions_panel.store.window_open()
@@ -4378,7 +4417,7 @@ impl Interface {
     /// An editor that shows the canvas is open over it: Crop and Resize, the drawing guide's, the
     /// Lighting Studio. Of the shortcuts only those in [`Self::editor_takes`] go through.
     fn editor_open(&self) -> bool {
-        self.crop.open || self.guide_editor.open || self.lighting.open
+        self.crop.open || self.guide_editor.open || self.draw_tool.open || self.lighting.open
     }
 
     /// Whether `shortcut` works with an editor open: the view's moves, and undo and redo where the
@@ -4389,7 +4428,7 @@ impl Interface {
             | KeyShortcut::TurnView { .. }
             | KeyShortcut::PanView { .. }
             | KeyShortcut::FitView => true,
-            KeyShortcut::Undo | KeyShortcut::Redo => !self.lighting.open,
+            KeyShortcut::Undo | KeyShortcut::Redo => !self.lighting.open && !self.draw_tool.pending(),
             _ => false,
         }
     }

@@ -27,6 +27,9 @@ pub enum BarButton {
     Adjustments,
     Selection,
     Transform,
+    Shapes,
+    Gradient,
+    Text,
     Paint,
     Smudge,
     Erase,
@@ -42,6 +45,8 @@ pub struct Lit {
     pub selection: bool,
     pub transform: bool,
     pub layers: bool,
+    /// Shapes, gradients and text have buttons of their own, where the bar has room for them.
+    pub drawing: bool,
     /// A panel takes the highlight from the current tool while open.
     pub panel_open: bool,
 }
@@ -61,6 +66,14 @@ impl Bar {
         self.rects.iter().find(|(b, _)| *b == button).map(|(_, r)| *r)
     }
 }
+
+/// The buttons past Transform's, where the bar has room: what they open, and their glyphs (each in a
+/// frame of 24).
+const DRAWING: [(BarButton, icons::Icon); 3] = [
+    (BarButton::Shapes, crate::draw_tool::SHAPES_ICON),
+    (BarButton::Gradient, crate::draw_tool::GRADIENT_ICON),
+    (BarButton::Text, crate::draw_tool::TEXT_ICON),
+];
 
 /// The colour button's brightness under which it is ringed on the dark bar.
 const DARK_RING_BELOW: f32 = 0.35;
@@ -143,6 +156,18 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
             let disc = mix(argb(pc::ACTION_DISC), argb(pc::BAR_GLYPH_SELECTED), l);
             ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, disc);
             look.icon(ui, icon, rect.center(), glyph, mix(argb(pc::ACTION_GLYPH), Color32::WHITE, l));
+            x += pc::BAR_BUTTON_WIDTH + action_gap;
+        }
+        let tools_from = r.right() - pc::BAR_MARGIN - pc::BAR_BUTTON_WIDTH * 5.0 - tool_gap * 4.0;
+        for (which, icon) in DRAWING.iter().filter(|_| lit.drawing) {
+            // (one more, and as much again clear before the tools)
+            if x + pc::BAR_BUTTON_WIDTH * 2.0 > tools_from {
+                break;
+            }
+            let rect = button(x, pc::BAR_BUTTON_WIDTH);
+            tap(ui, *which, rect);
+            ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, argb(pc::ACTION_DISC));
+            look.icon(ui, icon, rect.center(), 23.0, argb(pc::ACTION_GLYPH));
             x += pc::BAR_BUTTON_WIDTH + action_gap;
         }
 

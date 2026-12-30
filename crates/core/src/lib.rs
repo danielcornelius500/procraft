@@ -74,6 +74,7 @@ mod device;
 #[cfg(test)]
 mod display_share_tests;
 mod documents;
+mod drawn_on;
 mod drawn_previews;
 mod editor_steps;
 #[cfg(test)]
@@ -379,6 +380,7 @@ pub use crop_edit::{CropReadout, CropShown};
 pub use cursor_edge::outline_edges;
 pub use cursor_turn::{CursorHover, CursorPen};
 pub use device::keep_device;
+pub use drawn_on::DrawnReach;
 pub use filter_layers::PluginLayerFilter;
 pub use floating::{
     FloatingPanel, FloatingRoom, FloatingSizes, FloatingWindow, floating_at, floating_fitted, floating_kept,

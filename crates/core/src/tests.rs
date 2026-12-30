@@ -31296,7 +31296,8 @@ fn chosen_layers_are_renamed_together_and_numbered() {
     assert_eq!(numbered_names("f###_b", 2), ["f001_b", "f002_b"]);
     assert_eq!(numbered_names("x#", 10).last().map(String::as_str), Some("x10"));
     assert!(numbered_names("  ", 3).is_empty());
-    let s = CanvasSession::new(32, 32);
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 32, 32);
     for _ in 0..2 {
         s.add_layer();
     }
@@ -31986,4 +31987,66 @@ fn tapping_the_modify_button_set_to_assist_turns_the_layers_drawing_assist_over(
     assert_eq!(current(&s), Some(true));
     assert_eq!(s.undo().as_deref(), Some("Drawing Assist on"));
     assert_eq!(current(&s), Some(false));
+}
+
+/// A shape goes on a layer of its own, whole and only where something is selected; a gradient goes
+/// over the current layer, keeping to what is painted with the alpha locked. Each is one step.
+#[test]
+fn shapes_and_gradients_are_drawn_on_as_one_step_each() {
+    use procraft_engine::document::LayerId;
+    use procraft_engine::figure::{Figure, Kind, Paint};
+    use procraft_engine::geom::IRect;
+    use procraft_engine::geom::Vec2;
+    use procraft_engine::gradient_fill::{Ends, Gradient, Kind as Way, Stop};
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 64, 64);
+    let figure = Figure {
+        kind: Kind::Rectangle,
+        centre: Vec2::new(30.0, 20.0),
+        half: Vec2::new(10.0, 5.0),
+        angle: 0.0,
+        corner: 0.0,
+        points: 5,
+        inner: 0.5,
+    };
+    let paint = Paint { fill: Some(0xFF0000), outline: None, width: 0.0, opacity: 1.0 };
+    let layers = s.layers().len();
+    let id = s.draw_figure(&figure, &paint, "Rectangle").unwrap();
+    assert_eq!(s.layers().len(), layers + 1);
+    let full = IRect::from_size(64, 64);
+    let part = |id: u64| s.shared.lock().layer_part(LayerId(id), full).unwrap();
+    let at = |p: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&p[(y * 64 + x) * 4..][..4]).unwrap();
+    let px = part(id);
+    assert_eq!((at(&px, 20, 15), at(&px, 39, 24)), ([255, 0, 0, 255], [255, 0, 0, 255]));
+    assert_eq!((at(&px, 19, 15), at(&px, 40, 24)), ([0; 4], [0; 4]));
+    let stop = |position: f32, v: f32| Stop { position, colour: [v; 3], opacity: 1.0 };
+    let mut g = Gradient {
+        kind: Way::Linear,
+        from: Vec2::new(0.0, 0.0),
+        to: Vec2::new(64.0, 0.0),
+        stops: vec![stop(0.0, 0.0), stop(1.0, 1.0)],
+        ends: Ends::Hold,
+        reversed: false,
+        vivid: false,
+        opacity: 1.0,
+    };
+    s.set_layer_alpha_lock(id, true);
+    assert!(s.draw_gradient(&g, None));
+    let px = part(id);
+    assert_eq!(at(&px, 19, 15), [0; 4], "only what is painted");
+    assert!(at(&px, 30, 20)[0].abs_diff(121) <= 2 && at(&px, 30, 20)[3] == 255);
+    s.undo();
+    assert_eq!(at(&part(id), 30, 20), [255, 0, 0, 255]);
+    s.set_layer_alpha_lock(id, false);
+    // half as strong, over what is there
+    g.opacity = 0.5;
+    g.stops = vec![stop(0.0, 0.0), stop(1.0, 0.0)];
+    assert!(s.draw_gradient(&g, None));
+    let px = part(id);
+    assert!(at(&px, 30, 20)[0].abs_diff(127) <= 1 && at(&px, 30, 20)[3] == 255);
+    assert!(at(&px, 2, 2)[3].abs_diff(128) <= 1);
+    assert!(s.draw_gradient(&g, Some("Gradient")));
+    assert_eq!(s.layers().len(), layers + 2);
+    s.undo();
+    assert_eq!(s.layers().len(), layers + 1);
 }

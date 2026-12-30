@@ -113,7 +113,9 @@ impl Compare {
             .fixed_pos(grip - vec2(GRIP, GRIP))
             .constrain(false);
         area.show(ctx, |ui| {
-            let (_, held) = ui.allocate_exact_size(vec2(GRIP * 2.0, GRIP * 2.0), Sense::drag());
+            let (at, held) = ui.allocate_exact_size(vec2(GRIP * 2.0, GRIP * 2.0), Sense::drag());
+            // (the line lies among the canvas's own: a press on its grip is not one on the canvas)
+            crate::screen::claim(ui, at);
             let painter = ui.painter().clone().with_clip_rect(canvas);
             let ends = [pos2(x, canvas.top()), pos2(x, canvas.bottom())];
             painter.line_segment(ends, Stroke::new(3.0, Color32::from_black_alpha(70)));
