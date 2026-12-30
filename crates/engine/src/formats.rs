@@ -670,16 +670,29 @@ impl PdfPicture {
             let jpg = crate::jpeg::encode_cmyk(&inks(rgba, table, true), width, height, quality.max(1));
             return PdfPicture { width, height, colours: jpg, filter: "DCTDecode", inks: true, alpha: None };
         }
-        let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-        for &[r, g, b, _] in rgba.as_chunks::<4>().0 {
-            rgb.extend_from_slice(&[r, g, b]);
-        }
-        let (colours, filter) = if quality >= 100 {
-            (miniz_oxide::deflate::compress_to_vec_zlib(&rgb, 6), "FlateDecode")
-        } else {
-            (crate::jpeg::encode(&rgb, width, height, quality), "DCTDecode")
+        let colours = || {
+            let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+            for &[r, g, b, _] in rgba.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+            if quality >= 100 {
+                miniz_oxide::deflate::compress_to_vec_zlib(&rgb, 6)
+            } else {
+                crate::jpeg::encode(&rgb, width, height, quality)
+            }
         };
-        let alpha = miniz_oxide::deflate::compress_to_vec_zlib(&plane(rgba, 3), 6);
+        let alpha = || miniz_oxide::deflate::compress_to_vec_zlib(&plane(rgba, 3), 6);
+        // exact, the two are packed side by side. (Not a JPEG, coded side by side itself, laid out
+        // by how many threads it has; nor one of many pages made side by side already, whose room
+        // is counted.)
+        let mut packed = if quality >= 100 && !crate::par::in_worker() {
+            crate::par::side_by_side(&[false, true], |&a| if a { alpha() } else { colours() }).into_iter()
+        } else {
+            Vec::new().into_iter()
+        };
+        let colours = packed.next().flatten().unwrap_or_else(colours);
+        let alpha = packed.next().flatten().unwrap_or_else(alpha);
+        let filter = if quality >= 100 { "FlateDecode" } else { "DCTDecode" };
         PdfPicture { width, height, colours, filter, inks: false, alpha: Some(alpha) }
     }
 }
@@ -1531,5 +1544,67 @@ mod tests {
         assert!(has(&p, b"/ColorSpace [/ICCBased") && has(&p, &icc));
         // without one, none
         assert!(!has(&tiff(4, 4, 132.0, &[], &rgba), &[0x73, 0x87]));
+    }
+
+    /// A PDF's picture as it was packed before its colours and alpha were side by side.
+    fn pdf_parts_one_by_one(w: u32, h: u32, rgba: &[u8], quality: u8) -> (Vec<u8>, Vec<u8>) {
+        let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+        let colours = if quality >= 100 {
+            miniz_oxide::deflate::compress_to_vec_zlib(&rgb, 6)
+        } else {
+            crate::jpeg::encode(&rgb, w, h, quality)
+        };
+        (colours, miniz_oxide::deflate::compress_to_vec_zlib(&plane(rgba, 3), 6))
+    }
+
+    fn pdf_paint(w: u32, h: u32) -> Vec<u8> {
+        let mut seed = 7u32;
+        (0..w * h)
+            .flat_map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let (x, y, grain) = (i % w, i / w, (seed >> 28) as u8);
+                let alpha = (x * 255 / w) as u8 ^ grain;
+                [(x * 200 / w) as u8 + grain, (y * 200 / h) as u8 + grain, 90 + grain, alpha]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_pdf_s_colours_and_alpha_packed_side_by_side_are_as_one_by_one() {
+        let rgba = pdf_paint(301, 203);
+        for quality in [100, 80] {
+            // (a JPEG is laid out by how many threads it is coded on)
+            for threads in [1, 2, 8] {
+                let (p, (colours, alpha)) = crate::par::within_threads(threads, || {
+                    let p = PdfPicture::new(301, 203, &rgba, quality, None);
+                    (p, pdf_parts_one_by_one(301, 203, &rgba, quality))
+                });
+                assert!(p.colours == colours && p.alpha.as_ref() == Some(&alpha), "{quality} on {threads}");
+            }
+            let p = PdfPicture::new(301, 203, &rgba, quality, None);
+            assert!(
+                (p.colours, p.alpha) == {
+                    let (c, a) = pdf_parts_one_by_one(301, 203, &rgba, quality);
+                    (c, Some(a))
+                }
+            );
+        }
+    }
+
+    /// How long a 4K picture takes to pack for a PDF: by hand, with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn pdf_picture_cost() {
+        let rgba = pdf_paint(3840, 2160);
+        for quality in [100, 90] {
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                std::hint::black_box(pdf_parts_one_by_one(3840, 2160, &rgba, quality));
+                let before = start.elapsed().as_secs_f64() * 1000.0;
+                let start = std::time::Instant::now();
+                std::hint::black_box(PdfPicture::new(3840, 2160, &rgba, quality, None));
+                println!("quality {quality}: {:.0} ms, one by one {before:.0}", start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
     }
 }
