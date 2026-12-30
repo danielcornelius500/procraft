@@ -32102,36 +32102,39 @@ fn linked_layers_are_painted_together_wherever_each_was_moved() {
         s.stroke_begin(PointerKind::Stylus, vec![sample(x - 6.0, y, 0.0)]);
         s.stroke_add((1..12).map(|k| sample(x - 6.0 + k as f32, y, f64::from(k) * 10.0)).collect());
         s.stroke_end(vec![sample(x + 6.0, y, 120.0)]);
-        s.sync_linked();
+        s.sync_linked_now();
     };
     let on = |id: u64, x: usize, y: usize| {
         let px = s.shared.lock().layer_part(LayerId(id), IRect::from_size(128, 128)).unwrap();
         px[(y * 128 + x) * 4 + 3] > 128
     };
-    s.sync_linked();
+    s.sync_linked_now();
     dab(30.0, 30.0);
     let first = s.layers().iter().find(|l| l.current).unwrap().id;
     let copy = s.linked_copy().unwrap();
-    s.sync_linked();
+    s.sync_linked_now();
     assert!(s.current_linked() && on(copy, 30, 30));
     // the copy moved right: it alone goes
     s.transform_begin();
-    s.transform_nudge(50.0, 0.0);
+    // (a pixel each)
+    for _ in 0..50 {
+        s.transform_nudge(10_000.0, 30.0);
+    }
     s.transform_end(true);
-    s.sync_linked();
+    s.sync_linked_now();
     assert!(on(copy, 80, 30) && !on(copy, 30, 30) && on(first, 30, 30) && !on(first, 80, 30));
     // painted on the copy, it shows on the first where it lies there
     dab(90.0, 60.0);
     assert!(on(copy, 90, 60) && on(first, 40, 60) && !on(first, 90, 60));
     s.undo();
-    s.sync_linked();
+    s.sync_linked_now();
     assert!(!on(copy, 90, 60) && !on(first, 40, 60) && on(first, 30, 30) && on(copy, 80, 30), "one step");
     s.redo();
-    s.sync_linked();
+    s.sync_linked_now();
     assert!(on(copy, 90, 60) && on(first, 40, 60));
     s.undo();
     s.undo();
-    s.sync_linked();
+    s.sync_linked_now();
     assert!(on(copy, 30, 30), "moved back");
     dab(60.0, 90.0);
     assert!(on(copy, 60, 90) && on(first, 60, 90), "and linked from there");

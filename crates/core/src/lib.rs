@@ -5584,6 +5584,7 @@ impl CanvasSession {
 
     /// [`CanvasSession::undo`], waiting for nothing.
     pub(crate) fn undo_now_noted(&self) -> Option<String> {
+        self.sync_linked_now();
         let before = self.steps_ahead();
         let name = self.undo_now();
         self.shared.lock().links.stepped = true;
@@ -5680,6 +5681,7 @@ impl CanvasSession {
 
     /// [`CanvasSession::redo`], waiting for nothing.
     pub(crate) fn redo_now_noted(&self) -> Option<String> {
+        self.sync_linked_now();
         let before = self.steps_ahead();
         let name = self.redo_now();
         self.shared.lock().links.stepped = true;

@@ -157,6 +157,21 @@ impl CanvasSession {
         }
     }
 
+    /// [`CanvasSession::sync_linked`] at once, what was just painted laid first: before an undo, a
+    /// redo, or a change to what is linked.
+    pub(crate) fn sync_linked_now(&self) {
+        {
+            let mut st = self.shared.lock();
+            if !st.doc.layers().iter().any(|l| l.link.is_some()) {
+                return;
+            }
+            if st.stroke.is_none() && st.transform.is_none() && !st.adjusting {
+                st.flush();
+            }
+        }
+        self.sync_linked();
+    }
+
     /// A copy just above the current layer, made current, linked with it: what is painted on either
     /// is painted on both. None for a layer that isn't plain paint, or with no room for it.
     pub fn linked_copy(&self) -> Option<u64> {
@@ -167,7 +182,7 @@ impl CanvasSession {
             let plain = st.doc.layer(id).is_some_and(|l| l.kind == LayerKind::Paint && !l.drawn_from_data());
             plain.then_some(id)?
         };
-        self.sync_linked();
+        self.sync_linked_now();
         let copy = self.duplicated(id.0, crate::message!("linked copy"), |d, copy| _ = d.link(id, copy))?;
         self.shared.lock().links.stepped = true;
         Some(copy)
@@ -175,7 +190,7 @@ impl CanvasSession {
 
     /// Lets the current layer go from those it is linked with: it stays as it is, on its own.
     pub fn unlink_layer(&self) -> bool {
-        self.sync_linked();
+        self.sync_linked_now();
         let id = self.shared.lock().doc.current();
         self.change(crate::message!("unlink layer"), |d| d.unlink(id).then_some(())).is_some()
     }
