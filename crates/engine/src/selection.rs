@@ -124,14 +124,25 @@ impl Mask {
     /// The polygon through `points` (canvas pixels, closed back to the first), filled by the
     /// non-zero rule, with partly covered edge pixels.
     pub fn polygon(width: u32, height: u32, points: &[Vec2]) -> Mask {
+        Mask::paths(width, height, &[points])
+    }
+
+    /// Several polygons as [`Mask::polygon`] fills one, all together by the non-zero rule: those
+    /// going round the same way join with no seam.
+    pub fn paths<P: AsRef<[Vec2]>>(width: u32, height: u32, paths: &[P]) -> Mask {
         let mut m = Mask::empty(width, height);
-        let pts: Vec<Vec2> = points.iter().copied().filter(|p| p.is_finite()).collect();
-        if pts.len() < 3 {
+        let w = width as usize;
+        let mut edges: Vec<(Vec2, Vec2)> = Vec::new();
+        for points in paths {
+            let pts: Vec<Vec2> = points.as_ref().iter().copied().filter(|p| p.is_finite()).collect();
+            if pts.len() > 2 {
+                edges.extend(pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| (*a, *b)));
+            }
+        }
+        if edges.is_empty() {
             return m;
         }
-        let w = width as usize;
-        let edges: Vec<(Vec2, Vec2)> = pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| (*a, *b)).collect();
-        let (lo, hi) = pts.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+        let (lo, hi) = edges.iter().fold((f32::MAX, f32::MIN), |(lo, hi), (p, _)| (lo.min(p.y), hi.max(p.y)));
         let (y_lo, y_hi) = (lo.max(0.0) as usize, (hi.max(0.0).ceil() as usize).min(height as usize));
         // the rows it reaches, in bands side by side
         let reached = m.data.get_mut(y_lo * w..y_hi * w).unwrap_or_default();
@@ -645,7 +656,7 @@ fn blur_strip(src: &[f32], dst: &mut Vec<f32>, sums: &mut Vec<f32>, sw: usize, h
 }
 
 /// `f(first row, its rows)` over bands of `data`'s rows (`width` values each), side by side.
-fn by_bands<T: Send>(data: &mut [T], width: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+pub(crate) fn by_bands<T: Send>(data: &mut [T], width: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let width = width.max(1);
     let band = (data.len() / width).div_ceil(cores()).max(1);
     std::thread::scope(|scope| {
