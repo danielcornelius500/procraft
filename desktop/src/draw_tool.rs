@@ -5,10 +5,12 @@
 
 use egui::{Align2, Color32, CursorIcon, Id, Key, Order, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use procraft_core::{CanvasSession, DrawnReach, GradientInfo, Gradients, tr};
+use procraft_engine::array::Kind;
 use procraft_engine::figure::{Figure, Kind as Shape, Paint};
 use procraft_engine::geom::Vec2 as Point;
 use procraft_engine::gradient_fill::{Ends, Gradient, Kind as Way, Stop};
 
+use crate::array_tool::{ArrayTool, KINDS};
 use crate::colours::Colours;
 use crate::compact_colours::{CompactColours, Picked};
 use crate::icons::{self, Icon, Part};
@@ -179,10 +181,21 @@ const REMOVE: Icon = line_icon!(
     "M12 4C16.4 4 20 7.6 20 12C20 16.4 16.4 20 12 20C7.6 20 4 16.4 4 12C4 7.6 7.6 4 12 4ZM8 12L16 12"
 );
 
+const ADD_ONE: Icon = line_icon!(
+    "array more",
+    "M12 4C16.4 4 20 7.6 20 12C20 16.4 16.4 20 12 20C7.6 20 4 16.4 4 12C4 7.6 7.6 4 12 4ZM8 12L16 12M12 8L12 16"
+);
+/// The top bar's button for painting a seamless tile.
+pub const TILE_ICON: Icon = line_icon!(
+    "bar tile",
+    "M8 8L16 8L16 16L8 16ZM8 3L8 5M16 3L16 5M8 19L8 21M16 19L16 21M3 8L5 8M3 16L5 16M19 8L21 8M19 16L21 16"
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Shapes,
     Gradient,
+    Array,
 }
 
 /// One of a gradient's colours, as it is set here.
@@ -207,6 +220,8 @@ enum Hold {
     End(usize),
     Colour(usize, bool),
     Pan,
+    /// The array's handle, from where the press was and it was.
+    Array(Point, Point),
     /// Nothing until it is let go (it closed a popover).
     Nothing,
 }
@@ -254,6 +269,7 @@ pub struct DrawTool {
     ends: Ends,
     vivid: bool,
     own_layer: bool,
+    array: ArrayTool,
     // the interface
     hold: Option<Hold>,
     popup: Option<Popup>,
@@ -286,6 +302,7 @@ impl Default for DrawTool {
             ends: Ends::Hold,
             vivid: true,
             own_layer: false,
+            array: ArrayTool::default(),
             hold: None,
             popup: None,
             picking: None,
@@ -369,11 +386,23 @@ fn stops_of(colours: &[Colour]) -> Vec<Stop> {
 
 impl DrawTool {
     /// Opens `tool` with the brush's colour, `rgb`, over a canvas of `size` pixels.
-    pub fn begin(&mut self, session: &CanvasSession, tool: Tool, rgb: u32, size: (u32, u32)) {
+    /// False if there is nothing for it to work on.
+    pub fn begin(
+        &mut self,
+        ctx: &egui::Context,
+        session: &CanvasSession,
+        tool: Tool,
+        rgb: u32,
+        size: (u32, u32),
+    ) -> bool {
         self.close();
-        self.open = true;
         self.tool = tool;
         self.size = Point::new(size.0 as f32, size.1 as f32);
+        if tool == Tool::Array {
+            self.open = self.array.begin(ctx, session, self.size);
+            return self.open;
+        }
+        self.open = true;
         self.fill = rgb;
         if self.width <= 0.0 {
             self.width = (self.size.x.min(self.size.y) / 120.0).clamp(2.0, 60.0).round();
@@ -386,11 +415,13 @@ impl DrawTool {
             self.own_layer |= !session.paints_current();
         }
         self.reach = session.drawn_reach(self.new_layer(), REACH_SIDE);
+        true
     }
 
     /// Lets go of what is set out and closes.
     pub fn close(&mut self) {
         self.open = false;
+        self.array.close();
         self.figure = None;
         self.line = None;
         self.hold = None;
@@ -403,6 +434,11 @@ impl DrawTool {
 
     /// Something is set out and not painted yet: undo lets go of it.
     pub fn pending(&self) -> bool {
+        self.set_out() || self.tool == Tool::Array
+    }
+
+    /// A shape or a gradient's line is on the canvas.
+    fn set_out(&self) -> bool {
         self.figure.is_some() || self.line.is_some()
     }
 
@@ -444,6 +480,9 @@ impl DrawTool {
         self.seen = None;
         self.changed = true;
         self.picking = None;
+        if self.tool == Tool::Array {
+            return self.array.keep(session);
+        }
         if let Some(figure) = self.figure.take() {
             let name = SHAPES.iter().find(|s| s.0 == self.kind).map_or("Shape", |s| s.1);
             let stats = session.layer_stats();
@@ -487,7 +526,7 @@ impl DrawTool {
             if enter {
                 done = Some(true);
             }
-            if undo || delete && self.tool == Tool::Shapes || escape && self.pending() {
+            if undo || delete && self.tool == Tool::Shapes || escape && self.set_out() {
                 self.figure = None;
                 self.line = None;
                 self.changed = true;
@@ -521,14 +560,18 @@ impl DrawTool {
             let band = Rect::from_min_size(screen.min, vec2(screen.width(), BAND));
             ui.allocate_rect(band, Sense::click());
             ui.painter().rect_filled(band, 0, argb(TOP));
-            let title = if self.tool == Tool::Shapes { tr("Shapes") } else { tr("Gradient fill") };
+            let title = match self.tool {
+                Tool::Shapes => tr("Shapes"),
+                Tool::Gradient => tr("Gradient fill"),
+                Tool::Array => tr("Array"),
+            };
             let at = band.min + vec2(32.0, 27.0);
             text(ui.painter(), at, Align2::LEFT_TOP, title, 20.0, Weight::Bold, argb(TITLE));
-            if !self.pending() {
-                let said = if self.tool == Tool::Shapes {
-                    tr("Drag on the canvas to draw. Hold Shift to keep it even.")
-                } else {
-                    tr("Drag across the canvas to lay the gradient.")
+            if !self.set_out() {
+                let said = match self.tool {
+                    Tool::Shapes => tr("Drag on the canvas to draw. Hold Shift to keep it even."),
+                    Tool::Gradient => tr("Drag across the canvas to lay the gradient."),
+                    Tool::Array => tr("Drag anywhere to spread the copies."),
                 };
                 let faint = argb(TITLE).gamma_multiply(0.7);
                 text(ui.painter(), band.center(), Align2::CENTER_CENTER, said, 15.0, Weight::Regular, faint);
@@ -699,6 +742,9 @@ impl DrawTool {
     }
 
     fn cursor(&self, view: &View, at: Pos2) -> CursorIcon {
+        if self.tool == Tool::Array {
+            return CursorIcon::Move;
+        }
         if let Some(f) = &self.figure {
             return match DrawTool::takes_figure(view, f, at) {
                 Some(Hold::Size(x, y, _)) => {
@@ -727,6 +773,7 @@ impl DrawTool {
     fn pressed(&mut self, session: &CanvasSession, view: &View, at: Pos2, kept: &mut bool) -> Hold {
         let p = view.back(at);
         match self.tool {
+            Tool::Array => self.array.handle().map_or(Hold::Nothing, |(_, at)| Hold::Array(p, at)),
             Tool::Shapes => {
                 if let Some(f) = &self.figure {
                     if let Some(hold) = DrawTool::takes_figure(view, f, at) {
@@ -782,6 +829,11 @@ impl DrawTool {
                 } else {
                     self.figure = Some(self.new_figure(from, p, shift, alt));
                 }
+            }
+            Some(Hold::Array(from, was)) => {
+                let to = was + (p - from);
+                let begins = self.array.handle().map_or(to, |(a, _)| a);
+                self.array.bring(if self.array.array.kind == Kind::Line { stepped(begins, to, shift) } else { to });
             }
             Some(Hold::Move(from, centre)) => {
                 if let Some(f) = &mut self.figure {
@@ -913,7 +965,11 @@ impl DrawTool {
     /// What is set out, drawn over the canvas as it will be painted: drawn again only once it, or
     /// how big it shows, has changed.
     fn see(&mut self, ctx: &egui::Context, view: &View) {
-        if !self.pending() {
+        if self.tool == Tool::Array {
+            self.array.see(ctx, |p| view.out(p));
+            return;
+        }
+        if !self.set_out() {
             self.seen = None;
             return;
         }
@@ -988,6 +1044,11 @@ impl DrawTool {
             painter.circle_filled(at, 6.5, Color32::WHITE);
             painter.circle_filled(at, 4.5, blue);
         };
+        if let Some((a, b)) = self.array.handle().filter(|_| self.tool == Tool::Array) {
+            line(view.out(a), view.out(b));
+            dot(view.out(b));
+            return;
+        }
         if let Some(f) = &self.figure {
             let handles = DrawTool::handles(view, f);
             if !is_line(f.kind) {
@@ -1021,6 +1082,27 @@ impl DrawTool {
     fn toolbar(&mut self, ctx: &egui::Context, look: &mut Look) {
         let picking = |what: &dyn Fn(&Picks) -> bool| self.picking.as_ref().is_some_and(|(p, _)| what(p));
         let open = |p: Popup| self.popup == Some(p);
+        if self.tool == Tool::Array {
+            let segments: Vec<(&Icon, &str, bool)> =
+                KINDS.iter().map(|(kind, name, icon)| (icon, tr(name), self.array.array.kind == *kind)).collect();
+            let buttons = [
+                Button::new(&REMOVE, tr("Fewer"), 34.0),
+                Button::new(&ADD_ONE, tr("More"), 34.0),
+                Button::new(&OPTIONS, tr("Options"), 34.0).active(open(Popup::Options)),
+            ];
+            match floating_toolbar(ctx, look, "draw toolbar", ROOMY * 1.7, &segments, &buttons, 24.0) {
+                Some(Tapped::Segment(i)) => {
+                    if let Some(kind) = KINDS.get(i) {
+                        self.array.choose(kind.0, self.size);
+                    }
+                }
+                Some(Tapped::Button(0)) => self.array.more(-1),
+                Some(Tapped::Button(1)) => self.array.more(1),
+                Some(Tapped::Button(2)) => self.toggle(Popup::Options),
+                _ => {}
+            }
+            return;
+        }
         if self.tool == Tool::Shapes {
             let segments: Vec<(&Icon, &str, bool)> =
                 PAINTS.iter().enumerate().map(|(i, (name, icon))| (icon, tr(name), self.paint == i)).collect();
@@ -1129,17 +1211,23 @@ impl DrawTool {
     fn popover(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession, gradients: &Gradients) {
         let Some(popup) = self.popup else { return };
         let shapes = self.tool == Tool::Shapes;
+        let arrays = self.tool == Tool::Array;
         let (index, count) = match popup {
+            _ if arrays => (2, 3),
             Popup::Shapes | Popup::Library => (0, if shapes { 4 } else { 5 }),
             Popup::Options => (if shapes { 3 } else { 4 }, if shapes { 4 } else { 5 }),
         };
         let height = match popup {
             Popup::Shapes => 40.0 + 3.0 * 84.0,
             Popup::Library => 40.0 + 300.0,
+            Popup::Options if arrays => {
+                44.0 + 59.0 * self.array.sliders().len() as f32 + 48.0 * self.array.switches().len() as f32 + 12.0
+            }
             Popup::Options if shapes => 44.0 + 59.0 * self.sliders().len() as f32 + 16.0,
             Popup::Options => 44.0 + 59.0 * 2.0 + 4.0 * 48.0 + 8.0,
         } + 20.0;
-        let (tip_x, tip_y) = button_tip(ctx, ROOMY, index, count);
+        let roomy = if arrays { ROOMY * 1.7 } else { ROOMY };
+        let (tip_x, tip_y) = button_tip(ctx, roomy, index, count);
         let screen = ctx.content_rect();
         let left = crate::panel::within(tip_x - MENU_WIDTH / 2.0, screen.left(), screen.right() - MENU_WIDTH);
         let rect = Rect::from_min_size(pos2(left, tip_y - MENU_ARROW - height), vec2(MENU_WIDTH, height));
@@ -1253,6 +1341,21 @@ impl DrawTool {
         ui.painter().rect_filled(group, 13, argb(MENU_GROUP));
         let row =
             |i: usize| Rect::from_min_size(group.min + vec2(0.0, 6.0 + 59.0 * i as f32), vec2(group.width(), 59.0));
+        if self.tool == Tool::Array {
+            let sliders = self.array.sliders();
+            let foot = row(sliders.len()).top() + 4.0;
+            for (i, (name, at, said)) in sliders.into_iter().enumerate() {
+                if let Some(v) = menu_slider(ui, row(i), name, at, &said) {
+                    self.array.slid(name, v);
+                }
+            }
+            for (i, (name, on)) in self.array.switches().into_iter().enumerate() {
+                if switch_row(ui, group, foot, i, name, on) {
+                    self.array.switched(i);
+                }
+            }
+            return;
+        }
         if shapes {
             for (i, (name, at, said)) in self.sliders().into_iter().enumerate() {
                 if let Some(v) = menu_slider(ui, row(i), name, at, &said) {
@@ -1280,14 +1383,7 @@ impl DrawTool {
             (tr("On a new layer"), self.own_layer),
         ];
         for (i, (name, on)) in switches.into_iter().enumerate() {
-            let at = Rect::from_min_size(pos2(group.left(), top + 48.0 * i as f32), vec2(group.width(), 48.0));
-            ui.painter().line_segment([at.left_top(), at.right_top()], Stroke::new(1.0, argb(MENU_LINE)));
-            let words = pos2(at.left() + 14.0, at.center().y);
-            let ink = argb(MENU_TEXT);
-            let room = at.width() - 14.0 - 63.0 - 20.0;
-            crate::look::text_in(ui.painter(), words, Align2::LEFT_CENTER, name, 16.0, Weight::Regular, ink, room);
-            switch(ui, pos2(at.right() - 8.0 - 63.0, at.center().y - 14.0), on, ("draw switch", i));
-            if !ui.interact(at, ui.scope_id().with(("draw row", i)), Sense::click()).clicked() {
+            if !switch_row(ui, group, top, i, name, on) {
                 continue;
             }
             match i {
@@ -1359,6 +1455,17 @@ fn keep_in_library(gradients: &Gradients, colours: &[Colour]) {
         let stop = gradients.add_stop(index, c.at);
         gradients.set_stop_colour(index, stop, c.rgb);
     }
+}
+
+/// Row `i` of switches in `group`, the first at `top`; true once it is tapped.
+fn switch_row(ui: &Ui, group: Rect, top: f32, i: usize, name: &str, on: bool) -> bool {
+    let at = Rect::from_min_size(pos2(group.left(), top + 48.0 * i as f32), vec2(group.width(), 48.0));
+    ui.painter().line_segment([at.left_top(), at.right_top()], Stroke::new(1.0, argb(MENU_LINE)));
+    let words = pos2(at.left() + 14.0, at.center().y);
+    let room = at.width() - 14.0 - 63.0 - 20.0;
+    crate::look::text_in(ui.painter(), words, Align2::LEFT_CENTER, name, 16.0, Weight::Regular, argb(MENU_TEXT), room);
+    switch(ui, pos2(at.right() - 8.0 - 63.0, at.center().y - 14.0), on, ("draw switch", i));
+    ui.interact(at, ui.scope_id().with(("draw row", i)), Sense::click()).clicked()
 }
 
 /// A gradient to choose, its name under it; true once it is tapped.

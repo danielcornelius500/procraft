@@ -57,6 +57,9 @@ pub struct LayerInfo {
     /// it): it has no paint, and shows what is below it through the filter (interface 17).
     #[uniffi(default = None)]
     pub filter: Option<String>,
+    /// What is painted on it is painted on the layers it is linked with.
+    #[uniffi(default = false)]
+    pub linked: bool,
 }
 
 /// A layer's pixels' version: new whenever they may have changed.
@@ -649,6 +652,7 @@ impl CanvasSession {
                 can_combine: l.kind != LayerKind::Mask && st.doc.below(l.id).is_some_and(|b| !st.doc.is_locked(b)),
                 can_clip: st.doc.can_clip(l.id),
                 filter: l.filter.as_ref().map(|f| st.filter_label(f)),
+                linked: !st.doc.linked(l.id).is_empty(),
             })
             .collect()
     }

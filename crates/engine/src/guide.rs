@@ -92,6 +92,10 @@ pub struct Guide {
     /// plugin): held only while the app runs, never written to the artwork.
     #[serde(skip)]
     pub radial: Option<u32>,
+    /// The canvas's size where it is painted as a seamless tile: what goes off one side comes in at
+    /// the other. Held only while the app runs, never written to the artwork.
+    #[serde(skip)]
+    pub tile: Option<[f32; 2]>,
 }
 
 /// The kinds' looks as a new guide starts.
@@ -231,6 +235,7 @@ impl Guide {
             vanishing: Vec::new(),
             set_up: false,
             radial: None,
+            tile: None,
         }
     }
 
@@ -392,6 +397,20 @@ impl Guide {
     /// Where a stamp at `p` is drawn again by the symmetry (not counting `p` itself), each with the
     /// turn to add to its angle and whether it is mirrored.
     pub fn copies(&self, p: Vec2) -> Vec<(Vec2, f32, bool)> {
+        let mirrored = self.symmetric(p);
+        let Some([w, h]) = self.tile else { return mirrored };
+        // each again a canvas over every way, the stamp itself with them
+        let over =
+            [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)];
+        let mut out = mirrored.clone();
+        for (q, turn, mirror) in std::iter::once((p, 0.0, false)).chain(mirrored) {
+            out.extend(over.iter().map(|(x, y)| (q + Vec2::new(w * x, h * y), turn, mirror)));
+        }
+        out
+    }
+
+    /// The symmetry's copies alone.
+    fn symmetric(&self, p: Vec2) -> Vec<(Vec2, f32, bool)> {
         if !self.on || !self.assisted || self.kind != GuideKind::Symmetry {
             return Vec::new();
         }

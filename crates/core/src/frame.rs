@@ -209,6 +209,7 @@ impl State {
             canvas.set_paper(gpu, self.plugin_paper.as_ref());
             // and how much they dim the layers but the current one, likewise
             canvas.set_dim_others(self.plugin_dim);
+            canvas.set_repeats(self.seamless);
             // and the picture round it, likewise
             crate::surround::put_on(canvas, gpu, self.surround_picture.as_deref());
             // the brush cursor's outline as last told (sent again only when it changed), while the

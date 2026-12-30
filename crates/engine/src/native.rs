@@ -722,6 +722,7 @@ fn add_item(
                 plugin: None,
                 filter: None,
                 marks: Default::default(),
+                link: None,
                 outside: None,
             });
         }
@@ -757,6 +758,7 @@ fn add_item(
                 plugin: None,
                 filter: None,
                 marks: Default::default(),
+                link: None,
                 outside: None,
             });
             if !uuid.is_empty() {
@@ -784,6 +786,7 @@ fn add_item(
                     plugin: None,
                     filter: None,
                     marks: Default::default(),
+                    link: None,
                     outside: None,
                 });
                 if let Some(m) = mask.string("UUID") {

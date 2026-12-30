@@ -793,6 +793,9 @@ impl Interface {
             self.keep_brushes = true;
         }
         self.brushes_were_open = brushes_open;
+        if !input.pressing() {
+            session.sync_linked();
+        }
         let info = session.info();
         // a snapped shape's handles sit at window points, and the view can move under them from a
         // zoom, a pan or a turn that comes in through the input layer rather than as a command
@@ -819,6 +822,7 @@ impl Interface {
             actions: self.open == Some(Popover::Actions),
             transform: self.transform.on,
             drawing: !self.model,
+            tile: session.seamless(),
             // while the selection tool is open, or while something is selected
             selection: self.selection.on || session.has_selection(),
             adjustments: self.open == Some(Popover::Adjustments)
@@ -1028,8 +1032,10 @@ impl Interface {
                 }
             }
             Some(BarButton::Transform) => self.toggle_transform(session),
-            Some(BarButton::Shapes) => self.begin_drawing(session, crate::draw_tool::Tool::Shapes),
-            Some(BarButton::Gradient) => self.begin_drawing(session, crate::draw_tool::Tool::Gradient),
+            Some(BarButton::Array) => self.begin_drawing(&ctx, session, crate::draw_tool::Tool::Array),
+            Some(BarButton::Tile) => self.toggle_tile(session),
+            Some(BarButton::Shapes) => self.begin_drawing(&ctx, session, crate::draw_tool::Tool::Shapes),
+            Some(BarButton::Gradient) => self.begin_drawing(&ctx, session, crate::draw_tool::Tool::Gradient),
             Some(BarButton::Text) => {
                 self.switch_modes(session, ModeButton::Panel { colour: false });
                 self.add_text(&ctx, session);
@@ -1620,15 +1626,25 @@ impl Interface {
 
     /// Opens shapes or gradients (what else is open ends first): a gradient asks for a layer that
     /// takes changes, a shape makes its own.
-    fn begin_drawing(&mut self, session: &CanvasSession, tool: crate::draw_tool::Tool) {
-        if tool == crate::draw_tool::Tool::Gradient && !self.takes_changes(session) {
+    fn begin_drawing(&mut self, ctx: &egui::Context, session: &CanvasSession, tool: crate::draw_tool::Tool) {
+        if tool != crate::draw_tool::Tool::Shapes && !self.takes_changes(session) {
             return;
         }
         self.switch_modes(session, ModeButton::Panel { colour: false });
         self.open = None;
         session.set_pick_next(false);
         let info = session.info();
-        self.draw_tool.begin(session, tool, to_hex(self.colours.rgb()), (info.width, info.height));
+        let rgb = to_hex(self.colours.rgb());
+        if !self.draw_tool.begin(ctx, session, tool, rgb, (info.width, info.height)) {
+            self.overlays.notice(tr("There is nothing on this layer to repeat"), true);
+        }
+    }
+
+    /// The canvas painted as a seamless tile, or no longer.
+    fn toggle_tile(&mut self, session: &CanvasSession) {
+        let on = !session.seamless();
+        session.set_seamless(on);
+        self.overlays.notice(if on { tr("Seamless tile on") } else { tr("Seamless tile off") }, false);
     }
 
     /// While selecting, the pointer over the canvas shows the selection tool's mark where it points
@@ -3625,6 +3641,9 @@ impl Interface {
     /// run, a notice, layers lifted out, a layer copied, sharing, text edited, a layer's opacity,
     /// the background's colour.
     fn layers_asked(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>) {
+        if let Some(said) = self.layers.said.take() {
+            self.overlays.notice(said, true);
+        }
         if let Some(key) = self.layers.run_action.take() {
             self.run_plugin_action(ctx, session, key);
         }
@@ -3836,6 +3855,7 @@ impl Interface {
             time_lapse_recorded: self.time_lapse.recorded(),
             reference: self.reference.on,
             comparing: self.compare.on,
+            tile: session.seamless(),
             guide: session.guide().on,
             side_bar: self.side_bar_shown,
             model: self.model,
@@ -3931,7 +3951,8 @@ impl Interface {
             }
             Some(Act::Flip { horizontal }) => session.flip_canvas(horizontal),
             Some(Act::AddText) => self.add_text(ctx, session),
-            Some(Act::Draw(tool)) => self.begin_drawing(session, tool),
+            Some(Act::Draw(tool)) => self.begin_drawing(ctx, session, tool),
+            Some(Act::Tile) => self.toggle_tile(session),
             Some(act @ (Act::InsertFile | Act::InsertPhoto | Act::InsertPrivateFile | Act::InsertPrivatePhoto)) => {
                 self.open = None;
                 let photo = matches!(act, Act::InsertPhoto | Act::InsertPrivatePhoto);

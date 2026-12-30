@@ -49,6 +49,9 @@ pub struct TextInfo {
     /// throughout (the look above is then the first's); none when it is. The alignment, the
     /// leading, upper case and running down are the whole text's.
     pub runs: Vec<TextRunInfo>,
+    /// How far its lines bend: 1 nearly a whole circle, arching up, -1 the other way up, 0 straight.
+    #[uniffi(default = 0.0)]
+    pub curve: f32,
 }
 
 /// A stretch of text in a look of its own (see [`TextInfo::runs`]): how many characters it covers
@@ -144,6 +147,7 @@ impl From<&LayerText> for TextInfo {
             y: t.origin[1],
             width: t.width,
             runs: t.runs.iter().map(TextRunInfo::from).collect(),
+            curve: t.curve,
         }
     }
 }
@@ -176,6 +180,7 @@ impl From<TextInfo> for LayerText {
             runs: t.runs.into_iter().map(TextRun::from).collect(),
             // (where a transform has the text is its layer's: kept by those changing it)
             transform: procraft_engine::document::TEXT_UNMOVED,
+            curve: t.curve,
         }
     }
 }
@@ -267,7 +272,10 @@ struct HandleDrag {
 /// The caret's line at place `index` of `info`: its top and foot, in the text's own space.
 fn caret_line(info: &TextInfo, index: usize) -> Option<(Vec2, Vec2)> {
     let [x, top, foot] = <[f32; 3]>::try_from(crate::text_draw::text_caret(info.clone(), index as u32)).ok()?;
-    Some((Vec2::new(x, top), Vec2::new(x, foot)))
+    match crate::text_draw::text_bent(info, &[(x, top), (x, foot)])[..] {
+        [(ax, ay), (bx, by)] => Some((Vec2::new(ax, ay), Vec2::new(bx, by))),
+        _ => None,
+    }
 }
 
 /// How far `p` is from the line between `a` and `b`.
@@ -1024,6 +1032,7 @@ pub(crate) mod tests {
             y: 50.0,
             width: 200.0,
             runs: Vec::new(),
+            curve: 0.0,
         }
     }
 

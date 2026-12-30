@@ -15,6 +15,7 @@ mod adjustments;
 mod alert;
 mod animated_export;
 mod animation;
+mod array_tool;
 mod brush_pointer;
 mod canvas_info;
 mod chrome;

@@ -198,6 +198,7 @@ fn base(rng: &mut Rng) -> TextInfo {
             _ => rng.below(400) as f32,
         },
         runs: Vec::new(),
+        curve: if rng.one_in(2) { 0.0 } else { rng.number() },
     }
 }
 
@@ -529,6 +530,7 @@ fn plain() -> TextInfo {
         y: 50.0,
         width: 0.0,
         runs: Vec::new(),
+        curve: 0.0,
     }
 }
 
