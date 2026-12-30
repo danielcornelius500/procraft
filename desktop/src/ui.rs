@@ -6240,7 +6240,7 @@ mod tests {
         for at in [
             pos2(side.x + side.width / 2.0, side.y + 3.0),
             pos2(side.x + side.width / 2.0, side.y + side.height - 3.0),
-            pos2(500.0, 20.0),
+            pos2(600.0, 20.0),
         ] {
             w.click(at);
             w.pen_tap(at);

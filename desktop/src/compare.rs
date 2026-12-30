@@ -91,7 +91,7 @@ impl Compare {
             let (x, y) = (u * self.size.0, v * self.size.1);
             pos2((a * x + c * y + e) / ppp, (b * x + d * y + f) / ppp)
         };
-        let painter = ctx.layer_painter(LayerId::new(Order::Background, Id::unique("before"))).with_clip_rect(left);
+        let painter = ctx.layer_painter(LayerId::background()).with_clip_rect(left);
         for (texture, colour) in [(egui::TextureId::default(), UNDER), (before.id(), Color32::WHITE)] {
             let mut mesh = egui::Mesh::with_texture(texture);
             for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
@@ -114,8 +114,9 @@ impl Compare {
             .constrain(false);
         area.show(ctx, |ui| {
             let (at, held) = ui.allocate_exact_size(vec2(GRIP * 2.0, GRIP * 2.0), Sense::drag());
-            // (the line lies among the canvas's own: a press on its grip is not one on the canvas)
-            crate::screen::claim(ui, at);
+            // (the line lies among the canvas's own: a press on its grip, or as near as takes it, is not one
+            // on the canvas)
+            crate::screen::claim(ui, at.expand(ui.ctx().global_style().interaction.interact_radius + 2.0));
             let painter = ui.painter().clone().with_clip_rect(canvas);
             let ends = [pos2(x, canvas.top()), pos2(x, canvas.bottom())];
             painter.line_segment(ends, Stroke::new(3.0, Color32::from_black_alpha(70)));
