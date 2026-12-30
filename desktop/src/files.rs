@@ -234,6 +234,18 @@ pub fn write_meanwhile(from_canvas: bool, write: impl FnOnce() + Send + 'static)
     writing.push((std::time::Instant::now(), from_canvas, started));
 }
 
+/// What `write` comes to, tried again for a few seconds while it says (false) that something is under
+/// way on the artwork.
+pub fn once_idle<E>(mut write: impl FnMut() -> Result<bool, E>) -> Result<bool, E> {
+    for _ in 0..30 {
+        match write() {
+            Ok(false) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            came => return came,
+        }
+    }
+    write()
+}
+
 /// Whether a file is still being written.
 pub fn still_writing() -> bool {
     WRITING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(.., w)| !w.is_finished())
@@ -1472,7 +1484,7 @@ fn with_extension(path: PathBuf, extension: &str) -> PathBuf {
 }
 
 /// A new number for a package's layer ids.
-fn seed() -> u64 {
+pub fn seed() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
 }
 

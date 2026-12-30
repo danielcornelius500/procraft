@@ -31288,39 +31288,6 @@ fn tip_drawn_by(
     Some((gap, frame(&s), shows))
 }
 
-/// Layers renamed together are numbered from the end asked for, the number where `#` says or after
-/// the name, one step to undo.
-#[test]
-fn chosen_layers_are_renamed_together_and_numbered() {
-    use crate::layers::numbered_names;
-    assert_eq!(numbered_names("arm_", 3), ["arm_01", "arm_02", "arm_03"]);
-    assert_eq!(numbered_names(" Leg ", 2), ["Leg 01", "Leg 02"]);
-    assert_eq!(numbered_names("f###_b", 2), ["f001_b", "f002_b"]);
-    assert_eq!(numbered_names("x#", 10).last().map(String::as_str), Some("x10"));
-    assert!(numbered_names("  ", 3).is_empty());
-    let Ok(gpu) = Gpu::headless() else { return };
-    let s = session_on(gpu, 32, 32);
-    for _ in 0..2 {
-        s.add_layer();
-    }
-    let names = |s: &CanvasSession| s.layers().into_iter().map(|l| l.name).collect::<Vec<_>>();
-    let before = names(&s);
-    assert!(s.pick_all_layers());
-    assert!(s.rename_chosen("arm_".into(), true));
-    let mut down = names(&s);
-    let up = {
-        s.rename_chosen("arm_".into(), false);
-        names(&s)
-    };
-    down.reverse();
-    assert_eq!(down, up);
-    assert!(up.iter().all(|n| n.starts_with("arm_0")));
-    assert!(!s.rename_chosen(" ".into(), true));
-    s.undo();
-    s.undo();
-    assert_eq!(names(&s), before);
-}
-
 /// Pictures brought in while they are to be clipped each go on a layer of their own clipped to the
 /// one under it, an empty current layer left as it is; no longer, they come in as before.
 #[test]
@@ -32175,6 +32142,7 @@ fn an_array_is_painted_as_one_step() {
         spread: step,
         unalike: 0.0,
         seed: 1,
+        ..Array::plain()
     };
     let copies = a.copies(Vec2::new(20.0, 20.0));
     let on = |x: usize| {
@@ -32213,4 +32181,315 @@ fn a_webp_opens_again_as_it_was_saved() {
     let seen = |i: &image::RgbaImage| i.pixels().map(|p| if p[3] == 0 { [0; 4] } else { p.0 }).collect::<Vec<_>>();
     assert_eq!(seen(&a), seen(&b));
     assert!(a.pixels().any(|p| p[3] == 0) && a.pixels().any(|p| p[3] == 255));
+}
+
+/// `s`'s current layer painted `rgba` over `rect`, as a step.
+fn painted_block(s: &CanvasSession, rect: procraft_engine::geom::IRect, rgba: [u8; 4]) -> u64 {
+    let mut st = s.shared.lock();
+    let id = st.doc.current();
+    let n = (rect.width() * rect.height()) as usize;
+    st.rewrite_layer(id, rect, rgba.repeat(n));
+    st.flush();
+    id.0
+}
+
+/// A shadow, a glow and an outline are drawn about a layer's paint, whose own pixels stay; an effect
+/// moved, hidden or taken off shows so at once, and each is a step.
+#[test]
+fn a_layer_s_effects_show_about_its_paint_and_leave_it_as_it_was() {
+    use procraft_engine::geom::IRect;
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 128, 128);
+    let id = painted_block(&s, IRect::new(40, 40, 80, 80), [255, 0, 0, 255]);
+    let plain = picture(&s);
+    let at = |x: u32, y: u32| pixel(&s, x, y);
+    let shadow = s.add_layer_effect(id, "effect.drop_shadow", 0).unwrap();
+    for (key, v) in [("distance", 20.0), ("angle", 0.0), ("size", 0.0)] {
+        assert!(s.set_layer_effect_value(id, shadow, key, v, true));
+    }
+    s.set_layer_effect_opacity(id, shadow, 1.0, true);
+    assert_eq!(at(90, 60)[..3], [0, 0, 0], "cast right");
+    assert_eq!((at(60, 60)[..3].to_vec(), at(102, 60)[..3].to_vec()), (vec![255, 0, 0], vec![255; 3]));
+    s.set_layer_effect_value(id, shadow, "angle", 90.0, true);
+    assert_eq!((at(90, 60)[..3].to_vec(), at(60, 90)[..3].to_vec()), (vec![255; 3], vec![0; 3]), "and down");
+    s.set_layer_effect_value(id, shadow, "size", 12.0, true);
+    let soft = at(60, 100)[0];
+    assert!((60..200).contains(&soft), "soft at its edge: {soft}");
+    s.set_layer_effect_on(id, shadow, false);
+    assert_eq!(picture(&s), plain);
+    s.undo();
+    assert_eq!(at(60, 100)[0], soft, "a step");
+    assert!(s.remove_layer_effect(id, shadow));
+    assert_eq!(picture(&s), plain);
+
+    // an outline as wide as it says, its corners round, and one inside
+    let line = s.add_layer_effect(id, "effect.outline", 0x00_00_FF).unwrap();
+    s.set_layer_effect_value(id, line, "size", 6.0, true);
+    let blue = |x, y| at(x, y)[..3] == [0, 0, 255];
+    assert!(blue(35, 60) && blue(34, 60) && !blue(33, 60) && blue(85, 60) && !blue(86, 60));
+    assert!(blue(60, 34) && !blue(60, 33) && !blue(35, 35) && !blue(41, 60));
+    s.set_layer_effect_value(id, line, "inside", 1.0, true);
+    assert!(!blue(38, 60) && blue(40, 60) && blue(45, 60) && !blue(46, 60) && blue(60, 74) && !blue(60, 73));
+
+    // thin paint has it about it, not seen through it
+    s.set_layer_effect_value(id, line, "inside", 0.0, true);
+    painted_block(&s, IRect::new(20, 90, 60, 120), [60, 0, 0, 60]);
+    assert!(blue(16, 105), "about it");
+    let (thin, edge) = (at(40, 105), at(20, 105));
+    assert!(thin[0] > 200 && thin[1] > 150, "white seen through it: {thin:?}");
+    assert!(edge[1] < 60, "none between it and its line: {edge:?}");
+    s.undo();
+
+    // over the outline or under it: the order counts
+    s.set_layer_effect_value(id, line, "inside", 0.0, true);
+    let fill = s.add_layer_effect(id, "effect.color_fill", 0x00_FF_00).unwrap();
+    assert_eq!((at(60, 60)[..3].to_vec(), at(35, 60)[..3].to_vec()), (vec![0, 255, 0], vec![0, 255, 0]));
+    assert!(s.move_layer_effect(id, fill, 1) && !s.move_layer_effect(id, fill, 1));
+    assert_eq!((at(60, 60)[..3].to_vec(), at(35, 60)[..3].to_vec()), (vec![0, 255, 0], vec![0, 0, 255]));
+    let listed: Vec<u32> = s.layer_effects()[&id].iter().map(|e| e.id).collect();
+    assert_eq!(listed, [line, fill]);
+    s.undo();
+    assert_eq!(at(35, 60)[..3], [0, 255, 0]);
+    // its own pixels as they were
+    let part = s.shared.lock().layer_part(procraft_engine::document::LayerId(id), IRect::from_size(128, 128)).unwrap();
+    assert_eq!((part[(60 * 128 + 60) * 4..][..4].to_vec(), part[(60 * 128 + 35) * 4 + 3]), (vec![255, 0, 0, 255], 0));
+}
+
+/// Every effect that can be added is one this GPU makes, draws without a word from it, and has
+/// settings that change what it makes; a filter shows with no plugin on.
+#[test]
+fn every_effect_can_be_added_and_draws() {
+    use procraft_engine::geom::IRect;
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 96, 96);
+    let id = painted_block(&s, IRect::new(20, 20, 70, 70), [200, 120, 40, 255]);
+    {
+        let mut st = s.shared.lock();
+        let layer = st.doc.current();
+        // (a little uneven, for what evens it out or sharpens it)
+        let uneven = (0..600_u32).flat_map(|i| [20 + (i * 7 % 23) as u8, 60 + (i * 13 % 19) as u8, 180, 255]);
+        st.rewrite_layer(layer, IRect::new(30, 30, 50, 60), uneven.collect());
+        st.flush();
+    }
+    let plain = picture(&s);
+    let kinds = crate::layer_effects::effect_kinds();
+    assert_eq!(kinds.len(), 45);
+    for kind in kinds {
+        let new = s.add_layer_effect(id, kind.id, 0x12_80_F0).unwrap();
+        let shown = &s.layer_effects()[&id][0];
+        assert_eq!((shown.label.as_str(), shown.controls.is_empty()), (kind.label, false), "{}", kind.id);
+        if kind.id.starts_with("effect.") && procraft_gpu::OwnEffect::named(kind.id).is_none() {
+            let st = s.shared.lock();
+            assert!(st.canvas.as_ref().unwrap().has_layer_filter(kind.id), "{} not made", kind.id);
+        }
+        for c in &shown.controls {
+            match c {
+                crate::layer_effects::EffectControl::Slider { key: "value", most, .. } => {
+                    s.set_layer_effect_value(id, new, "value", most * 0.8, true);
+                }
+                crate::layer_effects::EffectControl::Curves { .. } => {
+                    s.set_layer_effect_curve(id, new, 0, &[(0.0, 1.0), (1.0, 0.0)], true);
+                }
+                crate::layer_effects::EffectControl::Tones { .. } => {
+                    s.set_layer_effect_tones(id, new, [0xFF_00_00, 0x00_FF_00, 0x00_00_FF], true);
+                }
+                _ => {}
+            }
+        }
+        let made = picture(&s);
+        assert!(differ(&plain, &made).1 > 0, "{} changes nothing", kind.id);
+        assert!(s.remove_layer_effect(id, new));
+        assert_eq!(picture(&s), plain, "{} gone", kind.id);
+    }
+}
+
+/// While a layer with effects is painted, only what the paint can reach is drawn again: the same
+/// picture, to the pixel, as the whole drawn again; so too below and above others.
+#[test]
+fn painting_a_layer_with_effects_shows_what_drawing_it_all_again_would() {
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 256, 256);
+    no_streamline(&s);
+    s.set_brush_size(0.1);
+    s.set_color(0.8, 0.2, 0.1);
+    let id = s.layers().iter().find(|l| l.current).unwrap().id;
+    let shadow = s.add_layer_effect(id, "effect.drop_shadow", 0).unwrap();
+    s.set_layer_effect_value(id, shadow, "size", 14.0, true);
+    s.add_layer_effect(id, "effect.outline", 0x20_40_FF).unwrap();
+    s.add_layer_effect(id, "effect.pixelate", 0).unwrap();
+    let again = |s: &CanvasSession| {
+        s.shared.lock().canvas.as_mut().unwrap().composite_again();
+        picture(s)
+    };
+    let stroke = |y: f32| {
+        s.stroke_begin(PointerKind::Stylus, vec![sample(60.0, y, 0.0)]);
+        for k in 1..12 {
+            s.stroke_add(vec![sample(60.0 + k as f32 * 9.0, y + k as f32 * 3.0, f64::from(k) * 10.0)]);
+            let now = picture(&s);
+            assert_eq!(differ(&now, &again(&s)), (0, 0), "at {k}");
+        }
+        s.stroke_end(vec![sample(170.0, y + 40.0, 130.0)]);
+        let now = picture(&s);
+        assert_eq!(differ(&now, &again(&s)), (0, 0), "let go");
+    };
+    stroke(60.0);
+    // another over it, and one under, painted with those effects between
+    s.add_layer();
+    s.set_color(0.1, 0.7, 0.3);
+    stroke(120.0);
+    s.select_layer(id);
+    stroke(150.0);
+    let before = picture(&s);
+    s.undo();
+    let now = picture(&s);
+    assert_eq!(differ(&now, &again(&s)), (0, 0), "undone");
+    s.redo();
+    assert_eq!(picture(&s), before);
+}
+
+/// Merged down, or their effects flattened, layers show what they did, in one step that brings the
+/// effects back.
+#[test]
+fn merging_layers_with_effects_keeps_what_they_show() {
+    use procraft_engine::geom::IRect;
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 128, 128);
+    let low = painted_block(&s, IRect::new(20, 20, 70, 70), [255, 0, 0, 255]);
+    s.add_layer_effect(low, "effect.outline", 0x00_00_FF).unwrap();
+    let up = s.add_layer();
+    painted_block(&s, IRect::new(50, 50, 100, 90), [0, 200, 0, 255]);
+    s.add_layer_effect(up, "effect.drop_shadow", 0).unwrap();
+    s.add_layer_effect(up, "effect.halftone", 0).unwrap();
+    s.add_mask(up);
+    s.select_layer(up);
+    let shown = picture(&s);
+    let close = |what: &str| {
+        let (most, _) = differ(&shown, &picture(&s));
+        assert!(most <= 2, "{what}: {most}");
+    };
+    assert!(s.flatten_layer_effects(up));
+    close("flattened");
+    assert!(!s.layer_effects().contains_key(&up) && s.layers().iter().all(|l| l.kind != crate::LayerType::Mask));
+    s.undo();
+    assert_eq!(picture(&s), shown);
+    assert_eq!(s.layer_effects()[&up].len(), 2);
+    assert!(s.merge_down(up));
+    close("merged down");
+    assert!(s.layer_effects().is_empty() && s.layers().len() == 1);
+    s.undo();
+    assert_eq!(picture(&s), shown, "one step");
+    assert_eq!((s.layers().len(), s.layer_effects().len()), (3, 2));
+    assert!(s.merge_between(up, low));
+    close("pinched together");
+    s.undo();
+    assert_eq!(picture(&s), shown, "one step");
+    // a copy has them too, and goes its own way
+    let copy = s.duplicate_layer(up).unwrap();
+    assert_eq!(s.layer_effects()[&copy].len(), 2);
+}
+
+/// What is clipped to a layer lies within its paint, not on its shadow; and the layer's opacity
+/// fades its shadow with it.
+#[test]
+fn a_shadow_goes_about_a_clipping_group_and_fades_with_its_layer() {
+    use procraft_engine::geom::IRect;
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 128, 128);
+    let low = painted_block(&s, IRect::new(20, 20, 60, 60), [255, 0, 0, 255]);
+    let shadow = s.add_layer_effect(low, "effect.drop_shadow", 0).unwrap();
+    for (key, v) in [("distance", 20.0), ("angle", 0.0), ("size", 0.0)] {
+        s.set_layer_effect_value(low, shadow, key, v, true);
+    }
+    s.set_layer_effect_opacity(low, shadow, 1.0, true);
+    let up = s.add_layer();
+    painted_block(&s, IRect::new(0, 0, 128, 128), [0, 255, 0, 255]);
+    s.set_layer_clipped(up, true);
+    assert_eq!((pixel(&s, 40, 40)[..3].to_vec(), pixel(&s, 70, 40)[..3].to_vec()), (vec![0, 255, 0], vec![0; 3]));
+    assert_eq!(pixel(&s, 100, 40)[..3], [255; 3]);
+    s.set_layer_opacity(low, 0.5, true);
+    let faded = pixel(&s, 70, 40)[0];
+    assert!((126..=129).contains(&faded), "{faded}");
+}
+
+/// An array is an effect of its layer: its copies show where they should, what is painted on the layer
+/// shows on each, and the layer transformed takes them with it, undone as one step.
+#[test]
+fn an_array_follows_its_layer_as_it_is_painted_and_transformed() {
+    use procraft_engine::array::{Array, Curve, Kind};
+    use procraft_engine::document::LayerId;
+    use procraft_engine::geom::{IRect, Vec2};
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 128, 128);
+    let id = painted_block(&s, IRect::new(10, 40, 20, 60), [255, 0, 0, 255]);
+    let plain = picture(&s);
+    let red = |x: u32, y: u32| pixel(&s, x, y)[..3] == [255, 0, 0];
+    let of = s.array_of().unwrap();
+    assert_eq!((of.rect, s.arrays_current()), (IRect::new(10, 40, 20, 60), Some(id)));
+    let middle = Vec2::new(15.0, 50.0);
+    let line = Array { count: 3, step: Vec2::new(30.0, 0.0), ..Array::plain() };
+    // shown as it is set out, and let go of
+    s.show_array(id, None, &line, middle);
+    assert!(red(15, 50) && red(45, 50) && red(75, 50) && !red(30, 50) && !red(105, 50));
+    s.keep_array(id, None, None);
+    assert_eq!(picture(&s), plain);
+    let effect = s.keep_array(id, None, Some((&line, middle))).unwrap();
+    assert_eq!(s.array_on(id, None), Some((effect, line, middle)));
+    let kept = picture(&s);
+    assert!(red(75, 50));
+    // more painted on the layer shows on each copy; its own pixels hold only what was painted
+    painted_block(&s, IRect::new(10, 70, 20, 80), [255, 0, 0, 255]);
+    assert!(red(15, 75) && red(45, 75) && red(75, 75));
+    s.undo();
+    assert_eq!(picture(&s), kept);
+    let part = s.shared.lock().layer_part(LayerId(id), IRect::from_size(128, 128)).unwrap();
+    assert_eq!(part[(50 * 128 + 45) * 4 + 3], 0);
+    // moved with the transform, the copies go too, as it is dragged and after
+    s.transform_begin();
+    for _ in 0..12 {
+        s.transform_nudge(0.0, 10_000.0);
+    }
+    let down = (0..128).find(|&y| red(15, y)).unwrap();
+    assert!(down > 45, "{down}");
+    assert!(red(75, down + 5) && !red(75, 42), "while it is transformed");
+    s.transform_end(true);
+    assert!(red(45, down + 5) && red(75, down + 5) && !red(75, 42));
+    let (_, _, now) = s.array_on(id, None).unwrap();
+    assert!(now.distance(Vec2::new(15.0, 50.0 + (down - 40) as f32)) < 1.0, "{now:?}");
+    s.undo();
+    assert_eq!(picture(&s), kept, "one step");
+    assert_eq!(s.array_on(id, None), Some((effect, line, middle)));
+    // sized about its middle, each copy is sized where it is: turned copies need that middle right
+    let round = Array { kind: Kind::Radial, count: 4, centre: Vec2::new(64.0, 64.0), ..Array::plain() };
+    s.keep_array(id, Some(effect), Some((&round, middle)));
+    assert!(red(15, 50) && red(78, 15) && red(113, 78) && red(50, 113), "round the middle");
+    // along a curve, to its end
+    let curve = Curve::through([Vec2::new(40.0, -30.0), Vec2::new(90.0, 40.0)]);
+    let along = Array { kind: Kind::Curve, count: 5, curve, turns: false, ..Array::plain() };
+    s.keep_array(id, Some(effect), Some((&along, middle)));
+    assert!(red(15, 50) && red(105, 90) && !red(78, 15));
+    assert_eq!(s.array_on(id, None).unwrap().1, along);
+    // flattened, it is as it showed
+    let shown = picture(&s);
+    assert!(s.flatten_layer_effects(id));
+    assert!(differ(&shown, &picture(&s)).0 <= 2 && s.array_on(id, None).is_none());
+}
+
+/// What is selected arrayed goes onto a layer of its own, the picture otherwise as it was; one step.
+#[test]
+fn an_array_of_what_is_selected_goes_on_a_layer_of_its_own() {
+    use procraft_engine::array::Array;
+    use procraft_engine::geom::{IRect, Vec2};
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 128, 128);
+    painted_block(&s, IRect::new(10, 10, 60, 30), [255, 0, 0, 255]);
+    let before = picture(&s);
+    let of = crate::ArrayOf { rect: IRect::new(10, 10, 20, 30), pixels: vec![[255, 0, 0, 255]; 200] };
+    let line = Array { count: 2, step: Vec2::new(0.0, 50.0), ..Array::plain() };
+    assert!(s.array_selected(&of, &line, Vec2::new(15.0, 20.0)));
+    let red = |x: u32, y: u32| pixel(&s, x, y)[..3] == [255, 0, 0];
+    assert!(red(15, 20) && red(15, 70) && red(40, 20) && !red(40, 70));
+    assert_eq!((s.layers().len(), s.layer_effects().len()), (2, 1));
+    s.undo();
+    assert_eq!(picture(&s), before, "one step");
+    assert_eq!(s.layers().len(), 1);
 }

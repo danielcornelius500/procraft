@@ -17,8 +17,9 @@ use crate::icons::{self, Icon, Part};
 use crate::look::{Look, Themed, Weight, argb, pc, text};
 use crate::transform::{
     Button, MENU_ARROW, MENU_GROUP, MENU_LINE, MENU_TEXT, MENU_WIDTH, Tapped, button_tip, floating_toolbar,
-    menu_slider, menu_title, popover_frame, switch,
+    menu_slider, menu_slider_typed, menu_title, popover_frame, switch,
 };
+use crate::type_number::{along, number};
 
 const TOP: Themed = Themed(0xFF1F1F1F, 0xFFE1E1E3);
 const TOP_BUTTON: Themed = Themed(0xFF1C1C1C, 0xFFF5F8F9);
@@ -176,6 +177,12 @@ const OPTIONS: Icon = line_icon!(
 const LIBRARY: Icon =
     line_icon!("gradient library", "M4 5L20 5L20 9L4 9ZM4 11L20 11L20 15L4 15ZM4 17L20 17L20 20L4 20Z");
 const REVERSE: Icon = line_icon!("gradient reverse", "M4 8.5L19 8.5M15 4.5L19 8.5L15 12.5M20 16L5 16M9 12L5 16L9 20");
+const TRANSFORM: Icon = line_icon!(
+    "array transform",
+    "M6 6L18 6L18 18L6 18ZM4 4L8 4L8 8L4 8ZM16 4L20 4L20 8L16 8ZM4 16L8 16L8 20L4 20ZM16 16L20 16L20 20L16 20Z"
+);
+const REMOVE_POINT: Icon =
+    line_icon!("curve point remove", "M3 18C6 8 10 8 12 12C14 16 18 16 21 6M15.5 19.5L21.5 19.5");
 const REMOVE: Icon = line_icon!(
     "gradient remove",
     "M12 4C16.4 4 20 7.6 20 12C20 16.4 16.4 20 12 20C7.6 20 4 16.4 4 12C4 7.6 7.6 4 12 4ZM8 12L16 12"
@@ -222,6 +229,8 @@ enum Hold {
     Pan,
     /// The array's handle, from where the press was and it was.
     Array(Point, Point),
+    /// A point of an array's curve.
+    CurvePoint(usize),
     /// Nothing until it is let go (it closed a popover).
     Nothing,
 }
@@ -270,6 +279,8 @@ pub struct DrawTool {
     vivid: bool,
     own_layer: bool,
     array: ArrayTool,
+    /// What the array is of is to be transformed next.
+    transforms: bool,
     // the interface
     hold: Option<Hold>,
     /// Where the pointer was last.
@@ -305,6 +316,7 @@ impl Default for DrawTool {
             vivid: true,
             own_layer: false,
             array: ArrayTool::default(),
+            transforms: false,
             hold: None,
             last: None,
             popup: None,
@@ -321,6 +333,8 @@ impl Default for DrawTool {
 pub enum Ended {
     Closed,
     NoRoom,
+    /// Closed, and what was repeated is to be transformed.
+    Transform,
 }
 
 /// The canvas on the window: its points to the window's, and back.
@@ -397,12 +411,13 @@ impl DrawTool {
         tool: Tool,
         rgb: u32,
         size: (u32, u32),
+        effect: Option<u32>,
     ) -> bool {
-        self.close();
+        self.close(session);
         self.tool = tool;
         self.size = Point::new(size.0 as f32, size.1 as f32);
         if tool == Tool::Array {
-            self.open = self.array.begin(ctx, session, self.size);
+            self.open = self.array.begin(ctx, session, self.size, effect);
             return self.open;
         }
         self.open = true;
@@ -422,9 +437,9 @@ impl DrawTool {
     }
 
     /// Lets go of what is set out and closes.
-    pub fn close(&mut self) {
+    pub fn close(&mut self, session: &CanvasSession) {
         self.open = false;
-        self.array.close();
+        self.array.close(session);
         self.figure = None;
         self.line = None;
         self.hold = None;
@@ -519,7 +534,7 @@ impl DrawTool {
         let view = View::of(ctx, session)?;
         let mut kept = true;
         self.canvas(ctx, session, &view, &mut kept);
-        self.see(ctx, &view);
+        self.see(ctx, session, &view);
         self.marks(ctx, &view);
         let mut done = self.header(ctx, look);
         if self.popup.is_none() && self.picking.is_none() {
@@ -541,6 +556,8 @@ impl DrawTool {
                 self.changed = true;
             } else if escape {
                 done = Some(false);
+            } else if delete && self.tool == Tool::Array {
+                self.array.remove_point();
             } else if delete {
                 self.remove_colour(self.chosen);
             }
@@ -548,7 +565,11 @@ impl DrawTool {
             self.popup = None;
             self.picking = None;
         }
-        self.toolbar(ctx, look);
+        if self.toolbar(ctx, look) {
+            // kept as it is set out, what it is of then to be moved
+            done = Some(true);
+        }
+        let transforms = done == Some(true) && std::mem::take(&mut self.transforms);
         self.popover(ctx, look, session, gradients);
         self.pick(ctx, look, session, colours);
         match done {
@@ -557,8 +578,12 @@ impl DrawTool {
             None if kept => return None,
             None => {}
         }
-        self.close();
-        Some(if kept { Ended::Closed } else { Ended::NoRoom })
+        self.close(session);
+        Some(match kept {
+            true if transforms => Ended::Transform,
+            true => Ended::Closed,
+            false => Ended::NoRoom,
+        })
     }
 
     /// The header: the tool's name, Cancel and the tick. True once it is done, false once it is let go.
@@ -580,6 +605,9 @@ impl DrawTool {
                 let said = match self.tool {
                     Tool::Shapes => tr("Drag on the canvas to draw. Hold Shift to keep it even."),
                     Tool::Gradient => tr("Drag across the canvas to lay the gradient."),
+                    Tool::Array if self.array.array.kind == Kind::Curve => {
+                        tr("Drag the points. Tap the line, or past its end, to add one.")
+                    }
                     Tool::Array => tr("Drag anywhere to spread the copies."),
                 };
                 let faint = argb(TITLE).gamma_multiply(0.7);
@@ -753,9 +781,33 @@ impl DrawTool {
         ((0.0..=1.0).contains(&t) && off.min(among) < 9.0).then_some(Err(t))
     }
 
+    /// The point of an array's curve a press at `at` takes, or, on the curve between two, which one
+    /// it makes there; none off it.
+    fn takes_curve(&self, view: &View, at: Pos2) -> Option<Result<usize, usize>> {
+        let points = self.array.points();
+        let near = points.iter().enumerate().map(|(i, p)| (view.out(*p).distance(at), i));
+        if let Some((d, i)) = near.min_by(|a, b| a.0.total_cmp(&b.0))
+            && d <= NEAR * 1.3
+        {
+            return Some(Ok(i));
+        }
+        let line = self.array.line();
+        let near = line.windows(2).filter_map(|w| {
+            let [(a, _), (b, stretch)] = w else { return None };
+            let (a, b) = (view.out(*a), view.out(*b));
+            let t = ((at - a).dot(b - a) / (b - a).length_sq().max(1e-6)).clamp(0.0, 1.0);
+            Some(((a + (b - a) * t).distance(at), *stretch))
+        });
+        near.min_by(|a, b| a.0.total_cmp(&b.0)).filter(|(d, _)| *d <= NEAR).map(|(_, i)| Err(i))
+    }
+
     fn cursor(&self, view: &View, at: Pos2) -> CursorIcon {
         if self.tool == Tool::Array {
-            return CursorIcon::Move;
+            return match self.takes_curve(view, at) {
+                _ if self.array.array.kind != Kind::Curve => CursorIcon::Move,
+                Some(Ok(_)) => CursorIcon::PointingHand,
+                _ => CursorIcon::Copy,
+            };
         }
         if let Some(f) = &self.figure {
             return match DrawTool::takes_figure(view, f, at) {
@@ -785,6 +837,17 @@ impl DrawTool {
     fn pressed(&mut self, session: &CanvasSession, view: &View, at: Pos2, kept: &mut bool) -> Hold {
         let p = view.back(at);
         match self.tool {
+            Tool::Array if self.array.array.kind == Kind::Curve => {
+                let held = match self.takes_curve(view, at) {
+                    Some(Ok(i)) => {
+                        self.array.point = Some(i);
+                        Some(i)
+                    }
+                    Some(Err(i)) => self.array.add_point(i, p),
+                    None => self.array.add_point(usize::MAX, p),
+                };
+                held.map_or(Hold::Nothing, Hold::CurvePoint)
+            }
             Tool::Array => self.array.handle().map_or(Hold::Nothing, |(_, at)| Hold::Array(p, at)),
             Tool::Shapes => {
                 if let Some(f) = &self.figure {
@@ -847,6 +910,7 @@ impl DrawTool {
                 let begins = self.array.handle().map_or(to, |(a, _)| a);
                 self.array.bring(if self.array.array.kind == Kind::Line { stepped(begins, to, shift) } else { to });
             }
+            Some(Hold::CurvePoint(i)) => self.array.bring_point(i, p),
             Some(Hold::Move(from, centre)) => {
                 if let Some(f) = &mut self.figure {
                     f.centre = centre + (p - from);
@@ -976,9 +1040,9 @@ impl DrawTool {
 
     /// What is set out, drawn over the canvas as it will be painted: drawn again only once it, or
     /// how big it shows, has changed.
-    fn see(&mut self, ctx: &egui::Context, view: &View) {
+    fn see(&mut self, ctx: &egui::Context, session: &CanvasSession, view: &View) {
         if self.tool == Tool::Array {
-            self.array.see(ctx, |p| view.out(p));
+            self.array.see(ctx, session, |p| view.out(p));
             return;
         }
         if !self.set_out() {
@@ -1056,6 +1120,19 @@ impl DrawTool {
             painter.circle_filled(at, 6.5, Color32::WHITE);
             painter.circle_filled(at, 4.5, blue);
         };
+        if self.tool == Tool::Array {
+            let out: Vec<Pos2> = self.array.line().iter().map(|(p, _)| view.out(*p)).collect();
+            if out.len() > 1 {
+                painter.add(egui::Shape::line(out.clone(), Stroke::new(3.0, shade)));
+                painter.add(egui::Shape::line(out, Stroke::new(1.5, Color32::WHITE)));
+            }
+            for (i, p) in self.array.points().into_iter().enumerate() {
+                if self.array.point == Some(i) {
+                    painter.circle_filled(view.out(p), 10.0, blue);
+                }
+                dot(view.out(p));
+            }
+        }
         if let Some((a, b)) = self.array.handle().filter(|_| self.tool == Tool::Array) {
             line(view.out(a), view.out(b));
             dot(view.out(b));
@@ -1091,17 +1168,23 @@ impl DrawTool {
         }
     }
 
-    fn toolbar(&mut self, ctx: &egui::Context, look: &mut Look) {
+    /// The tool's buttons; true once one is done with it.
+    fn toolbar(&mut self, ctx: &egui::Context, look: &mut Look) -> bool {
         let picking = |what: &dyn Fn(&Picks) -> bool| self.picking.as_ref().is_some_and(|(p, _)| what(p));
         let open = |p: Popup| self.popup == Some(p);
         if self.tool == Tool::Array {
             let segments: Vec<(&Icon, &str, bool)> =
                 KINDS.iter().map(|(kind, name, icon)| (icon, tr(name), self.array.array.kind == *kind)).collect();
-            let buttons = [
+            let mut buttons = vec![
                 Button::new(&REMOVE, tr("Fewer"), 34.0),
                 Button::new(&ADD_ONE, tr("More"), 34.0),
                 Button::new(&OPTIONS, tr("Options"), 34.0).active(open(Popup::Options)),
+                Button::new(&TRANSFORM, tr("Transform"), 34.0),
             ];
+            let points = self.array.points().len();
+            if points > 0 {
+                buttons.push(Button::new(&REMOVE_POINT, tr("Remove point"), 34.0).enabled(points > 1));
+            }
             match floating_toolbar(ctx, look, "draw toolbar", ROOMY * 1.7, &segments, &buttons, 24.0) {
                 Some(Tapped::Segment(i)) => {
                     if let Some(kind) = KINDS.get(i) {
@@ -1111,15 +1194,20 @@ impl DrawTool {
                 Some(Tapped::Button(0)) => self.array.more(-1),
                 Some(Tapped::Button(1)) => self.array.more(1),
                 Some(Tapped::Button(2)) => self.toggle(Popup::Options),
+                Some(Tapped::Button(3)) => {
+                    self.transforms = true;
+                    return true;
+                }
+                Some(Tapped::Button(4)) => self.array.remove_point(),
                 _ => {}
             }
-            return;
+            return false;
         }
         if self.tool == Tool::Shapes {
             let segments: Vec<(&Icon, &str, bool)> =
                 PAINTS.iter().enumerate().map(|(i, (name, icon))| (icon, tr(name), self.paint == i)).collect();
             let shape = SHAPES.iter().find(|s| s.0 == self.kind);
-            let Some(shape) = shape else { return };
+            let Some(shape) = shape else { return false };
             let fills = self.paint != 1;
             let outlines = self.paint != 0;
             let buttons = [
@@ -1143,7 +1231,7 @@ impl DrawTool {
                 Some(Tapped::Button(3)) => self.toggle(Popup::Options),
                 _ => {}
             }
-            return;
+            return false;
         }
         let segments: Vec<(&Icon, &str, bool)> =
             WAYS.iter().map(|(way, name, icon)| (icon, tr(name), self.way == *way)).collect();
@@ -1171,6 +1259,7 @@ impl DrawTool {
             Some(Tapped::Button(4)) => self.toggle(Popup::Options),
             _ => {}
         }
+        false
     }
 
     fn toggle(&mut self, popup: Popup) {
@@ -1225,7 +1314,7 @@ impl DrawTool {
         let shapes = self.tool == Tool::Shapes;
         let arrays = self.tool == Tool::Array;
         let (index, count) = match popup {
-            _ if arrays => (2, 3),
+            _ if arrays => (2, if self.array.array.kind == Kind::Curve { 5 } else { 4 }),
             Popup::Shapes | Popup::Library => (0, if shapes { 4 } else { 5 }),
             Popup::Options => (if shapes { 3 } else { 4 }, if shapes { 4 } else { 5 }),
         };
@@ -1357,7 +1446,15 @@ impl DrawTool {
             let sliders = self.array.sliders();
             let foot = row(sliders.len()).top() + 4.0;
             for (i, (name, at, said)) in sliders.into_iter().enumerate() {
-                if let Some(v) = menu_slider(ui, row(i), name, at, &said) {
+                let slid = menu_slider_typed(ui, row(i), name, at, &said);
+                let typed = slid.typed.map(|n| {
+                    along(n, |k| {
+                        self.array.slid(name, k);
+                        let reads = self.array.sliders().into_iter().find(|s| s.0 == name);
+                        reads.and_then(|s| number(&s.2)).unwrap_or(0.0)
+                    })
+                });
+                if let Some(v) = typed.or(slid.at) {
                     self.array.slid(name, v);
                 }
             }
@@ -1370,7 +1467,15 @@ impl DrawTool {
         }
         if shapes {
             for (i, (name, at, said)) in self.sliders().into_iter().enumerate() {
-                if let Some(v) = menu_slider(ui, row(i), name, at, &said) {
+                let slid = menu_slider_typed(ui, row(i), name, at, &said);
+                let typed = slid.typed.map(|n| {
+                    along(n, |k| {
+                        self.slid(name, k);
+                        let reads = self.sliders().into_iter().find(|s| s.0 == name);
+                        reads.and_then(|s| number(&s.2)).unwrap_or(0.0)
+                    })
+                });
+                if let Some(v) = typed.or(slid.at) {
                     self.slid(name, v);
                 }
             }

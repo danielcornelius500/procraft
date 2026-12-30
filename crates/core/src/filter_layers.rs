@@ -81,7 +81,7 @@ impl FilterEditor {
     }
 
     /// Its lists as a new layer keeps them: straight curves, or black, grey and white.
-    fn starting(self) -> Vec<(String, Vec<f32>)> {
+    pub(crate) fn starting(self) -> Vec<(String, Vec<f32>)> {
         match self {
             FilterEditor::Curves => {
                 (0..crate::adjusting::CURVES).map(|n| (format!("curves.{n}"), vec![0.0, 0.0, 1.0, 1.0])).collect()
@@ -147,7 +147,7 @@ impl LayerFilterDef {
     }
 
     /// Its values as a new layer of it on a canvas `width` × `height` keeps them: where they start.
-    fn starting(&self, width: u32, height: u32) -> Vec<(String, f32)> {
+    pub(crate) fn starting(&self, width: u32, height: u32) -> Vec<(String, f32)> {
         let mut values: Vec<(String, f32)> =
             value_names(&self.values).into_iter().zip(self.values.iter().map(PluginControl::number)).collect();
         values.extend(self.touch.map(|t| t.starting(width, height)).unwrap_or_default());
@@ -177,8 +177,13 @@ pub(crate) struct FilterLayers {
     just_added: Option<(LayerId, u64)>,
 }
 
+/// Filter `name`: one of those layers' own effects are made of, or one a plugin on offers.
+fn def_of<'a>(offered: &'a HashMap<String, LayerFilterDef>, name: &str) -> Option<&'a LayerFilterDef> {
+    crate::layer_effects::defs().get(name).or_else(|| offered.get(name))
+}
+
 impl State {
-    /// Gives the canvas the filters its filter layers run, made now if they weren't: those a
+    /// Gives the canvas the filters its filter layers and layers' own effects run, made now if they weren't: those a
     /// plugin on offers. A filter that won't compile, or runs out of its budget on the pixels it
     /// is tried on, is left out (and said so in the log), so its layers show nothing. One the canvas
     /// has stays while it is offered: the work queued as its layer went (merged down into the layer
@@ -194,15 +199,15 @@ impl State {
             .doc
             .layers()
             .iter()
-            .filter_map(|l| l.filter.as_ref())
+            .flat_map(|l| l.filter.iter().chain(l.effects.iter().map(|e| &e.filter)))
             .map(|f| f.filter.as_str())
             .chain(kept.map(String::as_str))
-            .filter(|name| defs.contains_key(*name))
+            .filter(|name| def_of(&defs, name).is_some())
             .collect();
         wanted.sort_unstable();
         wanted.dedup();
         for name in &wanted {
-            let Some(def) = defs.get(*name) else { continue };
+            let Some(def) = def_of(&defs, name) else { continue };
             let fresh = self.filter_layers.made.get(*name).is_none_or(|m| m.text != def.text);
             if !fresh {
                 continue;

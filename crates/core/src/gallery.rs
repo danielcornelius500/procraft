@@ -919,6 +919,17 @@ fn read_artwork(dir: &Path) -> Option<GalleryArtwork> {
     })
 }
 
+/// What the artwork in folder `dir` keeps about itself (when it was made, the time spent on it).
+pub fn artwork_about(dir: &str) -> Option<crate::ArtworkInfo> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        #[serde(default)]
+        info: Option<crate::ArtworkInfo>,
+    }
+    let input = std::io::BufReader::new(fs::File::open(Path::new(dir).join(ARTWORK_FILE)).ok()?);
+    serde_json::from_reader::<_, Header>(input).ok()?.info
+}
+
 /// A first save of the artwork in `dir` cut short once all of it was written, put in place (see
 /// `project::finish_first_save`): not one being imported. True if it was.
 fn finish_first_save(dir: &Path) -> bool {

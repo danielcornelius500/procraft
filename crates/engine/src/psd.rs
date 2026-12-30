@@ -1313,6 +1313,7 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
         filter: None,
         marks: Default::default(),
         link: None,
+        effects: Vec::new(),
         outside: None,
     }
 }

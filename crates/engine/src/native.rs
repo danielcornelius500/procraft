@@ -723,6 +723,7 @@ fn add_item(
                 filter: None,
                 marks: Default::default(),
                 link: None,
+                effects: Vec::new(),
                 outside: None,
             });
         }
@@ -759,6 +760,7 @@ fn add_item(
                 filter: None,
                 marks: Default::default(),
                 link: None,
+                effects: Vec::new(),
                 outside: None,
             });
             if !uuid.is_empty() {
@@ -787,6 +789,7 @@ fn add_item(
                     filter: None,
                     marks: Default::default(),
                     link: None,
+                    effects: Vec::new(),
                     outside: None,
                 });
                 if let Some(m) = mask.string("UUID") {

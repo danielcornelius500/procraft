@@ -109,6 +109,12 @@ pub enum Act {
     Draw(crate::draw_tool::Tool),
     /// The canvas painted as a seamless tile, or not.
     Tile,
+    /// The artwork kept as a picture another app shows, or no longer.
+    LiveLink,
+    /// Artworks saved in a folder too, or no longer; or that folder picked.
+    SaveFolder {
+        pick: bool,
+    },
     Flip {
         horizontal: bool,
     },
@@ -264,6 +270,7 @@ fn model_groups(tab: usize, showing: &Showing) -> Vec<Vec<Row>> {
                 Button(tr("Animated HEVC"), None, Some(Act::ModelAnimated(Animated::Hevc))),
             ],
             vec![Heading(tr("Share Textures")), Button(tr("PNG"), None, Some(Act::Share(Format::ModelTextures)))],
+            live_link(showing),
         ],
         _ => vec![
             vec![
@@ -276,11 +283,37 @@ fn model_groups(tab: usize, showing: &Showing) -> Vec<Vec<Row>> {
     }
 }
 
+/// Artworks saved as files in a folder too, and that folder's name.
+fn save_folder(prefs: &Prefs) -> Vec<Row> {
+    let mut rows = vec![
+        Row::Heading(tr("Save Folder")),
+        Row::Switch(tr("Save artworks to my folder"), prefs.save_folder_on, Some(Act::SaveFolder { pick: false })),
+    ];
+    if prefs.save_folder_on
+        && let Some(folder) = &prefs.save_folder
+    {
+        let path = std::path::Path::new(folder);
+        let name = path.file_name().map_or_else(|| folder.clone(), |n| n.to_string_lossy().into_owned());
+        rows.push(Row::Button(tr("Folder"), Some(kept_label(&name)), Some(Act::SaveFolder { pick: true })));
+    }
+    rows
+}
+
+/// The artwork kept as a picture other apps show as it is painted.
+fn live_link(showing: &Showing) -> Vec<Row> {
+    vec![
+        Row::Heading(tr("Live Link")),
+        Row::Switch(tr("Update a picture as I paint"), showing.live_link, Some(Act::LiveLink)),
+    ]
+}
+
 /// What a tap in a group did.
 #[derive(Clone, Copy)]
 enum Tapped {
     Act(Act),
     Slid(Slid, f32),
+    /// A number typed for a plugin's slider, as it reads.
+    Typed(Slid, f32),
 }
 
 /// The tabs across the panel, in order: Plugins last, after Help.
@@ -341,6 +374,8 @@ pub struct Showing {
     pub comparing: bool,
     /// The canvas is painted as a seamless tile.
     pub tile: bool,
+    /// It is kept as a picture another app shows.
+    pub live_link: bool,
     pub guide: bool,
     pub side_bar: bool,
     /// The artwork paints on a model: whether its 2D texture shows flat, and strokes reach
@@ -513,6 +548,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                 Button(tr("Animated MP4"), None, Some(Act::AnimatedExport(Animated::Mp4))),
                 Button(tr("Animated HEVC"), None, Some(Act::AnimatedExport(Animated::Hevc))),
             ],
+            live_link(showing),
         ],
         3 => vec![
             vec![
@@ -563,6 +599,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                     ),
                 ],
                 vec![Switch(tr("Size & Opacity sidebar"), showing.side_bar, Some(Act::SideBar))],
+                save_folder(prefs),
             ]
         }
         // the plugins' list, not rows
@@ -1457,6 +1494,20 @@ impl Actions {
                     _ => None,
                 };
                 let to = slider.map(|s| (s.key.clone(), plugin_slider_at(s, at.clamp(0.0, 1.0))));
+                to.and_then(|(key, to)| prefs.plugins.set_slider(key, to)).map(|_| Act::Prefs)
+            }
+            Some(Tapped::Typed(which, n)) => {
+                let control = match which {
+                    Slid::Plugin(i) => showing.plugin_controls.get(usize::from(i)),
+                    _ => None,
+                };
+                let to = match control {
+                    Some(PluginControl::Slider { control: s }) => {
+                        let times = if s.shown_times == 0.0 { 1.0 } else { s.shown_times };
+                        Some((s.key.clone(), (n / times).clamp(s.least, s.most)))
+                    }
+                    _ => None,
+                };
                 to.and_then(|(key, to)| prefs.plugins.set_slider(key, to)).map(|_| Act::Prefs)
             }
             Some(Tapped::Slid(which, at)) => {
@@ -3446,8 +3497,32 @@ fn group_view(ui: &mut Ui, rows: &[Row], g: usize, swipes: &mut Swipes) -> (Opti
                     Rect::from_min_size(track.min + vec2(2.0 + if *on { 22.0 } else { 0.0 }, 2.0), vec2(37.0, 24.0));
                 ui.painter().rect_filled(knob, 12, argb(SWITCH_FIXED_KNOB));
             }
-            Row::Slide(label, value, fraction, _, which) => {
-                if let Some(at) = slide_row(ui, cell, label, value, *fraction, (g, i)) {
+            Row::Slide(label, value_said, fraction, _, which) => {
+                let value_said = value_said.as_str();
+                // (a number typed: what the slider reads at its ends, but for a plugin's)
+                let ends = match which {
+                    Slid::RapidUndo => Some((RAPID_UNDO_MIN_S, RAPID_UNDO_MAX_S)),
+                    Slid::Plugin(_) => None,
+                    _ => Some((0.0, 100.0)),
+                };
+                let mut slid = slide_row(ui, cell, label, "", *fraction, (g, i));
+                {
+                    // (over the slider, which is the whole row: a press on the number is the number's)
+                    let at = pos2(cell.right() - 19.0, cell.top() + 19.0);
+                    let id = ("slide", g, i);
+                    let (number, typed) = crate::type_number::reading(ui, id, at, value_said, 17.0, argb(SLIDE_VALUE));
+                    let number = number.expand2(vec2(8.0, 5.0));
+                    slid = slid.filter(|_| {
+                        !ui.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()))
+                            .is_some_and(|p| number.contains(p))
+                    });
+                    match (typed, ends) {
+                        (Some(n), Some(ends)) => slid = Some(crate::type_number::between(n, ends)),
+                        (Some(n), None) => tapped = Some(Tapped::Typed(*which, n)),
+                        (None, _) => {}
+                    }
+                }
+                if let Some(at) = slid {
                     tapped = Some(Tapped::Slid(*which, at));
                 }
             }

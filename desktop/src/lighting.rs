@@ -632,15 +632,11 @@ fn exposure_slider(ui: &Ui, session: &CanvasSession, rect: Rect, held: &mut Opti
         Weight::Regular,
         argb(DIM_INK),
     );
-    text(
-        ui.painter(),
-        pos2(rect.right() - 16.0, rect.top() + 19.0),
-        Align2::RIGHT_TOP,
-        &shown,
-        17.0,
-        Weight::Regular,
-        Color32::WHITE,
-    );
+    let value_at = pos2(rect.right() - 16.0, rect.top() + 29.0);
+    let (_, typed) = crate::type_number::reading(ui, "exposure", value_at, &shown, 17.0, Color32::WHITE);
+    if let Some(n) = typed {
+        session.set_model_exposure((n / 100.0).clamp(0.0, MOST_EXPOSURE));
+    }
     let slider =
         Rect::from_min_max(pos2(rect.left(), rect.bottom() - 13.0 - 30.0), pos2(rect.right(), rect.bottom() - 13.0));
     let y = slider.center().y;

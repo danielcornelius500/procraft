@@ -4290,6 +4290,7 @@ pub fn import_pages(
             filter: None,
             marks: Default::default(),
             link: None,
+            effects: Vec::new(),
             outside: None,
         });
     }

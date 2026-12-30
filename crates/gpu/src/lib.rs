@@ -54,6 +54,7 @@ pub use canvas::filter_layers::{FilterReach, FilterTable, LayerFilterProgram, MO
 pub use canvas::history_file::{
     HistoryKept, HistoryNow, HistoryPiece, PendingPiece, PiecePixels, PieceReads, StepNow, fresh_history_key,
 };
+pub use canvas::layer_effects::{EFFECT_VALUES, OwnEffect};
 pub use canvas::plugin_compute::{
     COMPUTE_BUFFERS, ComputeCode, ComputeProgram, ComputeStop, ITEM_BUDGET, items_at_once, read_compute,
 };

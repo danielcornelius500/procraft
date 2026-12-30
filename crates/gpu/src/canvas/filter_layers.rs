@@ -134,8 +134,14 @@ impl LayerFilterProgram {
         out
     }
 
+    /// [`Self::values_of`] as the uniform has them.
+    pub(super) fn values_in_two(&self, filter: &LayerFilter) -> [[f32; 4]; 2] {
+        let [a, b, c, d, e, f, g, h] = self.values_of(filter);
+        [[a, b, c, d], [e, f, g, h]]
+    }
+
     /// How far it reads for a layer keeping `filter`, whole canvas pixels; none: anywhere.
-    fn reach_of(&self, filter: &LayerFilter) -> Option<u32> {
+    pub(super) fn reach_of(&self, filter: &LayerFilter) -> Option<u32> {
         let pixels = match self.reach {
             FilterReach::Within(r) => r,
             FilterReach::ByValue { value, times, plus } => {
@@ -169,19 +175,37 @@ pub(super) fn around(work: &[IRect], parts: &[IRect]) -> Vec<IRect> {
     parts.iter().fold(work.to_vec(), |left, part| left.into_iter().flat_map(|r| r.outside(*part)).collect())
 }
 
+/// A filter costing a pixel `worst` at most drawn within `rects`, in draws no bigger than a filter's
+/// pieces are.
+pub(super) fn draw_in_pieces(pass: &mut wgpu::RenderPass<'_>, rects: &[IRect], worst: u64) {
+    for rect in rects {
+        let rows = rows_at_once(rect.width(), worst).max(1);
+        let mut y = rect.y0;
+        while y < rect.y1 {
+            let count = i32::try_from(rows).unwrap_or(i32::MAX).min(rect.y1 - y);
+            scissor(pass, IRect::new(rect.x0, y, rect.x1, y + count));
+            pass.draw(0..3, 0..1);
+            y += count;
+        }
+    }
+}
+
 impl Canvas {
     /// Bakes each filter layer's table (interface 18) whose lists changed since it was last baked,
     /// and lets go of those of layers gone or no longer filtered so.
     pub(super) fn prepare_filter_tables(&mut self, gpu: &Gpu, doc: &Document) {
         let mut seen = Vec::new();
-        for layer in doc.layers() {
-            let Some(filter) = layer.filter.as_ref() else { continue };
-            let Some((key, table)) = self.layer_filters.get(&filter.filter).and_then(|p| p.table.clone()) else {
-                continue;
-            };
-            seen.push(layer.id);
+        // (a filter layer's own as effect 0, which none of a layer's is)
+        let mut tables = self.effect_tables(doc);
+        tables.extend(doc.layers().iter().filter_map(|layer| {
+            let filter = layer.filter.as_ref()?;
+            let (key, table) = self.layer_filters.get(&filter.filter)?.table.clone()?;
+            Some(((layer.id, 0), filter, key, table))
+        }));
+        for (at, filter, key, table) in tables {
+            seen.push(at);
             let (rows, bytes) = table.rows(filter, &key);
-            if self.filter_tables.get(&layer.id).is_some_and(|t| t.made_of == bytes) {
+            if self.filter_tables.get(&at).is_some_and(|t| t.made_of == bytes) {
                 continue;
             }
             let texture = gpu.texture(&wgpu::TextureDescriptor {
@@ -201,7 +225,7 @@ impl Canvas {
                 extent(256, rows),
             );
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.filter_tables.insert(layer.id, TableTexture { made_of: bytes, texture, view });
+            self.filter_tables.insert(at, TableTexture { made_of: bytes, texture, view });
             // what it changes is drawn again
             self.dirty = self.full();
         }
@@ -281,6 +305,10 @@ impl Canvas {
     pub(super) fn filter_reach(&self, doc: &Document) -> Option<u32> {
         let mut total = 0_u32;
         for layer in doc.layers() {
+            let effects = self.effects_of(layer);
+            if !effects.is_empty() && layer.opacity > 0.0 && doc.in_picture(layer.id) {
+                total = total.saturating_add(self.effects_reach(effects)?);
+            }
             let Some(filter) = layer.filter.as_ref() else { continue };
             if !doc.in_picture(layer.id) || layer.opacity <= 0.0 {
                 continue;
@@ -342,21 +370,31 @@ impl Canvas {
     }
 
     /// What a filter's draw reads: `source` as what is below.
-    fn filter_source(&self, device: &wgpu::Device, source: &wgpu::TextureView) -> wgpu::BindGroup {
+    pub(super) fn filter_source(&self, device: &wgpu::Device, source: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.filter_source_with(device, source, &self.everything)
+    }
+
+    /// [`Self::filter_source`], and `other` where a transform reads the selection.
+    pub(super) fn filter_source_with(
+        &self,
+        device: &wgpu::Device,
+        source: &wgpu::TextureView,
+        other: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("filter layer source"),
             layout: &self.pipelines.transform_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.everything) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(other) },
             ],
         })
     }
 
     /// The adjustments' last group: a filter layer's table (interface 18) where `layer` has one,
     /// else any texture, unread.
-    fn filter_before(&self, device: &wgpu::Device, layer: Option<LayerId>) -> wgpu::BindGroup {
+    pub(super) fn filter_before(&self, device: &wgpu::Device, layer: Option<(LayerId, u32)>) -> wgpu::BindGroup {
         let table = layer.and_then(|id| self.filter_tables.get(&id)).map_or(&self.everything, |t| &t.view);
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("filter layer table"),
@@ -407,23 +445,14 @@ impl Canvas {
         let uniform = FilterUniform { a, b, size: [w, h, 0.0, 0.0], c: [probe, probe, reach, 0.0] };
         let offset = uniforms.push(&uniform);
         let source = self.filter_source(device, below);
-        let before = self.filter_before(device, Some(layer.id));
+        let before = self.filter_before(device, Some((layer.id, 0)));
         {
             let mut pass = render_pass(encoder, "filter layer", out, wgpu::LoadOp::Load);
             pass.set_pipeline(program.program.draw_pipeline());
             pass.set_bind_group(0, &source, &[]);
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
             pass.set_bind_group(2, &before, &[]);
-            for rect in rects {
-                let rows = rows_at_once(rect.width(), program.program.worst()).max(1);
-                let mut y = rect.y0;
-                while y < rect.y1 {
-                    let count = i32::try_from(rows).unwrap_or(i32::MAX).min(rect.y1 - y);
-                    scissor(&mut pass, IRect::new(rect.x0, y, rect.x1, y + count));
-                    pass.draw(0..3, 0..1);
-                    y += count;
-                }
-            }
+            draw_in_pieces(&mut pass, rects, program.program.worst());
         }
         // then back onto what it was made from, into the stack's other texture
         let clip_view = clip.and_then(|id| self.layers.get(&id)).map_or(&self.stroke_view, |c| &c.view);
@@ -491,7 +520,7 @@ impl Canvas {
         let probe = PROBE_SIZE as f32;
         let offset = uniforms.push(&FilterUniform { a, b, size: [w, h, 0.0, 0.0], c: [probe, probe, reach, 0.0] });
         let source = self.filter_source(device, &low.view);
-        let before = self.filter_before(device, Some(upper.id));
+        let before = self.filter_before(device, Some((upper.id, 0)));
         let rows = rows_at_once(self.width, program.program.worst()).max(1);
         {
             let mut pass = render_pass(encoder, "filter merged", out, wgpu::LoadOp::Load);

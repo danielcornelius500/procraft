@@ -3,7 +3,7 @@
 
 use egui::{Color32, Pos2, pos2};
 use procraft_core::{ArrayOf, CanvasSession, tr};
-use procraft_engine::array::{Array, Kind, MOST};
+use procraft_engine::array::{Array, Curve, Kind, MOST, MOST_POINTS};
 use procraft_engine::geom::{Affine, Vec2 as Point};
 
 use crate::icons::{Icon, Part};
@@ -23,7 +23,7 @@ pub const ARRAY_ICON: Icon = line_icon!(
     "bar array",
     "M4 4L9.5 4L9.5 9.5L4 9.5ZM14.5 4L20 4L20 9.5L14.5 9.5ZM4 14.5L9.5 14.5L9.5 20L4 20ZM14.5 14.5L20 14.5L20 20L14.5 20Z"
 );
-pub const KINDS: [(Kind, &str, Icon); 5] = [
+pub const KINDS: [(Kind, &str, Icon); 6] = [
     (
         Kind::Line,
         "Line",
@@ -57,6 +57,14 @@ pub const KINDS: [(Kind, &str, Icon); 5] = [
         ),
     ),
     (
+        Kind::Curve,
+        "Curve",
+        line_icon!(
+            "array curve",
+            "M2.5 15L6.5 15L6.5 19L2.5 19ZM6.6 9L10.6 9L10.6 13L6.6 13ZM12.5 5.5L16.5 5.5L16.5 9.5L12.5 9.5ZM17.5 10.5L21.5 10.5L21.5 14.5L17.5 14.5Z"
+        ),
+    ),
+    (
         Kind::Scatter,
         "Scatter",
         line_icon!(
@@ -73,36 +81,42 @@ pub struct ArrayTool {
     pub array: Array,
     pub own_layers: bool,
     of: Option<ArrayOf>,
+    /// The middle of what is repeated.
+    middle: Point,
+    /// The layer it is an effect of, and which of its effects it is, once it is one: shown there as it
+    /// is set out, the artwork changed only when it is kept.
+    on: Option<(u64, Option<u32>)>,
+    shown: Option<Array>,
+    /// The point of a curve chosen, to be taken off it.
+    pub point: Option<usize>,
     seen: Option<egui::TextureHandle>,
 }
 
 impl Default for ArrayTool {
     fn default() -> ArrayTool {
-        let array = Array {
-            kind: Kind::Line,
-            count: 5,
-            columns: 3,
-            rows: 3,
-            step: Point::new(0.0, 0.0),
-            centre: Point::new(0.0, 0.0),
-            sweep: 1.0,
-            turns: true,
-            turn: 0.0,
-            size: 1.0,
-            fade: 0.0,
-            spread: Point::new(0.0, 0.0),
-            unalike: 0.5,
-            seed: 1,
-        };
-        ArrayTool { array, own_layers: false, of: None, seen: None }
+        ArrayTool {
+            array: Array::plain(),
+            own_layers: false,
+            of: None,
+            middle: Point::new(0.0, 0.0),
+            on: None,
+            shown: None,
+            point: None,
+            seen: None,
+        }
     }
 }
 
 impl ArrayTool {
     /// Takes what the current layer has, on a canvas of `size`; false if that is nothing.
-    pub fn begin(&mut self, ctx: &egui::Context, session: &CanvasSession, size: Point) -> bool {
+    /// An array the layer has already (`effect`, or its topmost) is taken up as it is.
+    pub fn begin(&mut self, ctx: &egui::Context, session: &CanvasSession, size: Point, effect: Option<u32>) -> bool {
         self.of = session.array_of();
+        (self.shown, self.point, self.own_layers) = (None, None, false);
         let Some(of) = &self.of else { return false };
+        self.middle = Point::new((of.rect.x0 + of.rect.x1) as f32 / 2.0, (of.rect.y0 + of.rect.y1) as f32 / 2.0);
+        self.on = session.arrays_current().map(|layer| (layer, None));
+        let had = self.on.and_then(|(layer, _)| session.array_on(layer, effect));
         let (w, h) = (of.rect.width() as usize, of.rect.height() as usize);
         // seen smaller where it is big: the mean of as many pixels a side
         let k = w.max(h).div_ceil(SEEN_SIDE).max(1);
@@ -124,19 +138,34 @@ impl ArrayTool {
         }
         let image = egui::ColorImage::from_rgba_premultiplied([sw, sh], &small);
         self.seen = Some(ctx.load_texture("arrayed", image, egui::TextureOptions::LINEAR));
-        self.lay(size);
+        match had {
+            Some((effect, array, middle)) => {
+                (self.array, self.middle) = (array, middle);
+                self.on = self.on.map(|(layer, _)| (layer, Some(effect)));
+            }
+            None => self.lay(size),
+        }
         true
     }
 
-    pub fn close(&mut self) {
+    /// Lets go of what is set out: a layer it was shown on is as it was.
+    pub fn close(&mut self, session: &CanvasSession) {
+        if let Some((layer, effect)) = self.on.take().filter(|_| self.shown.is_some()) {
+            session.keep_array(layer, effect, None);
+        }
+        self.shown = None;
         self.of = None;
         self.seen = None;
     }
 
     fn middle(&self) -> Point {
-        self.of.as_ref().map_or(Point::new(0.0, 0.0), |of| {
-            Point::new((of.rect.x0 + of.rect.x1) as f32 / 2.0, (of.rect.y0 + of.rect.y1) as f32 / 2.0)
-        })
+        self.middle
+    }
+
+    /// Whether it is an effect of its layer: not where it is of what is selected, or each copy goes on
+    /// a layer of its own.
+    fn is_effect(&self) -> bool {
+        self.on.is_some() && !self.own_layers
     }
 
     /// Sets the copies out about the canvas, as each kind begins.
@@ -162,6 +191,12 @@ impl ArrayTool {
         if a.centre.distance(m) < w.max(h) * 0.6 {
             a.centre = m + Point::new(0.0, h * 1.2);
         }
+        if a.kind == Kind::Curve {
+            // a gentle wave towards the side with the more room
+            let across = Point::new(if size.x - m.x >= m.x { size.x - m.x } else { -m.x }, 0.0) * 0.8;
+            let up = Point::new(0.0, if m.y > size.y / 2.0 { -1.0 } else { 1.0 } * size.y * 0.18);
+            a.curve = Curve::through([across * 0.33 + up, across * 0.66 - up * 0.3, across + up * 0.5]);
+        }
         if a.kind == Kind::Step && a.turn == 0.0 && a.size == 1.0 {
             (a.turn, a.size) = (std::f32::consts::PI / 12.0, 0.9);
         }
@@ -172,6 +207,7 @@ impl ArrayTool {
         self.array.count = match kind {
             Kind::Line => 5,
             Kind::Radial | Kind::Step => 8,
+            Kind::Curve => 10,
             _ => 20,
         };
         self.lay(size);
@@ -183,12 +219,18 @@ impl ArrayTool {
 
     /// Paints it; how many layers it added, or none with no room for them.
     pub fn keep(&mut self, session: &CanvasSession) -> bool {
-        self.of.take().is_none_or(|of| {
-            let copies = self
-                .array
-                .copies(Point::new((of.rect.x0 + of.rect.x1) as f32 / 2.0, (of.rect.y0 + of.rect.y1) as f32 / 2.0));
-            session.draw_array(&of, &copies, self.own_layers).is_some()
-        })
+        let Some(of) = self.of.take() else { return true };
+        if self.is_effect() {
+            let Some((layer, effect)) = self.on.take() else { return true };
+            self.shown = None;
+            return session.keep_array(layer, effect, Some((&self.array, self.middle))).is_some();
+        }
+        if !self.own_layers && session.paints_current() {
+            return session.array_selected(&of, &self.array, self.middle);
+        }
+        let copies = self.array.copies(self.middle);
+        self.close(session);
+        session.draw_array(&of, &copies, self.own_layers).is_some()
     }
 
     /// What its handle moves: where it is now (canvas pixels), and where the line to it begins.
@@ -204,6 +246,7 @@ impl ArrayTool {
             Kind::Radial => (m, a.centre),
             Kind::Step => (m, m + a.step),
             Kind::Scatter => (m, m + a.spread),
+            Kind::Curve => return None,
         })
     }
 
@@ -221,7 +264,58 @@ impl ArrayTool {
             Kind::Radial => a.centre = to,
             Kind::Step => a.step = d,
             Kind::Scatter => a.spread = Point::new(d.x.abs(), d.y.abs()),
+            Kind::Curve => {}
         }
+    }
+
+    /// The points a curve goes through, on the canvas; none for another kind.
+    pub fn points(&self) -> Vec<Point> {
+        let curve = Some(&self.array.curve).filter(|_| self.array.kind == Kind::Curve);
+        curve.map(|c| c.points().iter().map(|p| self.middle + *p).collect()).unwrap_or_default()
+    }
+
+    /// The curve itself, on the canvas, each place on it with the stretch it is of.
+    pub fn line(&self) -> Vec<(Point, usize)> {
+        if self.array.kind != Kind::Curve {
+            return Vec::new();
+        }
+        self.array.curve.lines().into_iter().map(|(p, i)| (self.middle + p, i)).collect()
+    }
+
+    /// Point `i` of a curve brought to `to`.
+    pub fn bring_point(&mut self, i: usize, to: Point) {
+        let mut points = self.points();
+        if let Some(p) = points.get_mut(i) {
+            *p = to;
+            self.set_points(&points);
+        }
+    }
+
+    /// A point more at `to`, as the `i`th; which it is, unless there are as many as a curve has.
+    pub fn add_point(&mut self, i: usize, to: Point) -> Option<usize> {
+        let mut points = self.points();
+        if points.len() >= MOST_POINTS {
+            return None;
+        }
+        let i = i.min(points.len());
+        points.insert(i, to);
+        self.set_points(&points);
+        self.point = Some(i);
+        self.point
+    }
+
+    /// The point chosen (or the last) taken off a curve, which keeps one at least.
+    pub fn remove_point(&mut self) {
+        let mut points = self.points();
+        if points.len() > 1 {
+            points.remove(self.point.take().unwrap_or(usize::MAX).min(points.len() - 1));
+            self.set_points(&points);
+        }
+    }
+
+    fn set_points(&mut self, points: &[Point]) {
+        let m = self.middle;
+        self.array.curve = Curve::through(points.iter().map(|p| *p - m));
     }
 
     /// One more copy, or one fewer: a grid's columns and rows. The handle stays where it is.
@@ -240,7 +334,21 @@ impl ArrayTool {
     }
 
     /// The copies over the canvas, each point of it on the window as `out` says; the first is there.
-    pub fn see(&self, ctx: &egui::Context, out: impl Fn(Point) -> Pos2) {
+    /// An effect's are drawn by the canvas, as they will be.
+    pub fn see(&mut self, ctx: &egui::Context, session: &CanvasSession, out: impl Fn(Point) -> Pos2) {
+        if let Some((layer, effect)) = self.on {
+            if self.is_effect() {
+                if self.shown != Some(self.array) {
+                    session.show_array(layer, effect, &self.array, self.middle);
+                    self.shown = Some(self.array);
+                    ctx.request_repaint();
+                }
+                return;
+            }
+            if self.shown.take().is_some() {
+                session.keep_array(layer, effect, None);
+            }
+        }
         let (Some(of), Some(seen)) = (&self.of, &self.seen) else { return };
         let r = of.rect;
         let mut mesh = egui::Mesh::with_texture(seen.id());
@@ -319,8 +427,10 @@ impl ArrayTool {
     /// Its switches: their names, and whether each is on.
     pub fn switches(&self) -> Vec<(&'static str, bool)> {
         let mut out = vec![(tr("Each on its own layer"), self.own_layers)];
-        if self.array.kind == Kind::Radial {
-            out.push((tr("Turn the copies"), self.array.turns));
+        match self.array.kind {
+            Kind::Radial => out.push((tr("Turn the copies"), self.array.turns)),
+            Kind::Curve => out.push((tr("Follow the curve"), self.array.turns)),
+            _ => {}
         }
         out
     }
@@ -336,7 +446,11 @@ mod tests {
 
     fn tool(kind: Kind) -> ArrayTool {
         let rect = procraft_engine::geom::IRect::new(10, 10, 30, 30);
-        let mut t = ArrayTool { of: Some(ArrayOf { rect, pixels: vec![[255; 4]; 400] }), ..ArrayTool::default() };
+        let mut t = ArrayTool {
+            of: Some(ArrayOf { rect, pixels: vec![[255; 4]; 400] }),
+            middle: Point::new(20.0, 20.0),
+            ..ArrayTool::default()
+        };
         t.choose(kind, Point::new(400.0, 300.0));
         t
     }
@@ -358,8 +472,25 @@ mod tests {
     }
 
     #[test]
+    fn a_curve_s_points_are_added_brought_and_taken_off() {
+        let mut t = tool(Kind::Curve);
+        assert_eq!((t.points().len(), t.handle()), (3, None));
+        let to = Point::new(150.0, 250.0);
+        assert_eq!(t.add_point(1, to), Some(1));
+        assert!(t.points()[1].distance(to) < 0.01 && t.line().iter().any(|(p, _)| p.distance(to) < 0.01));
+        t.bring_point(1, Point::new(160.0, 240.0));
+        assert!(t.points()[1].distance(Point::new(160.0, 240.0)) < 0.01);
+        t.remove_point();
+        assert_eq!(t.points().len(), 3);
+        (0..9).for_each(|_| t.remove_point());
+        assert_eq!(t.points().len(), 1);
+        while t.add_point(99, to).is_some() {}
+        assert_eq!(t.points().len(), MOST_POINTS);
+    }
+
+    #[test]
     fn it_begins_on_the_canvas() {
-        for kind in [Kind::Line, Kind::Grid] {
+        for kind in [Kind::Line, Kind::Grid, Kind::Curve] {
             for (m, _) in tool(kind).copies() {
                 let p = m.apply(Point::new(20.0, 20.0));
                 assert!((0.0..400.0).contains(&p.x) && (0.0..300.0).contains(&p.y), "{kind:?} {p:?}");

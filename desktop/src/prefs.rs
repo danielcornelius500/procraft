@@ -99,6 +99,11 @@ pub struct Prefs {
     pub keep_history: bool,
     /// How many artworks the gallery shows side by side; 0 as many as suit the window.
     pub gallery_columns: u32,
+    /// The artworks kept as pictures other apps show: each one's folder, and its picture's file.
+    pub live_links: Vec<(String, String)>,
+    /// Artworks saved in a folder of the person's too, and which.
+    pub save_folder_on: bool,
+    pub save_folder: Option<String>,
     pub speed_distance: f32,
     pub colour_names: bool,
     /// A floating bar of undo, redo, zoom, move and fit for one finger; a tap landing where the
@@ -162,6 +167,9 @@ impl Default for Prefs {
             keep_off_canvas: false,
             keep_history: true,
             gallery_columns: 0,
+            live_links: Vec::new(),
+            save_folder_on: false,
+            save_folder: None,
             speed_distance: 1.0,
             colour_names: false,
             touch_companion: false,
@@ -336,6 +344,11 @@ impl Prefs {
                 "no_time_lapse" => p.no_time_lapse = on,
                 "simplified_undos" => p.simplified_undos = on,
                 "keep_history" => p.keep_history = on,
+                "save_folder_on" => p.save_folder_on = on,
+                "save_folder" => p.save_folder = Some(value.to_owned()).filter(|v| !v.is_empty()),
+                "live_link" => {
+                    p.live_links.extend(value.split_once('\t').map(|(a, b)| (a.to_owned(), b.to_owned())));
+                }
                 "gallery_columns" => p.gallery_columns = value.parse().unwrap_or(0),
                 "keep_off_canvas" => p.keep_off_canvas = on,
                 "speed_distance" => p.speed_distance = number.map_or(1.0, |v| v.clamp(0.25, 1.0)),
@@ -424,6 +437,8 @@ impl Prefs {
             format!("simplified_undos {}", self.simplified_undos),
             format!("keep_history {}", self.keep_history),
             format!("gallery_columns {}", self.gallery_columns),
+            format!("save_folder_on {}", self.save_folder_on),
+            format!("save_folder {}", self.save_folder.as_deref().unwrap_or_default()),
             format!("keep_off_canvas {}", self.keep_off_canvas),
             format!("speed_distance {}", self.speed_distance),
             format!("color_names {}", self.colour_names),
@@ -441,7 +456,8 @@ impl Prefs {
         ];
         let own = self.own_smoothing.iter().flatten().zip(OWN_SMOOTHING);
         let smoothing = self.smoothing.lines("").into_iter().chain(own.flat_map(|(s, tool)| s.lines(tool)));
-        lines.into_iter().chain(smoothing).collect()
+        let links = self.live_links.iter().map(|(artwork, path)| format!("live_link {artwork}\t{path}"));
+        lines.into_iter().chain(smoothing).chain(links).collect()
     }
 
     /// Reads a kept line of [`Smoothing::lines`], any tool's: whether it was one.

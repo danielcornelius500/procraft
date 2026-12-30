@@ -555,8 +555,9 @@ impl Transform {
                         format!("{}", g.distance.round() as i32)
                     };
                     let row = Rect::from_min_size(sliders.min, vec2(sliders.width(), 59.0));
-                    if let Some(v) = menu_slider(ui, row, tr("Distance"), distance, &shown) {
-                        g.distance = (lo + v * (hi - lo)).round();
+                    let slid = menu_slider_typed(ui, row, tr("Distance"), distance, &shown);
+                    if let Some(v) = slid.typed.or(slid.at.map(|k| lo + k * (hi - lo))) {
+                        g.distance = v.clamp(lo, hi).round();
                     }
                     ui.painter().rect_filled(
                         Rect::from_min_size(pos2(sliders.left(), row.bottom()), vec2(sliders.width(), 1.0)),
@@ -570,8 +571,9 @@ impl Transform {
                     };
                     let row =
                         Rect::from_min_size(pos2(sliders.left(), row.bottom() + 1.0), vec2(sliders.width(), 59.0));
-                    if let Some(v) = menu_slider(ui, row, tr("Velocity"), g.velocity / SNAP_VELOCITY_MAX, &shown) {
-                        g.velocity = (v * SNAP_VELOCITY_MAX).round();
+                    let slid = menu_slider_typed(ui, row, tr("Velocity"), g.velocity / SNAP_VELOCITY_MAX, &shown);
+                    if let Some(v) = slid.typed.or(slid.at.map(|k| k * SNAP_VELOCITY_MAX)) {
+                        g.velocity = v.clamp(0.0, SNAP_VELOCITY_MAX).round();
                     }
                     if g != self.guides {
                         self.guides = g;
@@ -970,10 +972,25 @@ pub(crate) fn menu_slider(ui: &Ui, row: Rect, label: &str, value: f32, shown: &s
 }
 
 /// [`menu_slider`], and whether the pointer let go of it this frame (a drag's or a tap's end).
+/// A number typed over what it reads is a share of a hundred.
 pub(crate) fn menu_slider_let_go(ui: &Ui, row: Rect, label: &str, value: f32, shown: &str) -> (Option<f32>, bool) {
+    let slid = menu_slider_typed(ui, row, label, value, shown);
+    (slid.at.or(slid.typed.map(|n| (n / 100.0).clamp(0.0, 1.0))), slid.let_go)
+}
+
+/// What was done with a slider this frame: where along it (0..1) it was put, a number typed in place
+/// of what it reads, and whether it was let go of (a drag's or a tap's end, or a number typed).
+pub(crate) struct Slid {
+    pub at: Option<f32>,
+    pub typed: Option<f32>,
+    pub let_go: bool,
+}
+
+/// [`menu_slider_let_go`], a number typed as it is.
+pub(crate) fn menu_slider_typed(ui: &Ui, row: Rect, label: &str, value: f32, shown: &str) -> Slid {
     let ink = argb(MENU_TEXT);
-    let value_at = pos2(row.right() - 13.0, row.top() + 9.0);
-    let drawn = text(ui.painter(), value_at, Align2::RIGHT_TOP, shown, 16.0, Weight::Regular, ink);
+    let value_at = pos2(row.right() - 13.0, row.top() + 19.0);
+    let (drawn, typed) = crate::type_number::reading(ui, ("menu slider", label), value_at, shown, 16.0, ink);
     let at = pos2(row.left() + 14.0, row.top() + 9.0);
     let room = drawn.left() - 12.0 - at.x;
     crate::look::text_in(ui.painter(), at, Align2::LEFT_TOP, label, 16.0, Weight::Regular, ink, room);
@@ -988,9 +1005,9 @@ pub(crate) fn menu_slider_let_go(ui: &Ui, row: Rect, label: &str, value: f32, sh
     ui.painter().rect_filled(knob, 5.5, Color32::WHITE);
     let response =
         ui.interact(bar.expand2(vec2(0.0, 6.0)), ui.scope_id().with(("menu slider", label)), Sense::click_and_drag());
-    let let_go = response.drag_stopped() || response.clicked();
-    let value = response.interact_pointer_pos().map(|p| ((p.x - start) / (end - start)).clamp(0.0, 1.0));
-    (value, let_go)
+    let let_go = response.drag_stopped() || response.clicked() || typed.is_some();
+    let at = response.interact_pointer_pos().map(|p| ((p.x - start) / (end - start)).clamp(0.0, 1.0));
+    Slid { at, typed, let_go }
 }
 
 fn interpolation_name(i: Interpolation, short: bool) -> &'static str {

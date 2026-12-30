@@ -235,6 +235,11 @@ pub struct Interface {
     /// The reference window.
     reference: crate::reference::Reference,
     compare: crate::compare::Compare,
+    symmetry: crate::symmetry::Symmetry,
+    /// The artwork as a file in the folder chosen for them.
+    save_folder: crate::save_folder::SaveFolder,
+    /// The picture of the artwork another app shows, kept as it is painted.
+    live: crate::live_link::LiveLink,
     /// What Paste is bringing in is clipped to the layer under it.
     paste_clips: bool,
     /// The Reference windows opened besides the artwork's own, while a plugin lets more be open.
@@ -399,6 +404,9 @@ impl Interface {
             canvas_info: None,
             reference: crate::reference::Reference::default(),
             compare: crate::compare::Compare::default(),
+            symmetry: crate::symmetry::Symmetry::default(),
+            save_folder: crate::save_folder::SaveFolder::default(),
+            live: crate::live_link::LiveLink::default(),
             paste_clips: false,
             more_references: Vec::new(),
             crop: crate::crop::Crop::default(),
@@ -509,6 +517,12 @@ impl Interface {
             (1..session.reference_window_count()).map(|i| crate::reference::Reference::at(session, i)).collect();
         self.model = session.model_info().is_some();
         self.compare.begin(session, self.model);
+        self.symmetry.open = false;
+        let folder = self.prefs.save_folder_on.then(|| self.prefs.save_folder.clone()).flatten();
+        let folder = folder.map(std::path::PathBuf::from);
+        self.save_folder = crate::save_folder::SaveFolder::open(folder, self.artwork_dir.clone(), session.edits());
+        let linked = self.artwork_dir.as_ref().and_then(|d| self.prefs.live_links.iter().find(|(a, _)| a == d));
+        self.live = crate::live_link::LiveLink::on(linked.map(|(_, path)| path.into()));
         self.lighting.forget();
         // brush files given while no canvas was open
         self.library.add_brushes(session, crate::files::take_pending_brushes(), true, &mut self.export_card);
@@ -537,7 +551,7 @@ impl Interface {
     /// The artwork is put away (to the gallery, for another, or with the window): brushes coming
     /// in from files are waited for, Recolor ends keeping what it filled, Layer Opacity ends, and
     /// the selection tool closes (Color Fill filling what is selected).
-    pub fn closing(&mut self, session: &CanvasSession) {
+    pub fn closing(&mut self, session: &Arc<CanvasSession>) {
         // what is open over the whole canvas ends with its artwork (another file, read meanwhile, comes in
         // whatever is open): the brush studio and the guide's editor keep what was done, a crop is let
         // go. They stood over the next artwork, where the guide's changed that one's guide, Cancel too late
@@ -547,8 +561,10 @@ impl Interface {
         if self.guide_editor.open {
             self.guide_editor.end(session, true);
         }
-        self.draw_tool.close();
+        self.draw_tool.close(session);
         self.crop.let_go(session);
+        self.live.leave(session);
+        self.save_folder.leave(session);
         // a plugin's panel goes with the artwork it was open over
         self.prefs.plugins.close_panel();
         self.plugin_panel_held = None;
@@ -823,6 +839,7 @@ impl Interface {
             transform: self.transform.on,
             drawing: !self.model,
             tile: session.seamless(),
+            symmetry: crate::symmetry::on(session),
             // while the selection tool is open, or while something is selected
             selection: self.selection.on || session.has_selection(),
             adjustments: self.open == Some(Popover::Adjustments)
@@ -931,6 +948,9 @@ impl Interface {
             if let Some(crate::draw_tool::Ended::NoRoom) = ended {
                 crate::files::no_room(session);
             }
+            if let Some(crate::draw_tool::Ended::Transform) = ended {
+                self.toggle_transform(session);
+            }
             self.overlays.show(ui, &mut self.look, colour, false);
             session.set_backdrops(Vec::new());
             self.popover_open = true;
@@ -1034,6 +1054,10 @@ impl Interface {
             Some(BarButton::Transform) => self.toggle_transform(session),
             Some(BarButton::Array) => self.begin_drawing(&ctx, session, crate::draw_tool::Tool::Array),
             Some(BarButton::Tile) => self.toggle_tile(session),
+            Some(BarButton::Symmetry) => {
+                self.open = None;
+                self.symmetry.tapped(session);
+            }
             Some(BarButton::Shapes) => self.begin_drawing(&ctx, session, crate::draw_tool::Tool::Shapes),
             Some(BarButton::Gradient) => self.begin_drawing(&ctx, session, crate::draw_tool::Tool::Gradient),
             Some(BarButton::Text) => {
@@ -1138,6 +1162,12 @@ impl Interface {
         self.selection_pointer(&ctx, session, input);
         self.turn_pointer(&ctx, session, input);
         self.compare.show(&ctx, session, self.canvas_rect);
+        if self.save_folder.follow(&ctx, session).is_some() {
+            self.overlays.notice(tr("The artwork couldn\u{2019}t be saved to your folder"), true);
+        }
+        if let crate::live_link::Followed::Failed(_) = self.live.follow(&ctx, session) {
+            self.overlays.notice(tr("The live link\u{2019}s picture couldn\u{2019}t be written"), true);
+        }
         if let Some(kind) = self.overlays.show(ui, &mut self.look, colour, true) {
             self.overlays.shape = session.quickshape_choose(kind).or(self.overlays.shape.take());
         }
@@ -1171,6 +1201,14 @@ impl Interface {
         }
         if let Some(open) = self.open {
             self.popover(&ctx, session, open, anchor(open), &mut backdrops);
+        }
+        match bar.rect(BarButton::Symmetry) {
+            Some(button) => {
+                if self.symmetry.show(&ctx, &mut self.look, session, button) {
+                    self.guide_editor.begin(session);
+                }
+            }
+            None => self.symmetry.open = false,
         }
         // its rows not showing, held layers find none to drop on
         let layers_floating = self.floating.shown(procraft_core::FloatingPanel::Layers).is_some();
@@ -1442,8 +1480,9 @@ impl Interface {
             let icon = if input.zooming_view() { egui::CursorIcon::ZoomIn } else { egui::CursorIcon::Grab };
             ctx.set_cursor_icon(icon);
         }
-        self.popover_open = self.open.is_some() || self.settings || self.text.editing();
-        self.panel_lets_through = self.open.is_some_and(|p| !self.modal(p)) && !self.settings && !self.text.editing();
+        self.popover_open = self.open.is_some() || self.symmetry.open || self.settings || self.text.editing();
+        let lets_through = self.open.map_or(self.symmetry.open, |p| !self.modal(p));
+        self.panel_lets_through = lets_through && !self.settings && !self.text.editing();
     }
 
     /// The touch companion, with its switch on in Advanced settings.
@@ -1627,6 +1666,17 @@ impl Interface {
     /// Opens shapes or gradients (what else is open ends first): a gradient asks for a layer that
     /// takes changes, a shape makes its own.
     fn begin_drawing(&mut self, ctx: &egui::Context, session: &CanvasSession, tool: crate::draw_tool::Tool) {
+        self.begin_drawing_on(ctx, session, tool, None);
+    }
+
+    /// [`Self::begin_drawing`], an array taking up `effect` of the layer's.
+    fn begin_drawing_on(
+        &mut self,
+        ctx: &egui::Context,
+        session: &CanvasSession,
+        tool: crate::draw_tool::Tool,
+        effect: Option<u32>,
+    ) {
         if tool != crate::draw_tool::Tool::Shapes && !self.takes_changes(session) {
             return;
         }
@@ -1635,9 +1685,58 @@ impl Interface {
         session.set_pick_next(false);
         let info = session.info();
         let rgb = to_hex(self.colours.rgb());
-        if !self.draw_tool.begin(ctx, session, tool, rgb, (info.width, info.height)) {
+        if !self.draw_tool.begin(ctx, session, tool, rgb, (info.width, info.height), effect) {
             self.overlays.notice(tr("There is nothing on this layer to repeat"), true);
         }
+    }
+
+    /// Artworks saved in a folder too, or no longer; the folder asked for the first time, or to `pick`
+    /// another.
+    fn choose_save_folder(&mut self, session: &CanvasSession, pick: bool) {
+        let on = pick || !self.prefs.save_folder_on;
+        if on && (pick || self.prefs.save_folder.is_none()) {
+            let mut dialog = crate::files::dialog().set_title(tr("Save Folder"));
+            if let Some(now) = &self.prefs.save_folder {
+                dialog = dialog.set_directory(now);
+            }
+            let Some(folder) = dialog.pick_folder() else { return };
+            self.prefs.save_folder = Some(folder.to_string_lossy().into_owned());
+        }
+        self.prefs.save_folder_on = on;
+        self.prefs.keep();
+        let folder = on.then(|| self.prefs.save_folder.clone()).flatten().map(std::path::PathBuf::from);
+        self.save_folder = crate::save_folder::SaveFolder::open(folder, self.artwork_dir.clone(), session.edits());
+    }
+
+    /// The artwork kept as a picture another app shows, at a file picked now (a folder, for a model's
+    /// textures); or no longer, the picture left as it is.
+    fn toggle_live_link(&mut self, session: &CanvasSession) {
+        let artwork = self.artwork_dir.clone();
+        let path = if self.live.path().is_some() {
+            self.overlays.notice(tr("Live link off"), false);
+            None
+        } else {
+            let dialog = crate::files::dialog().set_title(tr("Live Link"));
+            let picked = if self.model {
+                dialog.pick_folder()
+            } else {
+                let name = procraft_core::export_file_name(session.name(), false);
+                dialog.set_file_name(format!("{name}.png")).add_filter(tr("PNG"), &["png"]).save_file()
+            };
+            let Some(mut path) = picked else { return };
+            if !self.model && path.extension().is_none() {
+                path.set_extension("png");
+            }
+            self.overlays.notice(tr("Live link on"), false);
+            Some(path)
+        };
+        if let Some(artwork) = artwork {
+            self.prefs.live_links.retain(|(a, _)| *a != artwork);
+            let kept = path.as_ref().map(|p| (artwork, p.to_string_lossy().into_owned()));
+            self.prefs.live_links.extend(kept);
+            self.prefs.keep();
+        }
+        self.live = crate::live_link::LiveLink::on(path);
     }
 
     /// The canvas painted as a seamless tile, or no longer.
@@ -3666,6 +3765,9 @@ impl Interface {
         if std::mem::take(&mut self.layers.layer_opacity) {
             self.start_layer_opacity(session);
         }
+        if let Some(effect) = self.layers.set_out_array.take() {
+            self.begin_drawing_on(ctx, session, crate::draw_tool::Tool::Array, Some(effect));
+        }
         if std::mem::take(&mut self.layers.filter_list) {
             self.filter_list = Some(crate::filter_list::FilterList::new(self.layers.layer_filters.clone()));
         }
@@ -3856,6 +3958,7 @@ impl Interface {
             reference: self.reference.on,
             comparing: self.compare.on,
             tile: session.seamless(),
+            live_link: self.live.path().is_some(),
             guide: session.guide().on,
             side_bar: self.side_bar_shown,
             model: self.model,
@@ -3953,6 +4056,8 @@ impl Interface {
             Some(Act::AddText) => self.add_text(ctx, session),
             Some(Act::Draw(tool)) => self.begin_drawing(ctx, session, tool),
             Some(Act::Tile) => self.toggle_tile(session),
+            Some(Act::SaveFolder { pick }) => self.choose_save_folder(session, pick),
+            Some(Act::LiveLink) => self.toggle_live_link(session),
             Some(act @ (Act::InsertFile | Act::InsertPhoto | Act::InsertPrivateFile | Act::InsertPrivatePhoto)) => {
                 self.open = None;
                 let photo = matches!(act, Act::InsertPhoto | Act::InsertPrivatePhoto);
@@ -6226,17 +6331,77 @@ mod tests {
         let done = pos2(1000.0 - 42.0, 42.0);
         w.pen_tap(done);
         assert!(!w.ui.draw_tool.open && layers(&w) == start + 2);
+        let one = w.painted();
+        let arrayed = |w: &Window| w.session.arrays_current().and_then(|l| w.session.array_on(l, None));
         begin(&mut w, Tool::Array);
         w.pen_stroke(pos2(500.0, 400.0), pos2(420.0, 420.0), 8);
         assert!(w.ui.draw_tool.idle());
         w.pen_tap(done);
         assert!(!w.ui.draw_tool.open);
-        let one = w.painted();
+        // its layer's own pixels as they were, and set out again from where it was left
+        assert_eq!(w.painted(), one);
+        let was = arrayed(&w).expect("an effect of its layer");
+        begin(&mut w, Tool::Array);
+        w.pen_stroke(pos2(500.0, 500.0), pos2(420.0, 480.0), 8);
+        w.pen_tap(done);
+        let now = arrayed(&w).expect("still there");
+        assert_eq!((now.0, w.session.layer_effects().len()), (was.0, 1), "the same one");
+        assert_ne!(now.1, was.1);
         begin(&mut w, Tool::Gradient);
         w.pen_stroke(pos2(300.0, 200.0), pos2(600.0, 400.0), 8);
         assert!(w.ui.draw_tool.idle() && w.ui.draw_tool.pending());
         w.pen_tap(done);
         assert!(w.painted() > one * 4, "the whole layer filled");
+    }
+
+    /// A layer's effects with a pen, which has no place on the window once it lifts: one added from
+    /// the list, its slider dragged as one step, and one dragged over the other by its grip.
+    #[test]
+    fn a_pen_adds_sets_and_moves_a_layer_s_effects() {
+        let Some(mut w) = Window::open_canvas(vec2(1000.0, 900.0), (1000, 750), Default::default()) else { return };
+        w.pen_stroke(pos2(300.0, 300.0), pos2(420.0, 320.0), 8);
+        w.ui.open = Some(Popover::Layers);
+        let id = w.session.layers().iter().find(|l| l.current).unwrap().id;
+        w.frame();
+        w.ui.layers.open_options(id);
+        let settle = |w: &mut Window| (0..4).for_each(|_| w.frame());
+        settle(&mut w);
+        let effects = w.text_at("Effects").expect("its options offer Effects");
+        w.pen_tap(effects);
+        settle(&mut w);
+        let outline = w.text_at("Outline").expect("the list of effects");
+        w.pen_tap(outline);
+        settle(&mut w);
+        let own = |w: &Window| w.session.layer_effects().get(&id).cloned().unwrap_or_default();
+        let width = |w: &Window| {
+            own(w).iter().find(|e| e.kind == "effect.outline").and_then(|e| {
+                e.controls.iter().find_map(|c| match c {
+                    procraft_core::layer_effects::EffectControl::Slider { key: "size", value, .. } => Some(*value),
+                    _ => None,
+                })
+            })
+        };
+        let before = width(&w).expect("an outline, its settings listed");
+        // its width dragged up
+        let label = w.text_at("Width").expect("its settings open");
+        w.pen_stroke(label + vec2(40.0, 27.0), label + vec2(150.0, 27.0), 6);
+        settle(&mut w);
+        let after = width(&w).unwrap();
+        assert!(after > before + 5.0, "{before} to {after}");
+        w.session.undo();
+        assert_eq!(width(&w), Some(before), "one step");
+        w.session.redo();
+        let line = own(&w)[0].id;
+        let blur = w.session.add_layer_effect(id, "effect.blur", 0).unwrap();
+        settle(&mut w);
+        let order = |w: &Window| own(w).iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(order(&w), [blur, line]);
+        let (from, to) = (w.ui.layers.effects.grips[&line].center(), w.ui.layers.effects.grips[&blur].center());
+        w.pen_stroke(from, to - vec2(0.0, 12.0), 8);
+        settle(&mut w);
+        assert_eq!(order(&w), [line, blur], "dragged over it");
+        w.pen_stroke(pos2(300.0, 500.0), pos2(420.0, 520.0), 8);
+        assert_eq!(order(&w), [line, blur], "and let go of");
     }
 
     /// Collapse to edge: the side bar's collapse button slides it into its side (0.2 seconds), giving

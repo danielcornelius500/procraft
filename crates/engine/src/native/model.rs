@@ -408,6 +408,7 @@ fn plain(id: LayerId, kind: LayerKind, parent: Option<LayerId>) -> Layer {
         filter: None,
         marks: Default::default(),
         link: None,
+        effects: Vec::new(),
         outside: None,
     }
 }

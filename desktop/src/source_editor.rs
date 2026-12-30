@@ -345,18 +345,31 @@ impl SourceEditor {
         };
         let mut changed = false;
         let sliders = [
-            (cell(0, first, 55.0), tr("Grain scale"), one(1.0 + self.scale * 3.0), &mut self.scale),
+            (cell(0, first, 55.0), tr("Grain scale"), one(1.0 + self.scale * 3.0), (1.0, 4.0), &mut self.scale),
             (
                 cell(1, first, 55.0),
                 tr("Rotate"),
                 format!("{}°", (self.rotate * 360.0).round() as i32),
+                (0.0, 360.0),
                 &mut self.rotate,
             ),
-            (cell(0, second, 55.0), tr("Border overlap"), named(self.overlap, "None", "Maximal"), &mut self.overlap),
-            (cell(1, second, 55.0), tr("Mask hardness"), named(self.hardness, "Soft", "Hard"), &mut self.hardness),
+            (
+                cell(0, second, 55.0),
+                tr("Border overlap"),
+                named(self.overlap, "None", "Maximal"),
+                (0.0, 100.0),
+                &mut self.overlap,
+            ),
+            (
+                cell(1, second, 55.0),
+                tr("Mask hardness"),
+                named(self.hardness, "Soft", "Hard"),
+                (0.0, 100.0),
+                &mut self.hardness,
+            ),
         ];
-        for (rect, label, value, at) in sliders {
-            if let Some(v) = repeat_slider(ui, rect, label, &value, *at) {
+        for (rect, label, value, ends, at) in sliders {
+            if let Some(v) = repeat_slider(ui, rect, label, &value, *at, ends) {
                 changed |= *at != v;
                 *at = v;
             }
@@ -572,18 +585,14 @@ fn picture(ctx: &egui::Context, pixels: &[u8], shape: bool, repeat: bool) -> Opt
 
 /// A slider of Auto repeat's (301 × 55): its name and value over a thin track with a white knob,
 /// which follows the pointer. Returns the value set, while held.
-fn repeat_slider(ui: &Ui, cell: Rect, label: &str, value: &str, at: f32) -> Option<f32> {
+fn repeat_slider(ui: &Ui, cell: Rect, label: &str, value: &str, at: f32, ends: (f32, f32)) -> Option<f32> {
     let ink = argb(REPEAT_LABEL);
     let name = text(ui.painter(), cell.min + vec2(16.0, 6.0), Align2::LEFT_TOP, label, 15.0, Weight::Regular, ink);
-    text(
-        ui.painter(),
-        pos2(cell.right() - 16.0, cell.top() + 6.0),
-        Align2::RIGHT_TOP,
-        value,
-        15.0,
-        Weight::Regular,
-        ink,
-    );
+    let value_at = pos2(cell.right() - 16.0, name.center().y);
+    let (_, typed) = crate::type_number::reading(ui, ("repeat slider", label), value_at, value, 15.0, ink);
+    if let Some(n) = typed {
+        return Some(crate::type_number::between(n, ends));
+    }
     let bar = Rect::from_min_max(
         pos2(cell.left() + 16.0, name.bottom() + 6.0),
         pos2(cell.right() - 16.0, name.bottom() + 26.0),

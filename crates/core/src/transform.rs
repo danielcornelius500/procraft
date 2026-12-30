@@ -1,7 +1,8 @@
 //! Transform: the current layer's content moved, scaled, rotated or distorted as a whole through
 //! the box around it, shown live and kept as one undo step.
 
-use procraft_engine::document::{Document, Layer, LayerId, LayerKind};
+use procraft_engine::array::Array;
+use procraft_engine::document::{Document, Layer, LayerEffect, LayerId, LayerKind};
 use procraft_engine::geom::{Affine, Homography, IRect, Vec2};
 use procraft_engine::transform::{Guides, Handle, Transform, TransformMode, convex_hull};
 use procraft_engine::warp;
@@ -483,6 +484,23 @@ impl State {
                 text_before = Some(before);
             }
         }
+        // (an array goes on about what it repeats, where that is now)
+        let arrays = std::mem::take(&mut self.transform_arrays);
+        if commit && let Some(t) = &self.transform {
+            let carried: Vec<_> = arrays.iter().filter_map(|&id| Some((id, self.arrays_carried(id, t)?))).collect();
+            let before = self.doc.clone();
+            for (id, effects) in carried {
+                self.doc.set_effects(id, effects);
+            }
+            if self.doc != before {
+                text_before.get_or_insert(before);
+            }
+        }
+        if !arrays.is_empty()
+            && let Some(canvas) = self.canvas.as_mut()
+        {
+            canvas.show_own_effects();
+        }
         if let Some(t) = self.transform.take()
             && let Some(canvas) = self.canvas.as_mut()
         {
@@ -583,6 +601,38 @@ impl State {
         } else if let Some(to_source) = Homography::quad_to_quad(t.placed(), t.source()) {
             // each layer pixel looks up where it came from: a move lands on whole pixels
             canvas.set_transform(to_source.to_f32(), self.interpolation.into());
+        }
+        self.show_arrays_carried();
+    }
+
+    /// The effects of layer `id`, its arrays about what they repeat where transform `t` has it.
+    fn arrays_carried(&self, id: LayerId, t: &Transform) -> Option<Vec<LayerEffect>> {
+        let mut effects = self.doc.layer(id)?.effects.clone();
+        let bend = if t.warp().is_some() { bend_of(t) } else { None };
+        let flat = Homography::quad_to_quad(t.source(), t.placed());
+        for e in &mut effects {
+            let Some((array, middle)) = Array::kept(&e.filter) else { continue };
+            let to = match &bend {
+                Some((forward, _)) => forward(middle),
+                None => flat.as_ref().and_then(|h| h.apply(middle)),
+            };
+            if let Some(to) = to.filter(|p| p.x.is_finite() && p.y.is_finite()) {
+                array.keep(to, &mut e.filter);
+            }
+        }
+        Some(effects)
+    }
+
+    /// The layers an open transform moves shown with their arrays about where it has them.
+    fn show_arrays_carried(&mut self) {
+        if self.transform_arrays.is_empty() {
+            return;
+        }
+        let Some(t) = &self.transform else { return };
+        let carried: Vec<(LayerId, Vec<LayerEffect>)> =
+            self.transform_arrays.iter().filter_map(|&id| Some((id, self.arrays_carried(id, t)?))).collect();
+        if let Some(canvas) = self.canvas.as_mut() {
+            carried.into_iter().for_each(|(id, effects)| canvas.show_effects(id, Some(effects)));
         }
     }
 
@@ -825,6 +875,11 @@ impl CanvasSession {
         canvas.begin_transform_layers(&moved);
         let mut t = Transform::new(whole.x0 as f32, whole.y0 as f32, whole.width() as f32, whole.height() as f32, hull);
         st.transform_visible = painted;
+        let arrayed = |id: &LayerId| {
+            st.doc.layer(*id).is_some_and(|l| l.effects.iter().any(|e| Array::kept(&e.filter).is_some()))
+        };
+        st.transform_arrays =
+            if st.selection.is_none() { moved.iter().copied().filter(arrayed).collect() } else { Vec::new() };
         t.set_snap_targets(&bounds);
         t.set_pinned(st.transform_pinned);
         st.transform = Some(t);

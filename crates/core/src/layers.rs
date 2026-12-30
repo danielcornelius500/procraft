@@ -1116,6 +1116,8 @@ impl CanvasSession {
         if [id, upper, lower].iter().any(|l| st.doc.layer(*l).is_none() || st.doc.is_locked(*l)) {
             return false;
         }
+        // (their effects made part of them first, as part of this step)
+        let baked = st.bake_before_merge(&[upper, lower]);
         let before = st.doc.clone();
         // a layer changes the one below only where it is painted: only that much is kept for undo
         // (none at all for an empty one), not a copy of the whole of it; a filter layer, painted
@@ -1129,6 +1131,9 @@ impl CanvasSession {
             let drop_lower = st.doc.layer(lower).is_some_and(|l| !l.visible);
             canvas.name_next_step(crate::message!("merge down"));
             canvas.merge_down_with_masks(upper, lower, masks, drop_lower, before, within);
+            if baked {
+                canvas.collapse_steps();
+            }
         }
         let had = st.doc.layers().len();
         st.doc.finish_merge_down(id);
@@ -1290,23 +1295,6 @@ impl CanvasSession {
     pub fn rename_layer(&self, id: u64, name: String) -> bool {
         self.change(crate::message!("rename layer"), |d| {
             changed(d, id, |l| l.name != name.trim()).then(|| d.rename(LayerId(id), &name)).filter(|ok| *ok).map(|_| ())
-        })
-        .is_some()
-    }
-
-    /// Names the current and picked layers after `name`, numbered ([`numbered_names`]) from the top
-    /// one down, or from the bottom up: one undo step.
-    pub fn rename_chosen(&self, name: String, from_top: bool) -> bool {
-        self.change(crate::message!("rename layers"), |d| {
-            let mut ids = d.chosen().to_vec();
-            if from_top {
-                ids.reverse();
-            }
-            let mut any = false;
-            for (id, name) in ids.iter().zip(numbered_names(&name, ids.len() as u32)) {
-                any |= d.layer(*id).is_some_and(|l| l.name != name) && d.rename(*id, &name);
-            }
-            any.then_some(())
         })
         .is_some()
     }
@@ -1651,7 +1639,16 @@ impl CanvasSession {
         } else {
             base
         };
-        let flattened = lower != base;
+        let mut flattened = lower != base;
+        if !flattened {
+            // (their effects made part of them first, as part of this step)
+            let whole: Vec<LayerId> = std::iter::once(lower).chain(uppers.iter().copied()).collect();
+            flattened = st.bake_before_merge(&whole);
+        } else {
+            for &upper in &uppers {
+                st.bake_effects(upper);
+            }
+        }
         // the merge draws into the flattened layer, as the document now has it
         let before = if flattened { st.doc.clone() } else { before };
         // the layer below changes only where they (a group's layers within it) are painted: only

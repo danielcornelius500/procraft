@@ -537,8 +537,11 @@ impl AnimatedExport {
         let label_at = pos2(panel.left() + FPS_LABEL_X, top + FPS_LABEL_Y);
         text(ui.painter(), label_at, Align2::LEFT_TOP, tr("Frames per second"), 17.0, Weight::Regular, argb(ROW_INK));
         let value = procraft_core::export_fps_label(self.fps());
-        let value_at = pos2(panel.right() - FPS_VALUE_RIGHT, top + FPS_LABEL_Y);
-        text(ui.painter(), value_at, Align2::RIGHT_TOP, &value, 17.0, Weight::Regular, argb(ROW_INK));
+        let value_at = pos2(panel.right() - FPS_VALUE_RIGHT, top + FPS_LABEL_Y + 10.0);
+        let (_, typed) = crate::type_number::reading(ui, "fps", value_at, &value, 17.0, argb(ROW_INK));
+        if let Some(n) = typed {
+            self.fps_at = Some(procraft_core::export_fps_fraction(n));
+        }
         // the track 3 tall, its middle at y 160.5; the knob's middle from 22.5 in to 23 in
         let cy = top + FPS_TRACK_Y;
         let (x0, x1) = (panel.left() + 22.5, panel.right() - 23.0);
