@@ -6548,6 +6548,80 @@ mod tests {
         assert_eq!(gradient(&w).map(|g| g.1), Some(now.1));
     }
 
+    /// A pen drawn down over visibility boxes sets all of them as it set the first, and one gone back over
+    /// is as it was: layers' boxes and the background's, or a layer's effects'; one undo step.
+    #[test]
+    fn a_pen_drawn_over_visibility_boxes_sets_them_all() {
+        let Some(mut w) = Window::open_canvas(vec2(1000.0, 900.0), (1000, 750), Default::default()) else { return };
+        let ids: Vec<u64> = (0..3).map(|_| w.session.add_layer()).collect();
+        w.ui.open = Some(Popover::Layers);
+        let settle = |w: &mut Window| (0..4).for_each(|_| w.frame());
+        settle(&mut w);
+        let shown = |w: &Window| {
+            let layers = w.session.layers();
+            ids.iter().map(|id| layers.iter().find(|l| l.id == *id).unwrap().visible).collect::<Vec<_>>()
+        };
+        // (the newest layer's row is the top one)
+        let at = |w: &Window, n: usize| {
+            let row = w.ui.layers.row_look(ids[n]).1.unwrap();
+            pos2(row.right() - 28.0, row.center().y)
+        };
+        let (top, middle, low) = (at(&w, 2), at(&w, 1), at(&w, 0));
+        assert!(top.y < middle.y && middle.y < low.y);
+        w.pen_stroke(top, middle, 6);
+        assert_eq!(shown(&w), [true, false, false]);
+        w.session.undo();
+        assert_eq!(shown(&w), [true; 3], "one step");
+        // in one leap, over the one between too; and from a hidden one, shown
+        w.pen_stroke(top, low, 1);
+        assert_eq!(shown(&w), [false; 3]);
+        w.pen_stroke(low, middle, 5);
+        assert_eq!(shown(&w), [true, true, false]);
+        // so quick that the first frame of it sees it on the next box: it began at its own all the same
+        w.hover(top);
+        w.pen(TouchPhase::Started, top);
+        for to in [middle, low] {
+            w.pen(TouchPhase::Moved, to);
+            w.frame();
+        }
+        w.pen(TouchPhase::Ended, low);
+        settle(&mut w);
+        assert_eq!(shown(&w), [true; 3], "as the top one, hidden, is set");
+        w.session.undo();
+        assert_eq!(shown(&w), [true, true, false]);
+        // there and back: only the first is changed
+        w.hover(top);
+        w.pen(TouchPhase::Started, top);
+        w.frame();
+        for to in [low, low, top, top] {
+            w.pen(TouchPhase::Moved, to);
+            w.frame();
+        }
+        w.pen(TouchPhase::Ended, top);
+        settle(&mut w);
+        assert_eq!(shown(&w), [true; 3]);
+        w.pen_tap(top);
+        settle(&mut w);
+        assert_eq!(shown(&w), [true, true, false], "a tap is still a tap");
+        // a layer's effects, and none of the layers
+        let layer = ids[2];
+        for kind in ["effect.outline", "effect.blur", "effect.outer_glow"] {
+            w.session.add_layer_effect(layer, kind, 0);
+        }
+        w.ui.layers.effects.toggle(layer);
+        settle(&mut w);
+        let own = |w: &Window| w.session.layer_effects()[&layer].clone();
+        assert!(own(&w).len() >= 2);
+        let grips = |w: &Window, id: u32| w.ui.layers.effects.grips[&id].center().y;
+        let ys: Vec<f32> = own(&w).iter().map(|e| grips(&w, e.id)).collect();
+        let (first, last) = (ys.iter().copied().fold(f32::MAX, f32::min), ys.iter().copied().fold(0.0, f32::max));
+        w.pen_stroke(pos2(top.x, first), pos2(top.x, last + 90.0), 8);
+        assert!(own(&w).iter().all(|e| !e.on));
+        assert_eq!(shown(&w), [true, true, false]);
+        w.session.undo();
+        assert!(own(&w).iter().all(|e| e.on));
+    }
+
     /// A layer's effects with a pen, which has no place on the window once it lifts: one added from
     /// the Adjustments menu, its slider dragged as one step, and one dragged over the other by its grip.
     #[test]

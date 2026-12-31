@@ -135,7 +135,7 @@ mod layer_bundle;
 pub mod layer_effects;
 mod layer_ops;
 mod layer_store;
-mod layers;
+pub mod layers;
 mod layout;
 #[cfg(test)]
 mod library_preview_tests;

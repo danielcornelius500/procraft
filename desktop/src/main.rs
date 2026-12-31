@@ -96,6 +96,7 @@ mod steps;
 mod store_net;
 mod stroke_sound;
 mod studio;
+mod sweep;
 mod symmetry;
 mod system_clipboard;
 mod text;

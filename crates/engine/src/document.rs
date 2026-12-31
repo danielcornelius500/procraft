@@ -684,7 +684,7 @@ impl LayerFilter {
             array.carried(m).keep(m.apply(middle), self);
             return;
         }
-        for key in ["size", "distance", "offset_x", "offset_y"] {
+        for key in ["size", "distance", "away", "offset_x", "offset_y"] {
             if let Some(v) = self.values.get_mut(key) {
                 *v *= grown;
             }

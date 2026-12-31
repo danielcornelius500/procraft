@@ -12,7 +12,10 @@
 use procraft_core::tr;
 use procraft_engine::geom::Vec2 as Point;
 
+use procraft_core::layers::Shown;
+
 use crate::scroll::{RowDrag, ScrollArea};
+use crate::sweep::Sweep;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -299,6 +302,8 @@ pub struct Layers {
     scroll_by: f32,
     /// A press on a row's visibility box: whose, since when, and whether holding it has acted.
     box_press: Option<(u64, Instant, bool)>,
+    /// Boxes gone over with one press.
+    sweep: Sweep,
     /// The fingers on a touch screen, two put on two rows being pinched, and two put on one row.
     touches: HashMap<u64, Pos2>,
     pinch: Option<Pinch>,
@@ -735,12 +740,20 @@ impl Layers {
                             }
                             // its own effects under it, while its mark has them open
                             if let Some(own) = effects.get(&l.id).filter(|_| self.effects.is_open(l.id)) {
-                                self.effects.show(ui, look, session, l.id, own, clip_bases.contains(&l.id));
+                                self.effects.show(
+                                    ui,
+                                    look,
+                                    session,
+                                    l.id,
+                                    own,
+                                    clip_bases.contains(&l.id),
+                                    &mut self.sweep,
+                                );
                             }
                         }
                         if model.is_none() {
                             ui.add_space(10.0);
-                            self.pick_background |= background_row(ui, look, session);
+                            self.pick_background |= background_row(ui, look, session, &mut self.sweep);
                             for action in &self.panel_actions {
                                 ui.add_space(10.0);
                                 if action_row(ui, &action.label) {
@@ -771,6 +784,10 @@ impl Layers {
             });
         });
         self.follow_press(ctx, session, &layers, &row_rects, rect);
+        // boxes gone over near an end of the list scroll it on
+        if let Some(y) = self.sweep.follow(ctx, session) {
+            self.scroll_towards(ctx, y);
+        }
         self.last_rows.clone_from(&row_rects);
         let to_window = panel::to_window(ctx);
         self.box_on_window = Some(to_window.mul_rect(rect));
@@ -1565,15 +1582,8 @@ impl Layers {
                     // its middle under the pointer, wherever the list lays it
                     let middle = self.drag_starts.get(&p.id).map(|r| r.center().y + d.y);
                     // held near an end of the list it scrolls, faster the nearer
-                    if let (Some(list), Some(y)) = (self.list, middle) {
-                        let towards = if y < list.top() + DRAG_EDGE {
-                            (y - list.top() - DRAG_EDGE) / DRAG_EDGE
-                        } else if y > list.bottom() - DRAG_EDGE {
-                            (y - list.bottom() + DRAG_EDGE) / DRAG_EDGE
-                        } else {
-                            0.0
-                        };
-                        self.scroll_by = towards.clamp(-1.0, 1.0) * DRAG_SCROLL * ctx.input(|i| i.stable_dt);
+                    if let Some(y) = middle {
+                        self.scroll_towards(ctx, y);
                     }
                     // where it lands if let go now: the gap opens there, or a row held over is outlined
                     if let (Some(drag), Some(y)) = (&self.dragging, middle) {
@@ -1623,11 +1633,30 @@ impl Layers {
         }
     }
 
+    /// The list scrolls on while something is held at `y`, near an end of it: faster the nearer.
+    fn scroll_towards(&mut self, ctx: &egui::Context, y: f32) {
+        let Some(list) = self.list else { return };
+        let towards = if y < list.top() + DRAG_EDGE {
+            (y - list.top() - DRAG_EDGE) / DRAG_EDGE
+        } else if y > list.bottom() - DRAG_EDGE {
+            (y - list.bottom() + DRAG_EDGE) / DRAG_EDGE
+        } else {
+            0.0
+        };
+        self.scroll_by = towards.clamp(-1.0, 1.0) * DRAG_SCROLL * ctx.input(|i| i.stable_dt);
+    }
+
     /// A row's visibility box at `rect`: tapped, the layer shows or hides (or, with a layer shown
     /// alone, every layer shows again); held, it shows alone (or, alone already, every layer shows
     /// again), a notice saying which.
     fn visibility_touch(&mut self, ui: &Ui, session: &CanvasSession, l: &LayerInfo, rect: Rect) {
         let response = ui.interact(rect, ui.scope_id().with(("visible", l.id)), Sense::click_and_drag());
+        let held = self.box_press.is_some_and(|(id, _, done)| id == l.id && done);
+        // drawn on over the boxes beside it, it sets those too (held first, it has shown its layer alone)
+        if !held && self.sweep.touch(ui, &response, Shown::Layer(l.id), rect, l.visible && !l.soloed_out) {
+            self.box_press = None;
+            return;
+        }
         if response.is_pointer_button_down_on() {
             let (id, since, done) = self.box_press.get_or_insert((l.id, Instant::now(), false));
             if *id == l.id && !*done {
@@ -2559,7 +2588,7 @@ fn blend_rows(ui: &Ui, look: &mut Look, list: Rect, modes: &[BlendModeInfo], scr
 
 /// The background: its colour and whether it shows. True when the row is tapped anywhere but on its
 /// box, for its colour to be picked.
-fn background_row(ui: &mut Ui, look: &mut Look, session: &CanvasSession) -> bool {
+fn background_row(ui: &mut Ui, look: &mut Look, session: &CanvasSession, sweep: &mut Sweep) -> bool {
     let background = session.background();
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
     ui.painter().rect_filled(row, 17, argb(BACKGROUND_ROW));
@@ -2577,7 +2606,8 @@ fn background_row(ui: &mut Ui, look: &mut Look, session: &CanvasSession) -> bool
     let g = galley(ui, tr("Background color"), 17.0, Weight::Regular, ink, visibility.left() - swatch.right() - 14.0);
     crate::look::draw_layout(ui.painter(), pos2(swatch.right() + 14.0, row.center().y - g.size().y / 2.0), g, ink);
     check_box(ui, look, visibility.center(), background.visible, argb(CHECK_FILL));
-    if ui.interact(visibility, ui.scope_id().with("background visible"), Sense::click()).clicked() {
+    let touch = ui.interact(visibility, ui.scope_id().with("background visible"), Sense::click_and_drag());
+    if !sweep.touch(ui, &touch, Shown::Background, visibility, background.visible) && touch.clicked() {
         session.set_background_visible(!background.visible);
         return false;
     }
@@ -3075,7 +3105,7 @@ mod tests {
             };
             let mut output = ctx.clone().run_ui(raw, |ui| {
                 row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 50.0));
-                asked |= background_row(ui, &mut look, &session);
+                asked |= background_row(ui, &mut look, &session, &mut Sweep::default());
             });
             output.textures_delta.clear();
         }
