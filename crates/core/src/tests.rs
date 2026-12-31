@@ -32285,7 +32285,7 @@ fn every_effect_can_be_added_and_draws() {
         for c in &shown.controls {
             match c {
                 crate::layer_effects::EffectControl::Slider { key: "value", most, .. } => {
-                    s.set_layer_effect_value(id, new, "value", most * 0.8, true);
+                    s.set_layer_effect_value(id, new, "value", *most, true);
                 }
                 crate::layer_effects::EffectControl::Curves { .. } => {
                     s.set_layer_effect_curve(id, new, 0, &[(0.0, 1.0), (1.0, 0.0)], true);
@@ -32492,4 +32492,31 @@ fn an_array_of_what_is_selected_goes_on_a_layer_of_its_own() {
     s.undo();
     assert_eq!(picture(&s), before, "one step");
     assert_eq!(s.layers().len(), 1);
+}
+
+/// What effects cost a whole big canvas drawn again: said, to be looked at.
+#[test]
+#[ignore = "timing: run alone, with --ignored --nocapture"]
+fn what_effects_cost_a_big_canvas() {
+    use procraft_engine::geom::IRect;
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 2048, 2048);
+    let id = painted_block(&s, IRect::new(300, 300, 1500, 1500), [200, 120, 40, 255]);
+    let timed = |what: &str| {
+        let mut least = f64::MAX;
+        for _ in 0..3 {
+            s.shared.lock().canvas.as_mut().unwrap().composite_again();
+            let from = std::time::Instant::now();
+            picture(&s);
+            least = least.min(from.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("{what}: {least:.0} ms");
+    };
+    timed("no effects");
+    for kind in ["effect.drop_shadow", "effect.outline", "effect.array", "effect.brightness", "effect.smooth"] {
+        let e = s.add_layer_effect(id, kind, 0).unwrap();
+        s.set_layer_effect_value(id, e, "size", 60.0, true);
+        timed(kind);
+        s.remove_layer_effect(id, e);
+    }
 }

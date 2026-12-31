@@ -809,7 +809,7 @@ impl Gallery {
             self.rename(ctx, screen);
         }
         self.rename_fade(ctx, screen);
-        self.naming(&ctx);
+        self.naming(ctx);
         if self.sharing.is_some() {
             asked = self.formats(ctx, look, screen).or(asked);
         }

@@ -83,7 +83,7 @@ impl Curve {
     /// (radians).
     pub fn places(&self, count: u32) -> Vec<(Vec2, f32)> {
         let lines = self.lines();
-        let long: f32 = lines.windows(2).map(|w| w[0].0.distance(w[1].0)).sum();
+        let long: f32 = lines.iter().zip(lines.iter().skip(1)).map(|(a, b)| a.0.distance(b.0)).sum();
         let mut out = Vec::with_capacity(count as usize);
         let (mut gone, mut at, mut way) = (0.0f32, 0usize, 0.0f32);
         for i in 0..count {

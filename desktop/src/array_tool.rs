@@ -189,7 +189,9 @@ impl ArrayTool {
         a.spread = size * 0.4;
         a.centre = size * 0.5;
         if a.centre.distance(m) < w.max(h) * 0.6 {
-            a.centre = m + Point::new(0.0, h * 1.2);
+            // (on the canvas, over or under it, whichever has the more room)
+            let far = (h * 1.2).min(size.y * 0.35);
+            a.centre = m + Point::new(0.0, if m.y > size.y / 2.0 { -far } else { far });
         }
         if a.kind == Kind::Curve {
             // a gentle wave towards the side with the more room
@@ -270,7 +272,7 @@ impl ArrayTool {
 
     /// The points a curve goes through, on the canvas; none for another kind.
     pub fn points(&self) -> Vec<Point> {
-        let curve = Some(&self.array.curve).filter(|_| self.array.kind == Kind::Curve);
+        let curve = (self.array.kind == Kind::Curve).then_some(&self.array.curve);
         curve.map(|c| c.points().iter().map(|p| self.middle + *p).collect()).unwrap_or_default()
     }
 

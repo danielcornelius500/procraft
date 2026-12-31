@@ -183,8 +183,8 @@ fn def_of<'a>(offered: &'a HashMap<String, LayerFilterDef>, name: &str) -> Optio
 }
 
 impl State {
-    /// Gives the canvas the filters its filter layers and layers' own effects run, made now if they weren't: those a
-    /// plugin on offers. A filter that won't compile, or runs out of its budget on the pixels it
+    /// Gives the canvas the filters its filter layers and layers' own effects run, made now if they
+    /// weren't: the app's own, and those a plugin on offers. A filter that won't compile, or runs out of its budget on the pixels it
     /// is tried on, is left out (and said so in the log), so its layers show nothing. One the canvas
     /// has stays while it is offered: the work queued as its layer went (merged down into the layer
     /// below) runs it yet.
@@ -263,8 +263,11 @@ fn make(
     def: &LayerFilterDef,
 ) -> Option<LayerFilterProgram> {
     let keys = def.keys();
-    let read =
-        if def.editor.is_some() { procraft_gpu::read_layer_table_filter } else { procraft_gpu::read_layer_filter };
+    let read = match def.editor {
+        Some(_) => procraft_gpu::read_layer_table_filter,
+        None if def.plugin.is_empty() => procraft_gpu::read_own_filter,
+        None => procraft_gpu::read_layer_filter,
+    };
     let code = match read(&def.text, &keys) {
         Ok(code) => code,
         Err(why) => {

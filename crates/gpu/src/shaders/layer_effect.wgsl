@@ -13,6 +13,7 @@ struct Effect {
 }
 
 @group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var smoothly: sampler;
 @group(0) @binding(2) var other: texture_2d<f32>;
 @group(1) @binding(0) var<uniform> u: Effect;
 
@@ -26,6 +27,12 @@ fn within(p: vec2<i32>) -> vec2<i32> {
     return clamp(p, vec2<i32>(0), vec2<i32>(u.size.xy) - vec2<i32>(1));
 }
 
+// `source` at `at`, between its pixels; past the canvas's edge, the edge.
+fn between(at: vec2<f32>) -> vec4<f32> {
+    let to = clamp(at, vec2<f32>(0.5), u.size.xy - vec2<f32>(0.5));
+    return textureSampleLevel(source, smoothly, to / vec2<f32>(textureDimensions(source)), 0.0);
+}
+
 fn step_way() -> vec2<i32> {
     return select(vec2<i32>(1, 0), vec2<i32>(0, 1), u.way.x > 0.5);
 }
@@ -36,13 +43,17 @@ fn fs_blur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(pos.xy);
     let size = clamp(u.shape.z, 0.0, 256.0);
     let reach = i32(ceil(size));
-    let along = step_way();
+    let along = vec2<f32>(step_way());
     var sum = textureLoad(source, p, 0);
     var weights = 1.0;
     let k = -0.5 * 6.25 / max(size * size, 1e-4);
-    for (var i = 1; i <= reach; i++) {
-        let w = exp(k * f32(i * i));
-        sum += (textureLoad(source, within(p + along * i), 0) + textureLoad(source, within(p - along * i), 0)) * w;
+    // (two pixels in one read, between them by how much each counts)
+    for (var i = 1; i <= reach; i += 2) {
+        let a = exp(k * f32(i * i));
+        let b = select(0.0, exp(k * f32((i + 1) * (i + 1))), i < reach);
+        let w = a + b;
+        let far = along * (f32(i) + b / max(w, 1e-20));
+        sum += (between(pos.xy + far) + between(pos.xy - far)) * w;
         weights += 2.0 * w;
     }
     return sum / weights;

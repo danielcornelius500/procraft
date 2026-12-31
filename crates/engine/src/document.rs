@@ -3002,7 +3002,7 @@ mod tests {
         assert!(d.set_filter_value(f, "value", -0.5));
         assert!(!d.set_filter_value(f, "value", f32::INFINITY));
         assert!(!d.set_filter_value(base, "value", 0.1), "an ordinary layer keeps none");
-        for k in 0..20 {
+        for k in 0..40 {
             d.set_filter_value(f, &format!("k{k}"), 1.0);
         }
         assert_eq!(d.layer(f).unwrap().filter.as_ref().unwrap().values.len(), MOST_FILTER_VALUES);

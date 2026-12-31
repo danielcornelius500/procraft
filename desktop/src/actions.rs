@@ -3505,7 +3505,7 @@ fn group_view(ui: &mut Ui, rows: &[Row], g: usize, swipes: &mut Swipes) -> (Opti
                     Slid::Plugin(_) => None,
                     _ => Some((0.0, 100.0)),
                 };
-                let mut slid = slide_row(ui, cell, label, "", *fraction, (g, i));
+                let mut slid = slide_row(ui, cell, label, value_said, *fraction, (g, i));
                 {
                     // (over the slider, which is the whole row: a press on the number is the number's)
                     let at = pos2(cell.right() - 19.0, cell.top() + 19.0);
@@ -3631,7 +3631,9 @@ fn group_height_of(rows: &[&Row]) -> f32 {
 /// knob; dragged or tapped along, it goes there. Returns where it was set (0..1), while held.
 fn slide_row(ui: &Ui, cell: Rect, label: &str, value: &str, fraction: f32, id: (usize, usize)) -> Option<f32> {
     let set = slide_touch(ui, cell, id);
-    slide_look(ui.painter(), cell, label, value, fraction);
+    // (its value is drawn over it, to be typed)
+    let value = crate::look::text_width(ui.painter(), value, 17.0, Weight::Regular);
+    slide_beside(ui.painter(), cell, label, cell.right() - 19.0 - value, fraction);
     set
 }
 
@@ -3657,10 +3659,16 @@ fn slide_touch(ui: &Ui, cell: Rect, id: (usize, usize)) -> Option<f32> {
 
 /// A slider row as it looks at `cell`, `fraction` along.
 fn slide_look(painter: &Painter, cell: Rect, label: &str, value: &str, fraction: f32) {
-    let inset = SLIDE_INSET;
-    let (name_at, value_at) = (pos2(cell.left() + 16.0, cell.top() + 9.0), pos2(cell.right() - 19.0, cell.top() + 9.0));
+    let value_at = pos2(cell.right() - 19.0, cell.top() + 9.0);
     let shown = text(painter, value_at, Align2::RIGHT_TOP, value, 17.0, Weight::Regular, argb(SLIDE_VALUE));
-    let room = shown.left() - LABEL_GAP - name_at.x;
+    slide_beside(painter, cell, label, shown.left(), fraction);
+}
+
+/// The rest of [`slide_look`], its value beginning at `value_left`.
+fn slide_beside(painter: &Painter, cell: Rect, label: &str, value_left: f32, fraction: f32) {
+    let inset = SLIDE_INSET;
+    let name_at = pos2(cell.left() + 16.0, cell.top() + 9.0);
+    let room = value_left - LABEL_GAP - name_at.x;
     text_in(painter, name_at, Align2::LEFT_TOP, label, 17.0, Weight::Regular, argb(SLIDE_LABEL), room);
     let y = cell.bottom() - 17.5;
     let (from, to) = (cell.left() + inset, cell.right() - inset);

@@ -59,7 +59,7 @@ pub use canvas::plugin_compute::{
     COMPUTE_BUFFERS, ComputeCode, ComputeProgram, ComputeStop, ITEM_BUDGET, items_at_once, read_compute,
 };
 pub use canvas::plugin_filter::{
-    FilterCode, FilterProgram, FilterRun, read_filter, read_layer_filter, read_layer_table_filter,
+    FilterCode, FilterProgram, FilterRun, read_filter, read_layer_filter, read_layer_table_filter, read_own_filter,
 };
 pub use canvas::plugin_picture::{PictureCode, PictureProgram, PictureStop, read_picture, read_picture_given};
 pub use canvas::{

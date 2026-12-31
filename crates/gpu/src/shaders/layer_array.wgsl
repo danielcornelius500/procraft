@@ -14,6 +14,9 @@ struct Corner {
     @builtin(position) at: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) @interpolate(flat) shows: f32,
+    // how far the paint goes by for a pixel across, and for one down (of the whole, 0..1)
+    @location(2) @interpolate(flat) across: vec2<f32>,
+    @location(3) @interpolate(flat) down: vec2<f32>,
 }
 
 @vertex
@@ -31,13 +34,17 @@ fn vs(
     out.at = vec4<f32>(to.x / u.size.x * 2.0 - 1.0, 1.0 - to.y / u.size.y * 2.0, 0.0, 1.0);
     out.uv = uv;
     out.shows = move_by.z;
+    let whole = turn.x * turn.w - turn.y * turn.z;
+    let over = select(1.0 / whole, 0.0, abs(whole) < 1e-12);
+    out.across = vec2<f32>(turn.w, -turn.y) * over / u.size.xy;
+    out.down = vec2<f32>(-turn.z, turn.x) * over / u.size.xy;
     return out;
 }
 
 @fragment
 fn fs(in: Corner) -> @location(0) vec4<f32> {
-    let dx = dpdx(in.uv);
-    let dy = dpdy(in.uv);
+    let dx = in.across;
+    let dy = in.down;
     // looked at in more places where it is made smaller
     let shrunk = length(dx * u.size.xy);
     let n = clamp(i32(ceil(shrunk - 0.2)), 1, 6);
