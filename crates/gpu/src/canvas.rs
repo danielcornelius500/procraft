@@ -28,6 +28,7 @@ pub(crate) mod filter_layers;
 mod fragments;
 pub(crate) mod history_file;
 mod kept_view;
+pub(crate) mod layer_effects;
 mod outside;
 mod place_check;
 pub(crate) mod plugin_compute;
@@ -4139,6 +4140,12 @@ enum Op {
         mask: LayerId,
         before: Box<Document>,
     },
+    /// Layer `layer` made what it shows through its mask and its effects; the caller takes them off
+    /// it once this is queued (`before` is the document with them).
+    BakeEffects {
+        layer: LayerId,
+        before: Box<Document>,
+    },
     /// Group `group` of `before` is drawn into `into`, a new layer.
     Flatten {
         group: LayerId,
@@ -4528,6 +4535,7 @@ fn makes_step(op: &Op) -> bool {
                 | Op::MergeDown { .. }
                 | Op::MergeMany { .. }
                 | Op::ApplyMask { .. }
+                | Op::BakeEffects { .. }
                 | Op::Flatten { .. }
                 | Op::TransformEnd { commit: true, .. }
                 | Op::Write { .. }
@@ -5185,7 +5193,9 @@ pub struct Canvas {
     filter_out: OnDemand,
     filter_keep: OnDemand,
     /// Each filter layer's table (interface 18), as last baked.
-    filter_tables: HashMap<LayerId, filter_layers::TableTexture>,
+    filter_tables: HashMap<(LayerId, u32), filter_layers::TableTexture>,
+    /// What layers' own effects are drawn in.
+    effects: layer_effects::Effects,
     /// Animation Assist playing: the frame shown (alone, no onion skins).
     play_frame: Option<usize>,
     /// Where a stroke of a blend mode, or one on a locked layer, and a merge are drawn before
@@ -6021,6 +6031,7 @@ impl Canvas {
             layer_filters: HashMap::new(),
             filter_out: OnDemand::new("filter layer", width, height, LAYER_FORMAT),
             filter_keep: OnDemand::new("filter layer surround", width, height, LAYER_FORMAT),
+            effects: layer_effects::Effects::new(width, height),
             filter_tables: HashMap::new(),
             play_frame: None,
             scratch: OnDemand::new("scratch", width, height, LAYER_FORMAT),
@@ -6416,6 +6427,7 @@ impl Canvas {
         // made again as a filter layer is next drawn
         self.filter_out.let_go();
         self.filter_keep.let_go();
+        self.effects.let_go();
         // what the screen shows while traced: drawn whole again at the next render
         self.trace = None;
         // made again as the canvas is next shown zoomed out
@@ -9839,6 +9851,15 @@ impl Canvas {
         self.invalidate();
     }
 
+    /// Layer `layer` made what it shows through its mask and its effects, as one undo step; the
+    /// caller takes the mask and the effects off it once this is queued (`before` is the document
+    /// with them).
+    pub fn bake_layer_effects(&mut self, layer: LayerId, before: Document) {
+        self.end_stroke();
+        self.ops.push(Op::BakeEffects { layer, before: Box::new(before) });
+        self.invalidate();
+    }
+
     /// Blends `uppers` (bottom first: layers, or groups composited first) into `lower` in turn as
     /// one undo step; the caller removes them from the document once this is queued (`before` is
     /// the document with them).
@@ -10178,6 +10199,11 @@ impl Canvas {
                 }
                 Op::ApplyMask { layer, mask, .. } => {
                     read.extend([*layer, *mask]);
+                    written.push(*layer);
+                }
+                Op::BakeEffects { layer, before } => {
+                    read.extend(before.mask_of(*layer));
+                    read.push(*layer);
                     written.push(*layer);
                 }
                 Op::Flatten { group, into, before, .. } => {
@@ -11038,6 +11064,7 @@ impl Canvas {
                 | Op::MergeDown { before: d, .. }
                 | Op::MergeMany { before: d, .. }
                 | Op::ApplyMask { before: d, .. }
+                | Op::BakeEffects { before: d, .. }
                 | Op::Flatten { before: d, .. } => ids.extend(d.pixel_layer_ids()),
                 Op::Commit(s) => ids.push(s.layer),
                 Op::Clear(id, _)
@@ -11134,6 +11161,7 @@ impl Canvas {
             | Op::MergeDown { before: d, .. }
             | Op::MergeMany { before: d, .. }
             | Op::ApplyMask { before: d, .. }
+            | Op::BakeEffects { before: d, .. }
             | Op::Flatten { before: d, .. }
             | Op::Release { before: Some(d), .. }
             | Op::Write { before: Some(d), .. }
@@ -11446,7 +11474,8 @@ impl Canvas {
         let frosted = target.as_ref().and_then(|t| t.backdrop).map_or(0, |b| b.regions.len() + b.windows.len() + 3);
         let composites = 2 + usize::from(self.cache_composites) + usize::from(self.trace.is_some());
         let veiled = usize::from(self.veil.is_some());
-        let fixed = composites * (2 * doc.layers().len() + 2) + 5 + veiled + frosted;
+        let effects: usize = doc.layers().iter().map(|l| layer_effects::slots(self.effects_of(l))).sum();
+        let fixed = composites * (2 * doc.layers().len() + 2 + effects) + 5 + veiled + frosted;
         let uniforms_most = usize::try_from(self.slots_most(device)).unwrap_or(usize::MAX);
         let op_slots: Vec<usize> = ops.iter().map(|op| self.slots_for(op, &ops)).collect();
         // what this render may lay: no more stamps than one upload takes, nor (showing the canvas)
@@ -13066,6 +13095,21 @@ impl Canvas {
                 Op::ApplyMask { layer, mask, before } => {
                     let pixels =
                         self.masked_in_place(gpu, &mut encoder, &mut uniforms, layer, mask).into_iter().collect();
+                    self.push_step(Step {
+                        made: 0,
+                        name: None,
+                        doc: Some(before),
+                        pixels,
+                        selection: None,
+                        flip: None,
+                        stores: Vec::new(),
+                    });
+                    self.dirty = self.full();
+                    history_changed = true;
+                }
+                Op::BakeEffects { layer, before } => {
+                    let pixels =
+                        self.bake_effects(gpu, &mut encoder, &mut uniforms, &before, layer).into_iter().collect();
                     self.push_step(Step {
                         made: 0,
                         name: None,
@@ -16823,8 +16867,10 @@ impl Canvas {
                 at += n;
                 // a filter layer (or a group holding one) changes what is below it wherever that
                 // is, though it has no paint
-                let filters =
-                    item_layers(doc, item).iter().any(|id| doc.layer(*id).is_some_and(|l| l.filter.is_some()));
+                let inside = item_layers(doc, item);
+                let filters = inside.iter().any(|id| doc.layer(*id).is_some_and(|l| l.filter.is_some()))
+                    // (nor is a layer with effects seen only where it is painted)
+                    || self.effects_in(doc, &inside);
                 let painted = if filters { full } else { self.painted(&more).intersect(full) };
                 if painted.is_empty() {
                     continue;
@@ -16980,6 +17026,13 @@ impl Canvas {
                 1 + self.transform_more.len() + added
             }
             Op::FilterSet(..) | Op::PluginFilter(_) => FILTER_SLOTS,
+            Op::BakeEffects { layer, before } => {
+                2 + before.layer(*layer).map_or(0, |l| layer_effects::slots(&l.effects))
+            }
+            Op::Flatten { before, .. } | Op::MergeMany { before, .. } => {
+                let effects: usize = before.layers().iter().map(|l| layer_effects::slots(&l.effects)).sum();
+                2 + 2 * before.layers().len() + effects
+            }
             _ => 2,
         }
     }
@@ -17271,6 +17324,8 @@ impl Canvas {
             self.composite_layer(gpu, doc, encoder, uniforms, rects, layer, look, CLIP_ATOP, &inner, &mut at);
         }
         let view = if at == 0 { view } else { inner.second().1 };
+        let about = layer_effects::parted(self.effects_of(base)).1;
+        let view = self.run_effects(gpu, encoder, uniforms, rects, base.id, about, view, None);
         let uniform = LayerUniform { opacity, blend: base.blend.id(), tint: look.tint, ..Default::default() };
         self.draw_onto(
             gpu,
@@ -17287,13 +17342,79 @@ impl Canvas {
         );
     }
 
+    /// One paint layer onto a stack, as [`Canvas::composite_plain_layer`] draws it, first run through
+    /// its effects where it has any that show.
+    #[allow(clippy::too_many_arguments)]
+    fn composite_layer(
+        &self,
+        gpu: &Gpu,
+        doc: &Document,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        rects: &[IRect],
+        layer: &Layer,
+        look: Look,
+        role: u32,
+        stack: &Stack<'_>,
+        current: &mut usize,
+    ) {
+        // (in a clipping group, those about the base's shape go about the group's: see
+        // `composite_clip_group`)
+        let effects = self.effects_of(layer);
+        let effects = if role == CLIP_BASE { layer_effects::parted(effects).0 } else { effects };
+        if !self.effects_show(effects) || !self.layers.contains_key(&layer.id) {
+            self.composite_plain_layer(gpu, doc, encoder, uniforms, rects, layer, look, role, stack, current);
+            return;
+        }
+        let clip = doc.clip_base(layer.id).filter(|_| role == CLIP_NONE);
+        let clip_visible = clip.is_none_or(|id| doc.layer(id).is_some_and(|l| l.visible));
+        let (opacity, blend) =
+            if role == CLIP_BASE { (1.0, BlendMode::Normal) } else { (layer.opacity.clamp(0.0, 1.0), layer.blend) };
+        if !layer.visible || !clip_visible || opacity <= 0.0 {
+            return;
+        }
+        // on its own at full, then through each, then as it goes on the stack without them
+        let inner = self.effects.stack(gpu);
+        let mut at = 0;
+        self.composite_plain_layer(gpu, doc, encoder, uniforms, rects, layer, Look::PLAIN, CLIP_BASE, &inner, &mut at);
+        let view = if at == 0 { inner.first.1 } else { inner.second().1 };
+        let view = self.run_effects(gpu, encoder, uniforms, rects, layer.id, effects, view, Some(at));
+        let clip_view = clip.and_then(|id| self.layers.get(&id)).map_or(&self.stroke_view, |c| &c.view);
+        let clip_mask_view = clip
+            .and_then(|b| doc.mask_of(b))
+            .filter(|m| doc.layer(*m).is_some_and(|l| l.visible))
+            .and_then(|m| self.layers.get(&m))
+            .map(|m| &m.view);
+        let uniform = LayerUniform {
+            opacity: opacity * look.opacity,
+            tint: look.tint,
+            blend: blend.id(),
+            clipped: if clip.is_some() { CLIP_BY_BASE } else { role },
+            clip_masked: if clip_mask_view.is_some() { 1.0 } else { 0.0 },
+            ..Default::default()
+        };
+        self.draw_onto(
+            gpu,
+            encoder,
+            uniforms,
+            rects,
+            view,
+            Some((clip_view, clip_mask_view.unwrap_or(&self.stroke_view))),
+            &self.stroke_view,
+            uniform,
+            blend,
+            stack,
+            current,
+        );
+    }
+
     /// One paint layer (through its mask, with the stroke being drawn on it or its mask) onto a
     /// stack whose result is in its first texture (`current` 0) or its second (1). `role`: in a
     /// clipping group, its base (CLIP_BASE: at full, the group taking its opacity and mode) or a
     /// layer clipped to it (CLIP_ATOP); else CLIP_NONE, and then a layer clipped to a base not
     /// shown goes through that base's alpha.
     #[allow(clippy::too_many_arguments)]
-    fn composite_layer(
+    fn composite_plain_layer(
         &self,
         gpu: &Gpu,
         doc: &Document,
@@ -19356,6 +19477,7 @@ impl Canvas {
         all.extend(self.groups.iter().flat_map(|(pair, _)| pair));
         all.extend(self.clip_group.made().into_iter().chain(self.clip_group_second.made()));
         all.extend(self.filter_out.made().into_iter().chain(self.filter_keep.made()));
+        all.extend(self.effects.made());
         all.extend(self.table_textures());
         all.push(self.everything.texture());
         all.extend(self.pencil.as_ref().map(|p| p.view.texture()));

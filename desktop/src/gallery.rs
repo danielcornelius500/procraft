@@ -31,6 +31,7 @@ const THUMB_RIM: Themed = Themed(0xFF424242, 0xFFBEBEBE);
 const TITLE: Themed = Themed(0xFFF0F0F0, 0xFF3C3C3C);
 const TEXT: Themed = Themed(0xFFAAAAAA, 0xFF595959);
 const SIZE: Themed = Themed(0xFF666666, 0xFF6A6A6A);
+const DATE: Themed = Themed(0xFF929296, 0xFF55555A);
 const CAPSULE: Themed = Themed(0xFF1C1C1C, 0xF0F7F7F7);
 const CAPSULE_EDGE: Themed = Themed(0xFF393939, 0x0F000000);
 const HEADER: f32 = 55.0;
@@ -43,6 +44,7 @@ const SEARCH_GAP: f32 = 6.0;
 /// Select All, right of the search while selecting: how wide, and the gap between.
 const ALL_WIDTH: f32 = 112.0;
 const ALL_GAP: f32 = 8.0;
+const RENAME_WIDTH: f32 = 92.0;
 /// The New canvas list: light, hanging from +.
 const NEW_WIDTH: f32 = 347.0;
 const LIGHT_PANEL: u32 = 0xFFD5D5D5;
@@ -337,6 +339,9 @@ pub struct Gallery {
     /// Share's formats, open for these artworks, beside a swiped artwork's Share (or under
     /// Select's, where it last was).
     sharing: Option<(Vec<GalleryArtwork>, Option<Rect>, String)>,
+    dates: crate::gallery_dates::DateCard,
+    /// What is picked being named together: each one's folder, in the order they show.
+    naming: Option<(Vec<String>, crate::rename_many::RenameMany)>,
     /// The folders of the artworks Share last looked at, and whether one of them is a model's.
     share_models: (Vec<String>, bool),
     share_button: Rect,
@@ -461,6 +466,8 @@ const EDGE_SPEED: f32 = 1500.0;
 /// The most artworks side by side, and the narrowest one is shown.
 const MOST_COLUMNS: u32 = 12;
 const LEAST_CELL: f32 = 100.0;
+/// The narrowest cell that has room for its artwork's date.
+const DATED_CELL: f32 = 124.0;
 
 impl Gallery {
     /// The app's gallery. Artworks kept in it that it can't show (a newer version's, or damaged)
@@ -534,6 +541,8 @@ impl Gallery {
             restore_alert: crate::alert::Alert::default(),
             dragged: egui::Vec2::ZERO,
             sharing: None,
+            dates: crate::gallery_dates::DateCard::default(),
+            naming: None,
             share_models: (Vec::new(), false),
             share_button: Rect::NOTHING,
             header_fit: None,
@@ -800,6 +809,7 @@ impl Gallery {
             self.rename(ctx, screen);
         }
         self.rename_fade(ctx, screen);
+        self.naming(ctx);
         if self.sharing.is_some() {
             asked = self.formats(ctx, look, screen).or(asked);
         }
@@ -1044,6 +1054,42 @@ impl Gallery {
         });
     }
 
+    /// What is picked to be named together, in the order it shows; not one open in another window.
+    fn name_picked(&mut self) {
+        let picked: Vec<String> =
+            self.entries.iter().map(|e| entry_dir(e).to_owned()).filter(|d| self.picked.contains(d)).collect();
+        let all = picked.len();
+        let dirs = self.not_open_elsewhere(picked, tr("Rename"));
+        if dirs.len() < all || dirs.is_empty() {
+            return;
+        }
+        let was = self.entries.iter().find(|e| Some(entry_dir(e)) == dirs.first().map(String::as_str));
+        let was = was.map_or("", |e| match e {
+            GalleryEntry::Artwork { artwork } => artwork.name.as_str(),
+            GalleryEntry::Stack { name, .. } => name.as_str(),
+        });
+        self.naming = Some((dirs.clone(), crate::rename_many::RenameMany::new(dirs.len(), was)));
+    }
+
+    /// The card that names what is picked, while it is open.
+    fn naming(&mut self, ctx: &egui::Context) {
+        let Some((dirs, card)) = &mut self.naming else { return };
+        match card.show(ctx) {
+            crate::rename_many::Named::Open => {}
+            crate::rename_many::Named::Cancelled => self.naming = None,
+            crate::rename_many::Named::Names(names) => {
+                let dirs = std::mem::take(dirs);
+                self.naming = None;
+                for (dir, name) in dirs.into_iter().zip(names) {
+                    let stack =
+                        self.entries.iter().any(|e| matches!(e, GalleryEntry::Stack { dir: d, .. } if *d == dir));
+                    if stack { self.store.rename_stack(dir, name) } else { self.store.rename(dir, name) }
+                }
+                self.end_selecting();
+            }
+        }
+    }
+
     fn end_selecting(&mut self) {
         self.selecting = false;
         self.band = None;
@@ -1134,7 +1180,7 @@ impl Gallery {
         let to = self.header_fit.as_ref().map_or(0.0, |fit| fit.capsule_left - 16.0);
         let top = screen.top() + 10.0 + (45.0 - SEARCH_HEIGHT) / 2.0;
         // (Select All beside it while selecting)
-        let aside = if self.selecting { ALL_WIDTH + ALL_GAP } else { 0.0 };
+        let aside = if self.selecting { ALL_WIDTH + ALL_GAP + RENAME_WIDTH + ALL_GAP } else { 0.0 };
         if to - from < SEARCH_LEAST + aside {
             let row = pos2(screen.left() + 20.0, screen.top() + HEADER + SEARCH_GAP);
             return Rect::from_min_size(row, vec2(screen.width() - 40.0 - aside, SEARCH_HEIGHT));
@@ -1159,6 +1205,17 @@ impl Gallery {
         );
         let said = if all { tr("Deselect All") } else { tr("Select All") };
         text(ui.painter(), at.center(), Align2::CENTER_CENTER, said, 15.0, Weight::Medium, argb(TITLE));
+        // Rename beside it, for all that is picked
+        let rename = Rect::from_min_size(pos2(at.right() + ALL_GAP, at.top()), vec2(RENAME_WIDTH, SEARCH_HEIGHT));
+        let can = !self.picked.is_empty();
+        ui.painter().rect_filled(rename, SEARCH_HEIGHT / 2.0, argb(CAPSULE));
+        let edge = Stroke::new(1.0, argb(CAPSULE_EDGE));
+        ui.painter().rect_stroke(rename, SEARCH_HEIGHT / 2.0, edge, egui::StrokeKind::Inside);
+        let ink = if can { argb(TITLE) } else { argb(SIZE).gamma_multiply(0.7) };
+        text(ui.painter(), rename.center(), Align2::CENTER_CENTER, tr("Rename"), 15.0, Weight::Medium, ink);
+        if can && ui.interact(rename, ui.scope_id().with("rename picked"), Sense::click()).clicked() {
+            self.name_picked();
+        }
         if ui.interact(at, ui.scope_id().with("select all"), Sense::click()).clicked() {
             self.picked = if all { Vec::new() } else { self.entries.iter().map(|e| entry_dir(e).to_owned()).collect() };
         }
@@ -1834,6 +1891,7 @@ impl Gallery {
         // the cells laid out this frame, for where a drag would land
         let mut cells: Vec<(usize, Rect)> = Vec::new();
         let mut drawn = Vec::new();
+        let mut over: Option<GalleryArtwork> = None;
         // a stack opening: its artworks fly out of its cell to their places
         let opening = self.opening_stack.and_then(|(from, since)| {
             let t = since.elapsed().as_secs_f32() / STACK_OPEN_S;
@@ -1922,6 +1980,9 @@ impl Gallery {
                     let scale = self.lift(ui.ctx(), dir, size);
                     match entry {
                         GalleryEntry::Artwork { artwork } => {
+                            if response.hovered() && !self.selecting && self.swiped.is_none() {
+                                over = Some(artwork.clone());
+                            }
                             self.artwork_cell(ui, cell, artwork, scale);
                             // under its thumbnail (on its name and size), a tap renames it
                             let below = Self::thumb_box(cell).bottom() + 8.0;
@@ -2005,6 +2066,7 @@ impl Gallery {
                 }
             });
         });
+        self.dates.follow(ui.ctx(), rect, over.as_ref().filter(|_| self.lifted.is_none() && self.spreading.is_none()));
         if let Some(from) = began {
             self.selecting = true;
             self.swiped = None;
@@ -2440,11 +2502,13 @@ impl Gallery {
         }
     }
 
-    /// The box a cell's thumbnail fits in: the cell's width less 40, its height less 82, 39 down.
+    /// The box a cell's thumbnail fits in: the cell's width less 40, its height less 95, 39 down.
     fn thumb_box(cell: Rect) -> Rect {
         // (shown small, less room is left round it)
         let k = ((cell.width() - 60.0) / 90.0).clamp(0.4, 1.0);
-        let (w, h) = (cell.width() - 40.0 * k, cell.height() - 43.0 - 39.0 * k);
+        // (and under it, its date too, where that shows)
+        let dated = if cell.width() >= DATED_CELL { 13.0 } else { 0.0 };
+        let (w, h) = (cell.width() - 40.0 * k, cell.height() - 43.0 - dated - 39.0 * k);
         Rect::from_min_size(pos2(cell.center().x - w / 2.0, cell.top() + 39.0 * k), vec2(w, h))
     }
 
@@ -2685,6 +2749,11 @@ impl Gallery {
             Weight::Regular,
             argb(SIZE),
         );
+        let line = crate::gallery_dates::line(a.modified_ms, cell.width());
+        if let Some(line) = line.filter(|_| cell.width() >= DATED_CELL) {
+            let at = pos2(cell.center().x, at.y + name.size().y + 13.0);
+            text(ui.painter(), at, Align2::CENTER_TOP, &line, 11.0, Weight::Regular, argb(DATE));
+        }
         Rect::from_min_size(at, name.size())
     }
 
@@ -2740,6 +2809,11 @@ impl Gallery {
             Weight::Regular,
             argb(SIZE),
         );
+        let line = crate::gallery_dates::line(artworks.iter().map(|a| a.modified_ms).max().unwrap_or(0), cell.width());
+        if let Some(line) = line.filter(|_| cell.width() >= DATED_CELL) {
+            let at = pos2(cell.center().x, at.y + label.size().y + 13.0);
+            text(ui.painter(), at, Align2::CENTER_TOP, &line, 11.0, Weight::Regular, argb(DATE));
+        }
     }
 
     /// While the New canvas list is open, what the system's clipboard holds for its Clipboard row:

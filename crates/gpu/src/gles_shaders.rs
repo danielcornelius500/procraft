@@ -15,6 +15,8 @@ const STORAGE_BUFFERS_MOST: usize = 8;
 /// (`Pipelines::new`, `FragmentPipelines::new`), the brush store's, 3D painting's, the sphere's
 /// and the lighting's.
 pub(crate) const SHADERS: &[(&str, &str)] = &[
+    ("layer effects", include_str!("shaders/layer_effect.wgsl")),
+    ("layer array", include_str!("shaders/layer_array.wgsl")),
     (
         "stamp",
         concat!(

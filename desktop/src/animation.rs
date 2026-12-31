@@ -674,14 +674,19 @@ impl AnimationBar {
                     MAX_ONION => tr("Max").to_owned(),
                     n => n.to_string(),
                 };
-                let rows: [(&str, String, f32); 3] = [
-                    (tr("Frames Per Second"), a.fps.to_string(), (a.fps as f32 - 1.0) / 59.0),
-                    (tr("Onion skin frames"), onion_shown, onion as f32 / MAX_ONION as f32),
-                    (tr("Onion skin opacity"), format!("{} %", (a.onion_opacity * 100.0).round()), a.onion_opacity),
+                let rows: [(&str, String, f32, (f32, f32)); 3] = [
+                    (tr("Frames Per Second"), a.fps.to_string(), (a.fps as f32 - 1.0) / 59.0, (1.0, 60.0)),
+                    (tr("Onion skin frames"), onion_shown, onion as f32 / MAX_ONION as f32, (0.0, MAX_ONION as f32)),
+                    (
+                        tr("Onion skin opacity"),
+                        format!("{} %", (a.onion_opacity * 100.0).round()),
+                        a.onion_opacity,
+                        (0.0, 100.0),
+                    ),
                 ];
-                for (i, (label, value, fraction)) in rows.into_iter().enumerate() {
+                for (i, (label, value, fraction, ends)) in rows.into_iter().enumerate() {
                     let row = Rect::from_min_max(pos2(left, y), pos2(right, y + 55.0));
-                    if let Some(v) = value_slider(ui, row, label, &value, fraction, ("animation", i)) {
+                    if let Some(v) = value_slider(ui, row, label, &value, fraction, ends, ("animation", i)) {
                         match i {
                             0 => changed.fps = 1 + (v * 59.0).round() as u32,
                             1 => changed.onion_frames = (v * MAX_ONION as f32).round() as u32,
@@ -784,9 +789,15 @@ impl AnimationBar {
                 ui.painter().rect_filled(group, 18, argb(GROUP));
                 let row = Rect::from_min_max(pos2(left, y + 4.0), pos2(right, y + 4.0 + 55.0));
                 let shown = if hold == 0 { tr("None").to_owned() } else { hold.to_string() };
-                if let Some(v) =
-                    value_slider(ui, row, tr("Hold duration"), &shown, hold as f32 / MAX_HOLD as f32, ("hold", 0))
-                {
+                if let Some(v) = value_slider(
+                    ui,
+                    row,
+                    tr("Hold duration"),
+                    &shown,
+                    hold as f32 / MAX_HOLD as f32,
+                    (0.0, MAX_HOLD as f32),
+                    ("hold", 0),
+                ) {
                     self.holding = true;
                     session.change_frame_hold(id, ((v * MAX_HOLD as f32).round() as u32).min(MAX_HOLD), false);
                 } else if std::mem::take(&mut self.holding) {
@@ -892,19 +903,20 @@ fn down_popover(ui: &Ui, rect: Rect, arrow_x: f32) {
 }
 
 /// A setting's name and value over a bar dragged or tapped along, in `row` (55 tall). Returns
-/// where it was set (0..1), while held.
-fn value_slider(ui: &Ui, row: Rect, label: &str, value: &str, fraction: f32, id: (&str, usize)) -> Option<f32> {
+/// where it was set (0..1), while held, or by a number typed (`ends` what it reads at either end).
+fn value_slider(
+    ui: &Ui,
+    row: Rect,
+    label: &str,
+    value: &str,
+    fraction: f32,
+    ends: (f32, f32),
+    id: (&str, usize),
+) -> Option<f32> {
     let (left, right) = (row.left() + 16.0, row.right() - 16.0);
     text(ui.painter(), pos2(left, row.top() + 6.5), Align2::LEFT_TOP, label, 17.0, Weight::Regular, argb(SLIDE_LABEL));
-    text(
-        ui.painter(),
-        pos2(right, row.top() + 6.5),
-        Align2::RIGHT_TOP,
-        value,
-        17.0,
-        Weight::Regular,
-        argb(SLIDE_VALUE),
-    );
+    let at = pos2(right, row.top() + 17.0);
+    let (_, typed) = crate::type_number::reading(ui, id, at, value, 17.0, argb(SLIDE_VALUE));
     let bar = Rect::from_min_max(pos2(left, row.top() + 27.5), pos2(right, row.top() + 49.5));
     let response = ui.interact(bar, ui.scope_id().with(id), Sense::click_and_drag());
     let y = bar.center().y;
@@ -917,6 +929,7 @@ fn value_slider(ui: &Ui, row: Rect, label: &str, value: &str, fraction: f32, id:
         .then(|| response.interact_pointer_pos())
         .flatten()
         .map(|p| ((p.x - left) / bar.width()).clamp(0.0, 1.0))
+        .or(typed.map(|n| crate::type_number::between(n, ends)))
 }
 
 /// A row with its switch; true when tapped.

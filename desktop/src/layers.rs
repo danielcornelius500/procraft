@@ -257,8 +257,8 @@ pub struct Layers {
     locked: Alert,
     /// A layer renamed in place: which, the name as typed, and whether it has been focused.
     renaming: Option<(u64, String, bool)>,
-    /// The picked layers being named together.
-    rename_many: Option<crate::rename_many::RenameMany>,
+    /// The layers' own effects, listed under them.
+    pub(crate) effects: crate::effects::EffectsList,
     /// Something to tell of what was tapped.
     pub said: Option<&'static str>,
     blend: Option<Blend>,
@@ -315,6 +315,8 @@ pub struct Layers {
     /// lists them; asked to list them, and asked for the current filter layer's settings.
     pub layer_filters: Vec<procraft_core::PluginLayerFilter>,
     pub filter_list: bool,
+    /// An array to be set out on the canvas (see `EffectsList::on_canvas`).
+    pub set_out_array: Option<u32>,
     pub filter_settings: bool,
     pub run_action: Option<String>,
     /// Layer Opacity asked for the current layer (two fingers tapped on its row).
@@ -428,7 +430,7 @@ impl Layers {
         self.title_menu.close();
         self.add_menu.close();
         self.renaming = None;
-        self.rename_many = None;
+        self.effects.forget();
         self.blend = None;
         self.press = None;
         self.slid.clear();
@@ -449,6 +451,7 @@ impl Layers {
             || self.deleting.is_open()
             || self.deleting_shared.is_open()
             || self.locked.is_open()
+            || self.effects.modal()
     }
 
     /// Shows the panel hanging from its button, or floating in a window of its own, as `hang`
@@ -524,12 +527,16 @@ impl Layers {
             .collect();
         let editors: f32 = blend_shown.values().map(|k| k * BLEND_EDITOR_HEIGHT).sum();
         self.settle_slides(ctx, &shown);
+        let effects = session.layer_effects();
         let items = items(&shown, model.as_ref(), self.open_mesh, session.texture_set());
         let tray_for = self.tray_for.filter(|_| model.is_some());
         let item_height = |item: &Item| match item {
             Item::Set { first, .. } => SET_HEADER + if *first { 0.0 } else { SET_GAP },
             Item::Mesh { .. } => ROW_HEIGHT + ROW_GAP,
-            Item::Layer { l, .. } => height_of(l) + ROW_GAP + if tray_for == Some(l.id) { TRAY_HEIGHT } else { 0.0 },
+            Item::Layer { l, .. } => {
+                let tray = if tray_for == Some(l.id) { TRAY_HEIGHT } else { 0.0 };
+                height_of(l) + ROW_GAP + tray + self.effects.height(l.id, effects.get(&l.id))
+            }
         };
         // a model has no background row; the plugins' actions' rows come under it, each as tall
         let below = if model.is_some() {
@@ -657,6 +664,7 @@ impl Layers {
                                 cube: (model.is_some() && l.kind != LayerType::Mask)
                                     .then_some(l.current && chosen_tile),
                                 chosen,
+                                effects: effects.contains_key(&l.id),
                                 held: self.drag_now.as_ref().is_some_and(|n| n.place == RowDrop::Onto { target: l.id }),
                             };
                             if self.dragged_rows.contains(&l.id) {
@@ -717,6 +725,10 @@ impl Layers {
                                 ui.set_clip_rect(space.intersect(ui.clip_rect()));
                                 ui.multiply_opacity(k);
                                 self.blend_editor(&mut ui, look, session, l, editor, &modes);
+                            }
+                            // its own effects under it, while its mark has them open
+                            if let Some(own) = effects.get(&l.id).filter(|_| self.effects.is_open(l.id)) {
+                                self.effects.show(ui, look, session, l.id, own);
                             }
                         }
                         if model.is_none() {
@@ -798,6 +810,9 @@ impl Layers {
             let row_y = row_rects.get(&l.id).map_or(rect.center().y, |r| r.center().y);
             self.layer_options(ctx, look, session, l, rect, row_y, backdrops);
         }
+        self.effects.over(ctx, look, session, colours, rect, backdrops);
+        self.set_out_array = self.effects.on_canvas.take().or(self.set_out_array.take());
+        self.said = self.effects.said.take().or(self.said.take());
         self.title_menu(ctx, look, session, title, any_picked, backdrops);
         self.add_menu(ctx, look, session, plus, backdrops);
         // the title menu's Delete asks first
@@ -815,9 +830,6 @@ impl Layers {
             _ = session.delete_layer(id);
         }
         self.locked.show(ctx, look);
-        if self.rename_many.as_mut().is_some_and(|r| r.show(ctx, session)) {
-            self.rename_many = None;
-        }
         match hang {
             panel::Hang::Button(_) => rect,
             panel::Hang::Floating(window) => window,
@@ -839,7 +851,6 @@ impl Layers {
         let mut entries =
             vec![Entry::Item(&icons::MENU_SELECT_ALL, procraft_core::message!("Select All"), ink), menu::DIVIDER];
         if picked {
-            entries.push(Entry::Item(&icons::MENU_RENAME, procraft_core::message!("Rename"), ink));
             entries.push(Entry::Item(&icons::MENU_GROUP, procraft_core::message!("Group"), ink));
             entries.push(Entry::Item(&icons::MENU_MERGE, procraft_core::message!("Merge"), ink));
             entries.push(menu::DIVIDER);
@@ -874,7 +885,6 @@ impl Layers {
         self.title_menu.close();
         match *label {
             "Select All" => _ = session.pick_all_layers(),
-            "Rename" => self.rename_many = Some(crate::rename_many::RenameMany::new(session)),
             "Group" => _ = session.group_picked(),
             "Merge" => _ = session.merge_picked(),
             "Share" => self.share = true,
@@ -1655,7 +1665,15 @@ impl Layers {
         let rows: Vec<LayerOptionRow> = session.layer_options(l.id);
         // a plugin's actions for the layer, after the app's own
         let actions = std::mem::take(&mut self.plugin_actions);
-        let count = rows.len() + actions.len();
+        // its own effects, after the app's own
+        let mut more = Vec::new();
+        if session.takes_effects(l.id) {
+            more.push(procraft_core::message!("Effects"));
+            if self.effects.can_paste() {
+                more.push(procraft_core::message!("Paste Effects"));
+            }
+        }
+        let count = rows.len() + more.len() + actions.len();
         // as measured, an empty one (a locked group's or mask's) is a pill 64 tall
         let height = (7.0 * 2.0 + menu::OPTION_HEIGHT * count as f32).max(64.0);
         let screen = panel::screen(ctx);
@@ -1664,6 +1682,7 @@ impl Layers {
         let rect = Rect::from_min_size(pos2(panel.left() + OPTIONS_LEFT, top), vec2(OPTIONS_WIDTH, height));
         let mut chosen = None;
         let mut action = None;
+        let mut asked = None;
         self.options_menu.show(
             ctx,
             "layer options",
@@ -1683,7 +1702,12 @@ impl Layers {
                         chosen = Some(r.option);
                     }
                 }
-                for (&row, a) in places.iter().skip(rows.len()).zip(&actions) {
+                for (&row, &label) in places.iter().skip(rows.len()).zip(&more) {
+                    if menu::option(ui, look, row, tr(label), false, true, false) {
+                        asked = Some(label);
+                    }
+                }
+                for (&row, a) in places.iter().skip(rows.len() + more.len()).zip(&actions) {
                     if menu::option(ui, look, row, &a.label, false, true, false) {
                         action = Some(a.key.clone());
                     }
@@ -1693,6 +1717,15 @@ impl Layers {
         if let Some(key) = action {
             self.options_menu.close();
             self.run_action = Some(key);
+            return;
+        }
+        if let Some(label) = asked {
+            self.options_menu.close();
+            if label == "Effects" {
+                self.effects.ask(l.id, session.layer_effects().contains_key(&l.id));
+            } else {
+                self.effects.paste(session, l.id);
+            }
             return;
         }
         // every row closes the menu, a switch's too (it shows ticked next time)
@@ -1914,6 +1947,9 @@ impl Layers {
         self.thumbnail(ui, look, session, l, thumb, version, read);
         if looks.held {
             ui.painter().rect_stroke(thumb, 4, egui::Stroke::new(2.0, HELD_OUTLINE), egui::StrokeKind::Inside);
+        }
+        if looks.effects && crate::effects::mark(ui, l.id, thumb, self.effects.is_open(l.id)) {
+            self.effects.toggle(l.id);
         }
         let name_left = thumb.right();
         let blend =
@@ -2349,6 +2385,8 @@ struct RowLook {
     shared: bool,
     cube: Option<bool>,
     chosen: bool,
+    /// It has effects of its own: its thumbnail is marked.
+    effects: bool,
     /// Held over by a dragged row long enough to take it: its thumbnail (a group's line) outlined.
     held: bool,
 }
@@ -2476,7 +2514,7 @@ fn action_row(ui: &mut Ui, label: &str) -> bool {
 }
 
 /// A visibility box: filled with a check cut out of it when shown, an outline when hidden.
-fn check_box(ui: &Ui, look: &mut Look, centre: Pos2, checked: bool, fill: Color32) {
+pub(crate) fn check_box(ui: &Ui, look: &mut Look, centre: Pos2, checked: bool, fill: Color32) {
     let rect = Rect::from_center_size(centre, vec2(18.0, 18.0));
     let slot = match (checked, fill == Color32::WHITE) {
         (true, true) => "check on white",

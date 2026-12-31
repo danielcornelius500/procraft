@@ -51,6 +51,9 @@ const BUDGET: u64 = 1 << 16;
 /// What a filter layer's filter may spend in loops for a pixel: what it makes is made again each
 /// time the canvas is drawn where it shows, not once, so it has an eighth of a filter's.
 const LAYER_BUDGET: u64 = 1 << 13;
+/// What one of the app's own, run as a layer's effect, may: known to end, and some look at a hundred
+/// pixels about each.
+const OWN_BUDGET: u64 = 1 << 15;
 const MOST_STRAIGHT: u64 = 1 << 16;
 /// The most one of its types may be, and one function's variables, in bytes: a pixel's memory is
 /// kept per pixel, and a large array stops a shader compiler or the GPU.
@@ -128,6 +131,8 @@ const LAYER_FILTER: Kind = Kind {
     places: &VALUE_PLACES,
     budget: LAYER_BUDGET,
 };
+/// One of the app's own filters, as a layer's effect.
+const OWN_FILTER: Kind = Kind { budget: OWN_BUDGET, ..LAYER_FILTER };
 pub(super) const PICTURE: Kind = Kind {
     template: PICTURE_TEMPLATE,
     own_globals: &["host_u", "host_budget"],
@@ -205,6 +210,12 @@ pub fn read_layer_filter(text: &str, keys: &[String]) -> Result<FilterCode, Stri
 /// [`read_layer_filter`] does: given `table(row, x)` too, what the editor set.
 pub fn read_layer_table_filter(text: &str, keys: &[String]) -> Result<FilterCode, String> {
     read_kind(text, &LAYER_TABLE_FILTER, keys)
+}
+
+/// Reads `text`, the code of one of the app's own filters without an editor, as [`read_layer_filter`]
+/// does a plugin's: with more to spend.
+pub fn read_own_filter(text: &str, keys: &[String]) -> Result<FilterCode, String> {
+    read_kind(text, &OWN_FILTER, keys)
 }
 
 /// Reads `text`, code of `kind` given the values of `keys` (none for a kind given none), as

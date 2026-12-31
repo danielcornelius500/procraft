@@ -151,7 +151,8 @@ pub(crate) fn option_slider(
     option_slider_let_go(ui, at, width, label, value, shown, both, label_ink).0
 }
 
-/// [`option_slider`], and whether it was let go just now.
+/// [`option_slider`], and whether it was let go just now. A number typed is a share of a hundred.
+#[allow(clippy::too_many_arguments)]
 fn option_slider_let_go(
     ui: &Ui,
     at: Pos2,
@@ -162,9 +163,31 @@ fn option_slider_let_go(
     both: bool,
     label_ink: impl Shade,
 ) -> (Option<f32>, bool) {
+    let slid = option_slider_typed(ui, at, width, label, value, shown, both, label_ink);
+    let least = if both { -1.0 } else { 0.0 };
+    (slid.at.or(slid.typed.map(|n| (n / 100.0).clamp(least, 1.0))), slid.let_go)
+}
+
+/// [`option_slider_let_go`], a number typed as it is.
+#[allow(clippy::too_many_arguments)]
+fn option_slider_typed(
+    ui: &Ui,
+    at: Pos2,
+    width: f32,
+    label: &str,
+    value: f32,
+    shown: &str,
+    both: bool,
+    label_ink: impl Shade,
+) -> crate::transform::Slid {
     let top = at.y + 6.0;
-    let value_at = pos2(at.x + width - 15.0, top);
-    let drawn = text(ui.painter(), value_at, Align2::RIGHT_TOP, shown, 16.0, Weight::Regular, argb(VALUE));
+    let value_at = pos2(at.x + width - 15.0, top + 10.0);
+    // (none where what it reads is on a chip of its own)
+    let (drawn, typed) = if shown.is_empty() {
+        (Rect::from_min_size(value_at, vec2(0.0, 0.0)), None)
+    } else {
+        crate::type_number::reading(ui, ("option slider", label), value_at, shown, 16.0, argb(VALUE))
+    };
     let (name_at, ink) = (pos2(at.x + 10.0, top), argb(label_ink));
     let room = drawn.left() - 12.0 - name_at.x;
     crate::look::text_in(ui.painter(), name_at, Align2::LEFT_TOP, label, 16.0, Weight::Regular, ink, room);
@@ -185,15 +208,15 @@ fn option_slider_let_go(
     ui.painter().rect_filled(k, 5.5, Color32::WHITE);
     // it changes as it is dragged, not where it is pressed
     let response = ui.interact(bar, ui.scope_id().with(("option slider", label)), Sense::drag());
-    let let_go = response.drag_stopped();
+    let let_go = response.drag_stopped() || typed.is_some();
     if !response.dragged() {
-        return (None, let_go);
+        return crate::transform::Slid { at: None, typed, let_go };
     }
     let moved = response.interact_pointer_pos().map(|p| {
         let t = ((p.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
         if both { t * 2.0 - 1.0 } else { t }
     });
-    (moved, let_go)
+    crate::transform::Slid { at: moved, typed, let_go }
 }
 
 /// Recolor's toolbar: the Flood slider, how far from the colour under the reticle the fill
@@ -809,14 +832,17 @@ fn plugin_filter(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustSho
                 PluginControl::Slider { control } => {
                     let along = plugin_slider_along(control.clone(), control.value);
                     let reads = plugin_slider_shown(control.clone(), control.value);
-                    let (moved, let_go) =
-                        option_slider_let_go(ui, at, 500.0, &control.label, along, &reads, false, LABEL);
-                    if let Some(along) = moved {
-                        let to = plugin_slider_at(control.clone(), along);
+                    let slid = option_slider_typed(ui, at, 500.0, &control.label, along, &reads, false, LABEL);
+                    let typed = slid.typed.map(|n| {
+                        let times = if control.shown_times == 0.0 { 1.0 } else { control.shown_times };
+                        (n / times).clamp(control.least, control.most)
+                    });
+                    let to = typed.or(slid.at.map(|along| plugin_slider_at(control.clone(), along)));
+                    if let Some(to) = to {
                         session.plugin_filter_slider(control.key.clone(), to, false);
                     }
-                    if let_go {
-                        session.plugin_filter_slider(control.key.clone(), control.value, true);
+                    if slid.let_go {
+                        session.plugin_filter_slider(control.key.clone(), to.unwrap_or(control.value), true);
                     }
                 }
                 PluginControl::Switch { control } => {

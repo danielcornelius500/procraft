@@ -54,11 +54,12 @@ pub use canvas::filter_layers::{FilterReach, FilterTable, LayerFilterProgram, MO
 pub use canvas::history_file::{
     HistoryKept, HistoryNow, HistoryPiece, PendingPiece, PiecePixels, PieceReads, StepNow, fresh_history_key,
 };
+pub use canvas::layer_effects::{EFFECT_VALUES, OwnEffect};
 pub use canvas::plugin_compute::{
     COMPUTE_BUFFERS, ComputeCode, ComputeProgram, ComputeStop, ITEM_BUDGET, items_at_once, read_compute,
 };
 pub use canvas::plugin_filter::{
-    FilterCode, FilterProgram, FilterRun, read_filter, read_layer_filter, read_layer_table_filter,
+    FilterCode, FilterProgram, FilterRun, read_filter, read_layer_filter, read_layer_table_filter, read_own_filter,
 };
 pub use canvas::plugin_picture::{PictureCode, PictureProgram, PictureStop, read_picture, read_picture_given};
 pub use canvas::{

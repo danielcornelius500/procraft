@@ -132,6 +132,7 @@ mod lasso_weak_tests;
 #[cfg(target_os = "ios")]
 mod layer;
 mod layer_bundle;
+pub mod layer_effects;
 mod layer_ops;
 mod layer_store;
 mod layers;
@@ -144,6 +145,7 @@ mod links;
 mod liquify;
 mod liquify_steps;
 mod list_slider;
+mod live_link;
 mod log_notes;
 mod lost;
 #[cfg(test)]
@@ -392,8 +394,8 @@ pub use font_files::linux_font_files;
 pub use frame::{configure, screen_profile};
 pub use gallery::{
     ArtworkStore, DELETE_UNDONE, DragRest, GALLERY_MORE_ALONE, GALLERY_SPRING_MS, GalleryAction, GalleryArtwork,
-    GalleryButton, GalleryEntry, GalleryHeaderFit, GalleryPick, ZipKind, gallery_columns, gallery_header_fit,
-    gallery_pick, gallery_pick_ending, gallery_spring_ms, zip_file_kind,
+    GalleryButton, GalleryEntry, GalleryHeaderFit, GalleryPick, ZipKind, artwork_about, gallery_columns,
+    gallery_header_fit, gallery_pick, gallery_pick_ending, gallery_spring_ms, zip_file_kind,
 };
 pub use gestures::{
     GestureOption, GesturePurpose, GestureSettings, KeptGestures, MAX_DELAY_S, MIN_DELAY_S, ModifyTap, Trigger,
@@ -1280,6 +1282,9 @@ pub(crate) struct State {
     /// What of the open transform's layers is painted on the canvas, as it began (where the
     /// paint kept off the canvas is moved from with it).
     transform_visible: procraft_engine::geom::IRect,
+    /// The layers it moves whole whose paint is repeated by an array of their own: what is repeated
+    /// is where the transform has it.
+    transform_arrays: Vec<procraft_engine::document::LayerId>,
     /// Paint a transform moves off the canvas is kept with its layer (a setting, off: cut off).
     keep_off_canvas: bool,
     /// Saves leave the undo history out ([`CanvasSession::set_keep_history`]).
@@ -4015,6 +4020,7 @@ impl CanvasSession {
             revision: 0,
             transform: None,
             transform_visible: procraft_engine::geom::IRect::EMPTY,
+            transform_arrays: Vec::new(),
             keep_off_canvas: false,
             forgets_history: false,
             transform_items: None,

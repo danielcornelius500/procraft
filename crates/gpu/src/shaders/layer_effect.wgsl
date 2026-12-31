@@ -1,0 +1,161 @@
+// A layer's own effects (canvas/layer_effects.rs): each pass reads what the layer shows so far, or a
+// pass before it, and writes one texture. Everything premultiplied. Past the canvas's edge, the edge.
+
+struct Effect {
+    // the effect's colour (straight) and how strong it is
+    colour: vec4<f32>,
+    // (offset x, y, size, unused), canvas pixels
+    shape: vec4<f32>,
+    // (the canvas's width, height, unused, unused)
+    size: vec4<f32>,
+    // (1 down the canvas, 0 across it; 1 for what is inside the paint, 0 about it; unused; unused)
+    way: vec4<f32>,
+}
+
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var smoothly: sampler;
+@group(0) @binding(2) var other: texture_2d<f32>;
+@group(1) @binding(0) var<uniform> u: Effect;
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn within(p: vec2<i32>) -> vec2<i32> {
+    return clamp(p, vec2<i32>(0), vec2<i32>(u.size.xy) - vec2<i32>(1));
+}
+
+// `source` at `at`, between its pixels; past the canvas's edge, the edge.
+fn between(at: vec2<f32>) -> vec4<f32> {
+    let to = clamp(at, vec2<f32>(0.5), u.size.xy - vec2<f32>(0.5));
+    return textureSampleLevel(source, smoothly, to / vec2<f32>(textureDimensions(source)), 0.0);
+}
+
+fn step_way() -> vec2<i32> {
+    return select(vec2<i32>(1, 0), vec2<i32>(0, 1), u.way.x > 0.5);
+}
+
+// A Gaussian blur one way, as far as the size each way.
+@fragment
+fn fs_blur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let size = clamp(u.shape.z, 0.0, 256.0);
+    let reach = i32(ceil(size));
+    let along = vec2<f32>(step_way());
+    var sum = textureLoad(source, p, 0);
+    var weights = 1.0;
+    let k = -0.5 * 6.25 / max(size * size, 1e-4);
+    // (two pixels in one read, between them by how much each counts)
+    for (var i = 1; i <= reach; i += 2) {
+        let a = exp(k * f32(i * i));
+        let b = select(0.0, exp(k * f32((i + 1) * (i + 1))), i < reach);
+        let w = a + b;
+        let far = along * (f32(i) + b / max(w, 1e-20));
+        sum += (between(pos.xy + far) + between(pos.xy - far)) * w;
+        weights += 2.0 * w;
+    }
+    return sum / weights;
+}
+
+// How covered a pixel is, or how clear of paint where the inside is measured.
+fn covered(c: vec4<f32>) -> f32 {
+    return select(c.a, 1.0 - c.a, u.way.y > 0.5);
+}
+
+const FAINTEST: f32 = 0.1;
+
+// Across: how far along its row the nearest covered pixel is, and how covered that is.
+@fragment
+fn fs_near(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let reach = i32(ceil(clamp(u.shape.z, 0.0, 200.0))) + 1;
+    let here = covered(textureLoad(source, p, 0));
+    if (here >= 0.999) {
+        return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+    }
+    var best = 1.0e6;
+    var found = vec2<f32>(1.0, 0.0);
+    if (here > FAINTEST) {
+        best = -here;
+        found = vec2<f32>(0.0, here);
+    }
+    for (var i = 1; i <= reach; i++) {
+        if (f32(i) - 1.0 >= best) {
+            break;
+        }
+        let a = covered(textureLoad(source, within(p + vec2<i32>(i, 0)), 0));
+        let b = covered(textureLoad(source, within(p - vec2<i32>(i, 0)), 0));
+        let c = max(a, b);
+        if (c > FAINTEST && f32(i) - c < best) {
+            best = f32(i) - c;
+            found = vec2<f32>(f32(i) / 255.0, c);
+        }
+    }
+    return vec4<f32>(found, 0.0, 1.0);
+}
+
+fn over(top: vec4<f32>, below: vec4<f32>) -> vec4<f32> {
+    return top + below * (1.0 - top.a);
+}
+
+// How much of a line under the paint shows at p, where the paint is `a` there: all of it about the
+// paint and under its edge, none under thin paint further in, which the line would be seen through.
+fn at_edge(p: vec2<i32>, a: f32) -> f32 {
+    if (a <= FAINTEST || a >= 0.999) {
+        return 1.0;
+    }
+    var depth = 4.0;
+    for (var y = -3; y <= 3; y++) {
+        for (var x = -3; x <= 3; x++) {
+            if (textureLoad(source, within(p + vec2<i32>(x, y)), 0).a <= FAINTEST) {
+                depth = min(depth, length(vec2<f32>(f32(x), f32(y))));
+            }
+        }
+    }
+    return 1.0 - clamp((depth - 1.5) / 1.5, 0.0, 1.0);
+}
+
+// Down, on `other` made by fs_near: how far the paint's edge is, and the outline that makes.
+@fragment
+fn fs_outline(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let was = textureLoad(source, p, 0);
+    let width = clamp(u.shape.z, 0.0, 200.0);
+    let reach = i32(ceil(width)) + 1;
+    var near = 1.0e6;
+    for (var i = -reach; i <= reach; i++) {
+        let found = textureLoad(other, within(p + vec2<i32>(0, i)), 0).rg;
+        if (found.g > 0.0) {
+            near = min(near, length(vec2<f32>(round(found.r * 255.0), f32(i))) - found.g + 0.5);
+        }
+    }
+    let cover = clamp(width - near + 0.5, 0.0, 1.0) * u.colour.a;
+    let line = vec4<f32>(u.colour.rgb, 1.0) * cover;
+    if (u.way.y > 0.5) {
+        return over(line * was.a, was) * vec4<f32>(1.0, 1.0, 1.0, 0.0) + vec4<f32>(0.0, 0.0, 0.0, was.a);
+    }
+    return over(was, line * at_edge(p, was.a));
+}
+
+// A shadow or a glow, of `other`, the paint blurred: under the paint, or over it within its edges.
+@fragment
+fn fs_cast(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let was = textureLoad(source, p, 0);
+    let a = textureLoad(other, within(p - vec2<i32>(round(u.shape.xy))), 0).a;
+    if (u.way.y > 0.5) {
+        let k = clamp((1.0 - a) * u.colour.a * u.way.z, 0.0, 1.0);
+        return vec4<f32>(mix(was.rgb, u.colour.rgb * was.a, k), was.a);
+    }
+    let k = clamp(a * u.way.z, 0.0, 1.0) * u.colour.a;
+    return over(was, vec4<f32>(u.colour.rgb, 1.0) * k);
+}
+
+// One colour over the paint, its shape kept.
+@fragment
+fn fs_colour(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let was = textureLoad(source, vec2<i32>(pos.xy), 0);
+    return vec4<f32>(mix(was.rgb, u.colour.rgb * was.a, u.colour.a), was.a);
+}

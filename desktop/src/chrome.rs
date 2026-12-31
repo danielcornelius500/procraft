@@ -31,6 +31,7 @@ pub enum BarButton {
     Gradient,
     Text,
     Array,
+    Symmetry,
     Tile,
     Paint,
     Smudge,
@@ -51,6 +52,8 @@ pub struct Lit {
     pub drawing: bool,
     /// The canvas is painted as a seamless tile.
     pub tile: bool,
+    /// Strokes are drawn with symmetry.
+    pub symmetry: bool,
     /// A panel takes the highlight from the current tool while open.
     pub panel_open: bool,
 }
@@ -73,11 +76,12 @@ impl Bar {
 
 /// The buttons past Transform's, where the bar has room: what they open, and their glyphs (each in a
 /// frame of 24).
-const DRAWING: [(BarButton, icons::Icon); 5] = [
+const DRAWING: [(BarButton, icons::Icon); 6] = [
     (BarButton::Shapes, crate::draw_tool::SHAPES_ICON),
     (BarButton::Gradient, crate::draw_tool::GRADIENT_ICON),
     (BarButton::Text, crate::draw_tool::TEXT_ICON),
     (BarButton::Array, crate::array_tool::ARRAY_ICON),
+    (BarButton::Symmetry, crate::symmetry::ICON),
     (BarButton::Tile, crate::draw_tool::TILE_ICON),
 ];
 
@@ -172,7 +176,11 @@ pub fn top_bar(ui: &mut Ui, look: &mut Look, tool: ToolKind, colour: Color32, br
             }
             let rect = button(x, pc::BAR_BUTTON_WIDTH);
             tap(ui, *which, rect);
-            let on = *which == BarButton::Tile && lit.tile;
+            let on = match which {
+                BarButton::Tile => lit.tile,
+                BarButton::Symmetry => lit.symmetry,
+                _ => false,
+            };
             let l = highlight(&ctx, ui.scope_id().with(("lit", which)), on);
             let disc = mix(argb(pc::ACTION_DISC), argb(pc::BAR_GLYPH_SELECTED), l);
             ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, disc);

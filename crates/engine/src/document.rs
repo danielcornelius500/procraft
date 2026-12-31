@@ -524,6 +524,10 @@ pub struct Layer {
     /// The layers it is linked with: what is painted on one of them is painted on them all.
     #[serde(default, deserialize_with = "or_default", skip_serializing_if = "Option::is_none")]
     pub link: Option<LayerLink>,
+    /// What its paint is shown run through, the first first: filters, shadows, outlines. Its own
+    /// pixels stay as they are painted.
+    #[serde(default, deserialize_with = "or_default", skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<LayerEffect>,
     /// Numbers plugins keep with the layer, each by the plugin's id (a colour label's, say): saved
     /// and undone with it, gone with it, and kept as they are while their plugin is off or gone.
     #[serde(default, deserialize_with = "or_default", skip_serializing_if = "BTreeMap::is_empty")]
@@ -576,8 +580,39 @@ pub struct LayerFilter {
     pub tables: BTreeMap<String, Vec<f32>>,
 }
 
+/// One of the effects a layer's paint is shown through: a filter and its values, as a filter layer
+/// keeps them, how much of it shows, and whether it does.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LayerEffect {
+    /// Its own among its layer's effects, the same as they are moved.
+    pub id: u32,
+    pub filter: LayerFilter,
+    #[serde(default = "yes")]
+    pub on: bool,
+    #[serde(default = "whole")]
+    pub opacity: f32,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn whole() -> f32 {
+    1.0
+}
+
+impl LayerEffect {
+    /// Whether it changes what its layer shows.
+    pub fn shows(&self) -> bool {
+        self.on && self.opacity > 0.0
+    }
+}
+
+/// The most effects a layer has.
+pub const MOST_EFFECTS: usize = 24;
+
 /// The most values a filter layer keeps, and the longest key and filter name.
-pub const MOST_FILTER_VALUES: usize = 16;
+pub const MOST_FILTER_VALUES: usize = 32;
 const MOST_FILTER_KEY: usize = 64;
 const MOST_FILTER_NAME: usize = 256;
 /// The most lists an editor sets on a filter layer, and the most numbers in each.
@@ -609,6 +644,29 @@ impl LayerFilter {
             self.values.insert(key.to_owned(), value);
         }
         fits
+    }
+
+    /// Its values as the canvas they are on is cropped, resized or flipped by `m`: places go where
+    /// `m` takes them, and what is measured in pixels grows with it.
+    fn carried(&mut self, m: crate::geom::Affine) {
+        let grown = (m.a * m.d - m.b * m.c).abs().sqrt();
+        if !grown.is_finite() || grown <= 0.0 {
+            return;
+        }
+        if let Some((array, middle)) = crate::array::Array::kept(self) {
+            array.carried(m).keep(m.apply(middle), self);
+            return;
+        }
+        for key in ["size", "distance"] {
+            if let Some(v) = self.values.get_mut(key) {
+                *v *= grown;
+            }
+        }
+        if let (Some(x), Some(y)) = (self.value("touch_x"), self.value("touch_y")) {
+            let at = m.apply(crate::geom::Vec2::new(x, y));
+            self.set("touch_x", at.x);
+            self.set("touch_y", at.y);
+        }
     }
 
     /// Value `key`, if it keeps one.
@@ -677,6 +735,7 @@ impl Layer {
             filter: None,
             marks: BTreeMap::new(),
             link: None,
+            effects: Vec::new(),
             outside: None,
         }
     }
@@ -1041,6 +1100,7 @@ impl Document {
         for layer in &mut self.layers {
             layer.text = layer.text.take().map(|text| text.transformed(m));
             layer.link = layer.link.map(|link| link.moved(m));
+            layer.effects.iter_mut().for_each(|e| e.filter.carried(m));
         }
     }
 
@@ -1815,6 +1875,64 @@ impl Document {
     /// layer or the list isn't kept (see [`LayerFilter::set_table`]).
     pub fn set_filter_table(&mut self, id: LayerId, key: &str, numbers: &[f32]) -> bool {
         self.layer_mut(id).and_then(|l| l.filter.as_mut()).is_some_and(|f| f.set_table(key, numbers))
+    }
+
+    /// Whether layer `id` can have effects: a layer of paint or text, not a group, a mask or a
+    /// filter layer.
+    pub fn takes_effects(&self, id: LayerId) -> bool {
+        self.layer(id).is_some_and(|l| l.kind == LayerKind::Paint && l.filter.is_none())
+    }
+
+    /// Adds `filter` to layer `id`'s effects, over those it has; its own id there. None, changing
+    /// nothing, where the layer takes no more.
+    pub fn add_effect(&mut self, id: LayerId, filter: LayerFilter) -> Option<u32> {
+        if !self.takes_effects(id) {
+            return None;
+        }
+        let effects = &mut self.layer_mut(id)?.effects;
+        if effects.len() >= MOST_EFFECTS {
+            return None;
+        }
+        let new = effects.iter().map(|e| e.id).max().unwrap_or(0).checked_add(1)?;
+        effects.push(LayerEffect { id: new, filter, on: true, opacity: 1.0 });
+        Some(new)
+    }
+
+    /// Layer `id`'s effects set to `effects` (the most a layer has, at most); false, changing
+    /// nothing, where it can have none.
+    pub fn set_effects(&mut self, id: LayerId, mut effects: Vec<LayerEffect>) -> bool {
+        if !self.takes_effects(id) {
+            return false;
+        }
+        effects.truncate(MOST_EFFECTS);
+        self.layer_mut(id).map(|l| l.effects = effects).is_some()
+    }
+
+    /// Effect `effect` of layer `id`, to change.
+    pub fn effect_mut(&mut self, id: LayerId, effect: u32) -> Option<&mut LayerEffect> {
+        self.layer_mut(id)?.effects.iter_mut().find(|e| e.id == effect)
+    }
+
+    /// Takes effect `effect` off layer `id`; false if it has none such.
+    pub fn remove_effect(&mut self, id: LayerId, effect: u32) -> bool {
+        let Some(layer) = self.layer_mut(id) else { return false };
+        let had = layer.effects.len();
+        layer.effects.retain(|e| e.id != effect);
+        layer.effects.len() != had
+    }
+
+    /// Moves effect `effect` of layer `id` to place `to` among its effects (0 the first the paint
+    /// goes through); false if it was there, or there is none such.
+    pub fn move_effect(&mut self, id: LayerId, effect: u32, to: usize) -> bool {
+        let Some(layer) = self.layer_mut(id) else { return false };
+        let Some(at) = layer.effects.iter().position(|e| e.id == effect) else { return false };
+        let to = to.min(layer.effects.len().saturating_sub(1));
+        if to == at {
+            return false;
+        }
+        let moved = layer.effects.remove(at);
+        layer.effects.insert(to, moved);
+        true
     }
 
     /// Filter layer `id`'s filter put back as `filter` (its values as they were); false, changing
@@ -2800,6 +2918,34 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_s_effects_are_added_moved_and_taken_off_and_come_back_from_a_file() {
+        let mut d = Document::new(64, 64);
+        let layer = d.current();
+        let named = |n: &str| LayerFilter::new(n, [("value".to_owned(), 0.5)]);
+        let a = d.add_effect(layer, named("a")).unwrap();
+        let b = d.add_effect(layer, named("b")).unwrap();
+        let c = d.add_effect(layer, named("c")).unwrap();
+        let order = |d: &Document| d.layer(layer).unwrap().effects.iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(order(&d), [a, b, c]);
+        assert!(d.move_effect(layer, c, 0) && !d.move_effect(layer, c, 0));
+        assert_eq!(order(&d), [c, a, b]);
+        assert!(d.move_effect(layer, c, 99));
+        assert_eq!(order(&d), [a, b, c]);
+        d.effect_mut(layer, b).unwrap().on = false;
+        let back: Document = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(back.layer(layer).unwrap().effects, d.layer(layer).unwrap().effects);
+        assert!(d.remove_effect(layer, b) && !d.remove_effect(layer, b));
+        // a new one's id is none of those there
+        let e = d.add_effect(layer, named("e")).unwrap();
+        assert!(![a, c].contains(&e));
+        while d.add_effect(layer, named("more")).is_some() {}
+        assert_eq!(order(&d).len(), MOST_EFFECTS);
+        // a filter layer, or a group, has none
+        let filter = d.add_filter_layer(named("f"), "F");
+        assert_eq!(d.add_effect(filter, named("a")), None);
+    }
+
+    #[test]
     fn a_frame_held_longer_stays_held_as_its_group_is_flattened() {
         let mut d = Document::new(16, 16);
         let top = d.add_layer();
@@ -2856,7 +3002,7 @@ mod tests {
         assert!(d.set_filter_value(f, "value", -0.5));
         assert!(!d.set_filter_value(f, "value", f32::INFINITY));
         assert!(!d.set_filter_value(base, "value", 0.1), "an ordinary layer keeps none");
-        for k in 0..20 {
+        for k in 0..40 {
             d.set_filter_value(f, &format!("k{k}"), 1.0);
         }
         assert_eq!(d.layer(f).unwrap().filter.as_ref().unwrap().values.len(), MOST_FILTER_VALUES);
