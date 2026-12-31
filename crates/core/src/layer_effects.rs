@@ -756,7 +756,7 @@ fn array_filter(array: &Array, middle: Vec2) -> LayerFilter {
     filter
 }
 
-fn gradient_filter(gradient: &Gradient, inside: bool) -> LayerFilter {
+pub(crate) fn gradient_filter(gradient: &Gradient, inside: bool) -> LayerFilter {
     let mut filter = LayerFilter::new(gradient_fill::EFFECT, []);
     gradient.keep(inside, &mut filter);
     filter

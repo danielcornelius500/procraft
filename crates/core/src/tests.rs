@@ -31981,7 +31981,7 @@ fn shapes_and_gradients_are_drawn_on_as_one_step_each() {
     };
     let paint = Paint { fill: Some(0xFF0000), outline: None, width: 0.0, opacity: 1.0 };
     let layers = s.layers().len();
-    let id = s.draw_figure(&figure, &paint, "Rectangle").unwrap();
+    let id = s.draw_figure(&figure, &paint, "Rectangle", None).unwrap();
     assert_eq!(s.layers().len(), layers + 1);
     let full = IRect::from_size(64, 64);
     let part = |id: u64| s.shared.lock().layer_part(LayerId(id), full).unwrap();
@@ -32017,6 +32017,22 @@ fn shapes_and_gradients_are_drawn_on_as_one_step_each() {
     assert!(at(&px, 2, 2)[3].abs_diff(128) <= 1);
     assert!(s.draw_gradient(&g, Some("Gradient")));
     assert_eq!(s.layers().len(), layers + 2);
+    s.undo();
+    assert_eq!(s.layers().len(), layers + 1);
+    // a shape filled with one keeps it as its layer's effect, its outline on a layer over it: one step
+    let paint = Paint { fill: Some(0xFF0000), outline: Some(0x00FF00), width: 2.0, opacity: 1.0 };
+    g.opacity = 1.0;
+    let id = s.draw_figure(&figure, &paint, "Rectangle", Some((&g, "Outline"))).unwrap();
+    let now = s.layers();
+    assert_eq!((now.len(), now.iter().find(|l| l.current).map(|l| l.id)), (layers + 3, Some(id)));
+    assert!(now.iter().any(|l| l.name == "Outline"));
+    let effects = s.layer_effects();
+    assert_eq!(
+        effects.get(&id).map(|e| e.iter().map(|e| e.kind.clone()).collect::<Vec<_>>()).unwrap(),
+        [procraft_engine::gradient_fill::EFFECT]
+    );
+    assert_eq!(at(&part(id), 30, 20), [255; 4]);
+    assert_eq!(s.painted_corners(Some(id)), Some((Vec2::new(20.0, 15.0), Vec2::new(40.0, 25.0))));
     s.undo();
     assert_eq!(s.layers().len(), layers + 1);
 }

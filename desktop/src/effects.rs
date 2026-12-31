@@ -1,11 +1,10 @@
-//! A layer's own effects in the layers panel: a short row for each under the layer's, the last its
-//! paint goes through on top, as layers lie. A tap on one opens its settings under it, its box shows
-//! or hides it, its grip drags it up or down; over a layer with others clipped to it, an icon has the
-//! effect go under them, leave them alone or lie over them too. Under them all, a menu for them all.
-//! They are added from the Adjustments menu, and show while the layer's "fx" mark, on its thumbnail,
-//! has them open.
-
-use std::collections::HashSet;
+//! A layer's own effects in the layers panel: put away under its "fx" mark, on its thumbnail, which
+//! lists them, one layer's at a time: a short row for each, the last its paint goes through on top, as
+//! layers lie. A tap on one opens its settings under it, its box shows or hides it, its grip drags it up
+//! or down, and slid to either side it shows what else can be done with it; over a layer with others
+//! clipped to it, an icon has the effect go under them, leave them alone or lie over them too. The mark
+//! held, or pressed with the other button, has a menu for them all. They are added from the Adjustments
+//! menu.
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use procraft_core::layer_effects::{EffectControl, EffectInfo, clip_ways};
@@ -21,7 +20,13 @@ use crate::menu::{self, Entry, Menu};
 use crate::panel::{self, PANEL_TITLE};
 use crate::transform::{Slid, menu_slider_let_go, menu_slider_typed, switch};
 
-const ROW: f32 = 40.0;
+const ROW: f32 = 34.0;
+/// The buttons beside a row slid aside, and how far it goes for them.
+const AWAY: f32 = 64.0;
+const REACH: f32 = AWAY * 4.0 + 2.0;
+/// A press that has moved this far sideways slides its row; let go this far on, it stays there.
+const SLIDES: f32 = 6.0;
+const STAYS: f32 = 26.0;
 const GAP: f32 = 1.0;
 /// How far in the rows lie under their layer's.
 const INDENT: f32 = 20.0;
@@ -32,6 +37,7 @@ const CHECK: Themed = Themed(0xFFC7_C7C7, 0xFF57_5757);
 const LINE: Themed = Themed(0xFF48_484A, 0xFFC6_C6C8);
 const EDGE: Themed = Themed(0x40FF_FFFF, 0x4000_0000);
 const DANGER: u32 = 0xFFFF_473D;
+const AWAY_FILL: Themed = Themed(0xFF3F_3F42, 0xFFC9_C9CC);
 
 /// How an effect goes with what is clipped to its layer: under it, beside it, over it. The clipped
 /// layer is the smaller square, the effect the larger.
@@ -102,6 +108,14 @@ struct Dragged {
     y: f32,
 }
 
+/// An effect's row being slid aside: how far it was as it was taken, and how far it has gone.
+struct Sliding {
+    layer: u64,
+    effect: u32,
+    from: f32,
+    by: f32,
+}
+
 /// A curve while one of its points is held.
 struct Curving {
     effect: u32,
@@ -111,12 +125,19 @@ struct Curving {
 
 #[derive(Default)]
 pub struct EffectsList {
-    /// The layers whose effects are listed.
-    open: HashSet<u64>,
+    /// The layer whose effects are listed.
+    open: Option<u64>,
     /// The effect whose settings show.
     chosen: Option<(u64, u32)>,
     picking: Option<Picking>,
     dragged: Option<Dragged>,
+    sliding: Option<Sliding>,
+    /// The effect slid aside, and whether to the right.
+    aside: Option<(u64, u32, bool)>,
+    /// The interface's pass the list was last looked at in: put away once the panel has been closed.
+    pass: u64,
+    /// It was told that rows slide.
+    told: bool,
     channel: usize,
     curving: Option<Curving>,
     menu: Menu,
@@ -150,7 +171,7 @@ fn control_height(c: &EffectControl) -> f32 {
 }
 
 fn settings_height(e: &EffectInfo) -> f32 {
-    e.controls.iter().map(control_height).sum::<f32>() + SLIDER + PLAIN
+    e.controls.iter().map(control_height).sum::<f32>() + SLIDER
 }
 
 /// Where among `middles` (the rows', from the top; the dragged one's `from`th) a row let go at `y`
@@ -172,7 +193,16 @@ fn reading(v: f32, times: f32, unit: &str) -> String {
 impl EffectsList {
     pub fn forget(&mut self) {
         let copied = std::mem::take(&mut self.copied);
-        *self = EffectsList { copied, ..EffectsList::default() };
+        *self = EffectsList { copied, told: self.told, ..EffectsList::default() };
+    }
+
+    /// The panel shows: the list is as it was left only while it has been open since.
+    pub fn looked_at(&mut self, ctx: &egui::Context) {
+        let pass = ctx.cumulative_pass_nr();
+        if pass > self.pass + 2 && !self.reveal {
+            (self.open, self.chosen, self.aside) = (None, None, None);
+        }
+        self.pass = pass;
     }
 
     pub fn modal(&self) -> bool {
@@ -184,38 +214,40 @@ impl EffectsList {
     }
 
     pub fn is_open(&self, layer: u64) -> bool {
-        self.open.contains(&layer)
+        self.open == Some(layer)
     }
 
     pub fn toggle(&mut self, layer: u64) {
-        if !self.open.remove(&layer) {
-            self.open.insert(layer);
+        self.open = (self.open != Some(layer)).then_some(layer);
+        (self.chosen, self.aside) = (None, None);
+        if self.open.is_some() && !std::mem::replace(&mut self.told, true) {
+            self.said = Some(tr("Swipe an effect for more"));
         }
-    }
-
-    /// Lists layer `layer`'s effects.
-    pub fn list(&mut self, layer: u64) {
-        self.open.insert(layer);
     }
 
     /// Lists layer `layer`'s effects with the settings of `effect` open, brought into view.
     pub fn show_settings(&mut self, layer: u64, effect: u32) {
-        self.open.insert(layer);
+        self.open = Some(layer);
         self.chosen = Some((layer, effect));
+        self.aside = None;
         self.reveal = true;
     }
 
-    pub fn paste(&mut self, session: &CanvasSession, layer: u64) {
-        if session.paste_layer_effects(layer, &self.copied) {
-            self.open.insert(layer);
-        }
+    /// Opens the menu for all of layer `layer`'s effects, under `from`.
+    pub fn open_menu(&mut self, layer: u64, from: Rect) {
+        self.menu_for = Some((layer, from));
+        self.menu.open();
+    }
+
+    fn paste(&mut self, session: &CanvasSession, layer: u64) {
+        session.paste_layer_effects(layer, &self.copied);
     }
 
     /// How tall layer `layer`'s effects are under its row.
     pub fn height(&self, layer: u64, effects: Option<&Vec<EffectInfo>>) -> f32 {
-        let Some(effects) = effects.filter(|e| !e.is_empty() && self.open.contains(&layer)) else { return 0.0 };
+        let Some(effects) = effects.filter(|e| !e.is_empty() && self.open == Some(layer)) else { return 0.0 };
         let settings: f32 = effects.iter().filter(|e| self.chosen == Some((layer, e.id))).map(settings_height).sum();
-        (ROW + GAP) * (effects.len() + 1) as f32 + settings
+        (ROW + GAP) * effects.len() as f32 + settings
     }
 
     /// The effects of layer `layer`, laid out where `ui` has got to; whether others are clipped to it.
@@ -236,13 +268,16 @@ impl EffectsList {
             let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
             ui.add_space(GAP);
             let all = all.with_min_x(all.left() + INDENT);
-            ui.painter().rect_filled(all, 0, argb(if chosen { OPEN_FILL } else { FILL }));
             let row = all.with_max_y(all.top() + ROW);
             middles.push(row.center().y);
             tops.push(all.top());
             let mut inner = ui.new_child(UiBuilder::new().id_salt(("effect", layer, e.id)).max_rect(all));
             inner.set_clip_rect(all.intersect(ui.clip_rect()));
-            self.row(&mut inner, look, session, layer, e, row, clipped_to);
+            let slide = self.slide(&inner, session, layer, e, row);
+            let moved = row.translate(vec2(slide, 0.0));
+            inner.painter().rect_filled(moved, 0, argb(if chosen { OPEN_FILL } else { FILL }));
+            inner.painter().rect_filled(all.with_min_y(row.bottom()), 0, argb(OPEN_FILL));
+            self.row(&mut inner, look, session, layer, e, moved, clipped_to);
             if chosen {
                 if std::mem::take(&mut self.reveal) {
                     ui.scroll_to_rect(all, None);
@@ -251,7 +286,78 @@ impl EffectsList {
             }
         }
         self.reorder(ui, session, layer, effects, &middles, &tops);
-        self.last_row(ui, layer);
+    }
+
+    /// How far effect `e`'s row is slid aside, the buttons it slides off drawn where they show and what is
+    /// tapped of them done.
+    fn slide(&mut self, ui: &Ui, session: &CanvasSession, layer: u64, e: &EffectInfo, row: Rect) -> f32 {
+        let me = |s: &Sliding| (s.layer, s.effect) == (layer, e.id);
+        let rest = match self.aside {
+            Some((l, id, right)) if (l, id) == (layer, e.id) => {
+                if right {
+                    REACH
+                } else {
+                    -REACH
+                }
+            }
+            _ => 0.0,
+        };
+        let held = self.sliding.as_ref().filter(|s| me(s)).map(|s| (s.from + s.by).clamp(-REACH, REACH));
+        let id = ui.scope_id().with("slide");
+        let slide = match held {
+            Some(to) => ui.ctx().animate_value_with_time(id, to, 0.0),
+            None => ui.ctx().animate_value_with_time(id, rest, 0.16),
+        };
+        if held.is_some() && !ui.input(|i| i.pointer.any_down()) {
+            // on the way it went, if it went far enough; else back as it was
+            if let Some(s) = self.sliding.take() {
+                self.aside = match () {
+                    () if s.from != 0.0 && s.by.abs() > 4.0 => None,
+                    () if s.by.abs() > STAYS => Some((layer, e.id, s.by > 0.0)),
+                    () => self.aside,
+                };
+            }
+            ui.ctx().request_repaint();
+        }
+        if slide.abs() < 0.5 {
+            return 0.0;
+        }
+        let shown = if slide > 0.0 { row.with_max_x(row.left() + slide) } else { row.with_min_x(row.right() + slide) };
+        let left = if slide > 0.0 { row.left() } else { row.right() - REACH + 2.0 };
+        let painter = ui.painter().with_clip_rect(shown.intersect(ui.clip_rect()));
+        let does = [message!("Reset"), message!("Duplicate"), message!("Apply"), message!("Delete")];
+        for (n, label) in does.into_iter().enumerate() {
+            let at = Rect::from_min_size(pos2(left + AWAY * n as f32, row.top()), vec2(AWAY - 2.0, row.height()));
+            let danger = label == "Delete";
+            painter.rect_filled(at, 6, if danger { argb(DANGER) } else { argb(AWAY_FILL) });
+            let ink = if danger { Color32::WHITE } else { argb(PANEL_TITLE) };
+            text_in(&painter, at.center(), Align2::CENTER_CENTER, tr(label), 13.0, Weight::Medium, ink, AWAY - 8.0);
+            let seen = at.intersect(shown);
+            if held.is_some()
+                || !seen.is_positive()
+                || !ui.interact(seen, ui.scope_id().with(("aside", label)), Sense::click()).clicked()
+            {
+                continue;
+            }
+            self.aside = None;
+            match label {
+                "Reset" => _ = session.reset_layer_effect(layer, e.id),
+                "Duplicate" => _ = session.duplicate_layer_effect(layer, e.id),
+                "Apply" => {
+                    // made part of the paint for good; what comes before it then goes over it
+                    let reordered = session.applies_out_of_order(layer, e.id);
+                    if session.apply_layer_effect(layer, e.id) {
+                        self.chosen = None;
+                        self.said = reordered.then(|| tr("Applied under the layer\u{2019}s other effects"));
+                    }
+                }
+                _ => {
+                    session.remove_layer_effect(layer, e.id);
+                    self.chosen = None;
+                }
+            }
+        }
+        slide
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -267,8 +373,32 @@ impl EffectsList {
     ) {
         let held = self.dragged.as_ref().is_some_and(|d| (d.layer, d.effect) == (layer, e.id));
         let ink = if e.on && !held { argb(PANEL_TITLE) } else { argb(FAINT) };
-        let whole = ui.interact(row, ui.scope_id().with("row"), Sense::click());
-        if whole.clicked() {
+        let whole = ui.interact(row, ui.scope_id().with("row"), Sense::click_and_drag());
+        let aside = self.aside.is_some_and(|(l, id, _)| (l, id) == (layer, e.id));
+        if whole.secondary_clicked() {
+            self.aside = if aside { None } else { Some((layer, e.id, false)) };
+        } else if whole.dragged() && self.sliding.is_none() {
+            let far = whole.total_drag_delta().unwrap_or_default();
+            if far.x.abs() > SLIDES && far.x.abs() > far.y.abs() {
+                let from = match self.aside {
+                    Some((.., right)) if aside => {
+                        if right {
+                            REACH
+                        } else {
+                            -REACH
+                        }
+                    }
+                    _ => 0.0,
+                };
+                self.sliding = Some(Sliding { layer, effect: e.id, from, by: far.x });
+            }
+        } else if let Some(s) = self.sliding.as_mut().filter(|s| (s.layer, s.effect) == (layer, e.id)) {
+            s.by = whole.total_drag_delta().map_or(s.by, |far| far.x);
+        }
+        if whole.clicked() && aside {
+            self.aside = None;
+        } else if whole.clicked() {
+            self.aside = None;
             self.chosen = (self.chosen != Some((layer, e.id))).then_some((layer, e.id));
         }
         // the grip: two short lines
@@ -356,21 +486,6 @@ impl EffectsList {
             self.dragged = None;
         }
         ui.ctx().request_repaint();
-    }
-
-    /// Under the effects: the menu for them all.
-    fn last_row(&mut self, ui: &mut Ui, layer: u64) {
-        let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-        ui.add_space(GAP);
-        let row = all.with_min_x(all.left() + INDENT);
-        ui.painter().rect_filled(row, 0, argb(FILL));
-        for dx in [-6.0, 0.0, 6.0] {
-            ui.painter().circle_filled(row.center() + vec2(dx, 0.0), 1.8, argb(CHECK));
-        }
-        if ui.interact(row, ui.scope_id().with(("effects menu", layer)), Sense::click()).clicked() {
-            self.menu_for = Some((layer, row));
-            self.menu.open();
-        }
     }
 
     fn settings(&mut self, ui: &mut Ui, session: &CanvasSession, layer: u64, e: &EffectInfo, rect: Rect) {
@@ -461,31 +576,6 @@ impl EffectsList {
         let (slid, let_go) = menu_slider_let_go(ui, at, tr("Opacity"), e.opacity, &shown);
         if slid.is_some() || let_go {
             session.set_layer_effect_opacity(layer, e.id, slid.unwrap_or(e.opacity), let_go);
-        }
-        let at = next(PLAIN);
-        ui.painter().line_segment([at.left_top(), at.right_top()], Stroke::new(1.0, argb(LINE)));
-        let wide = at.width() / 4.0;
-        let part = |n: f32| Rect::from_min_size(pos2(at.left() + wide * n, at.top()), vec2(wide, at.height()));
-        let ink = argb(PANEL_TITLE);
-        if button(ui, part(0.0), tr("Reset"), ink, "reset") {
-            session.reset_layer_effect(layer, e.id);
-        }
-        if button(ui, part(1.0), tr("Duplicate"), ink, "duplicate")
-            && let Some(copy) = session.duplicate_layer_effect(layer, e.id)
-        {
-            self.chosen = Some((layer, copy));
-        }
-        // made part of the paint for good; what comes before it then goes over it
-        if button(ui, part(2.0), tr("Apply"), ink, "apply") {
-            let reordered = session.applies_out_of_order(layer, e.id);
-            if session.apply_layer_effect(layer, e.id) {
-                self.chosen = None;
-                self.said = reordered.then(|| tr("Applied under the layer\u{2019}s other effects"));
-            }
-        }
-        if button(ui, part(3.0), tr("Delete"), argb(DANGER), "delete") {
-            session.remove_layer_effect(layer, e.id);
-            self.chosen = None;
         }
     }
 
@@ -643,13 +733,19 @@ impl EffectsList {
     fn menu(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession, backdrops: &mut Vec<f32>) {
         let Some((layer, from)) = self.menu_for else { return };
         let ink = menu::INK;
-        let mut entries = vec![Entry::Item(&icons::MENU_DUPLICATE, message!("Copy Effects"), ink)];
+        let has = session.layer_effects().contains_key(&layer);
+        let mut entries = Vec::new();
+        if has {
+            entries.push(Entry::Item(&icons::MENU_DUPLICATE, message!("Copy Effects"), ink));
+        }
         if !self.copied.is_empty() {
             entries.push(Entry::Item(&icons::MENU_DUPLICATE, message!("Paste Effects"), ink));
         }
-        entries.push(Entry::Item(&icons::MENU_MERGE, message!("Apply All"), ink));
-        entries.push(menu::DIVIDER);
-        entries.push(Entry::Item(&icons::MENU_TRASH, message!("Delete All"), menu::DANGER));
+        if has {
+            entries.push(Entry::Item(&icons::MENU_MERGE, message!("Apply All"), ink));
+            entries.push(menu::DIVIDER);
+            entries.push(Entry::Item(&icons::MENU_TRASH, message!("Delete All"), menu::DANGER));
+        }
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
         let screen = panel::screen(ctx);
         let left = panel::within(from.right() - size.x, screen.left(), screen.right() - size.x);
@@ -727,16 +823,28 @@ fn tapped_swatch(ui: &Ui, at: Rect, color: u32, id: impl std::hash::Hash + std::
     ui.interact(at.expand(6.0), ui.scope_id().with(("swatch", Id::unique(id))), Sense::click()).clicked()
 }
 
-/// The "fx" mark on the thumbnail `thumb` of a layer with effects; whether it was tapped, to list
-/// them or put them away.
-pub fn mark(ui: &Ui, layer: u64, thumb: Rect, open: bool) -> bool {
-    let at = Rect::from_min_size(pos2(thumb.right() - 27.0, thumb.bottom() - 19.0), vec2(25.0, 17.0));
+/// What was done to an "fx" mark: tapped, or its menu asked for.
+pub enum Marked {
+    Tapped,
+    Menu(Rect),
+}
+
+/// The "fx" mark on the thumbnail `thumb` of a layer with `count` effects, which says how many: tapped, to
+/// list them or put them away; held, or pressed with the other button, for the menu of them all.
+pub fn mark(ui: &Ui, layer: u64, thumb: Rect, open: bool, count: usize) -> Option<Marked> {
+    let said = if count > 1 { format!("fx {count}") } else { "fx".to_owned() }; // i18n: literal
+    let wide = crate::look::text_width(ui.painter(), &said, 12.0, Weight::SemiBold).max(13.0) + 12.0;
+    let at = Rect::from_min_max(thumb.max - vec2(wide + 2.0, 19.0), thumb.max - vec2(2.0, 2.0));
     let fill = if open { argb(pc::ACCENT) } else { Color32::from_black_alpha(0xB0) };
     ui.painter().rect_filled(at, CornerRadius::same(5), fill);
     let line = Stroke::new(1.0, Color32::from_white_alpha(0x50));
     ui.painter().rect_stroke(at, CornerRadius::same(5), line, egui::StrokeKind::Inside);
-    text(ui.painter(), at.center(), Align2::CENTER_CENTER, "fx", 12.0, Weight::SemiBold, Color32::WHITE); // i18n: literal
-    ui.interact(at.expand(6.0), ui.scope_id().with(("effects mark", layer)), Sense::click()).clicked()
+    text(ui.painter(), at.center(), Align2::CENTER_CENTER, &said, 12.0, Weight::SemiBold, Color32::WHITE);
+    let touch = ui.interact(at.expand(6.0), ui.scope_id().with(("effects mark", layer)), Sense::click());
+    if touch.secondary_clicked() || touch.long_touched() {
+        return Some(Marked::Menu(at));
+    }
+    touch.clicked().then_some(Marked::Tapped)
 }
 
 #[cfg(test)]

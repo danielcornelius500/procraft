@@ -130,11 +130,13 @@ impl Renames {
         let does = if self.taken_back { tr("Redo") } else { tr("Undo") };
         let mut tapped = false;
         let area = Id::unique("renamed artworks"); // i18n: literal
-        egui::Area::new(area).fixed_pos(screen.min).order(Order::Middle).show(ctx, |ui| {
-            let wide = |s: &str, weight| text_width(ui.painter(), s, 15.0, weight);
-            let (words, button) = (wide(&said, Weight::Regular), wide(does, Weight::SemiBold));
-            let size = vec2(20.0 + words + 24.0 + button + 20.0, 40.0);
-            let at = Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, screen.bottom() - 58.0), size);
+        let wide = |s: &str, weight| text_width(&ctx.layer_painter(egui::LayerId::background()), s, 15.0, weight);
+        let (words, button) = (wide(&said, Weight::Regular), wide(does, Weight::SemiBold));
+        let size = vec2(20.0 + words + 24.0 + button + 20.0, 40.0);
+        let at = Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, screen.bottom() - 58.0), size);
+        // (an area takes the presses from its corner to all it holds: from the window's, it had those on the
+        // artworks up and to the left of this)
+        egui::Area::new(area).fixed_pos(at.min).constrain(false).order(Order::Middle).show(ctx, |ui| {
             ui.allocate_rect(at, Sense::click());
             ui.painter().rect_filled(at, 20, argb(CARD));
             let y = at.center().y;
