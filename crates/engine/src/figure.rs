@@ -43,6 +43,19 @@ pub struct Paint {
     pub opacity: f32,
 }
 
+impl Paint {
+    /// What of it a gradient takes, all in white: the fill, or an outline without one; and the outline that
+    /// lies over that as it is, if there is one.
+    pub fn apart(&self) -> (Paint, Option<Paint>) {
+        const WHITE: Option<u32> = Some(0xFF_FFFF);
+        match (self.fill, self.outline) {
+            (Some(_), Some(_)) => (Paint { fill: WHITE, outline: None, ..*self }, Some(Paint { fill: None, ..*self })),
+            (Some(_), None) => (Paint { fill: WHITE, ..*self }, None),
+            (None, _) => (Paint { outline: WHITE, ..*self }, None),
+        }
+    }
+}
+
 /// Points round an ellipse, along a rounded corner, and along a curve of the heart.
 const ROUND: usize = 180;
 const CORNER: usize = 14;
@@ -148,6 +161,54 @@ impl Figure {
             Some(_) if paint.width > 0.0 => band(&self.placed(self.edge()), paint.width / 2.0),
             _ => Vec::new(),
         }
+    }
+
+    /// Where a gradient of `kind` that fits it goes from and to, `turn` round from upright (radians), the
+    /// shape's own turn on top: across it from side to side, or from its middle out to its edge.
+    pub fn gradient_line(&self, kind: crate::gradient_fill::Kind, turn: f32) -> (Vec2, Vec2) {
+        use crate::gradient_fill::Kind as Way;
+        let (sin, cos) = turn.sin_cos();
+        let way = Vec2::new(-sin, cos);
+        let (a, b) = (self.half.x.abs(), self.half.y.abs());
+        let far = match kind {
+            Way::Radial | Way::Diamond if !self.open() => a.max(b),
+            _ if self.open() => a,
+            _ => a * way.x.abs() + b * way.y.abs(),
+        };
+        let way = if self.open() { Vec2::new(cos, sin) } else { way };
+        let from = if kind == Way::Linear { way * -far } else { Vec2::ZERO };
+        let ends = self.placed(vec![from, way * far]);
+        let at = |i: usize| ends.get(i).copied().unwrap_or(self.centre);
+        (at(0), at(1))
+    }
+
+    /// [`Figure::draw`], filled with `gradient` as [`Paint::apart`] says.
+    pub fn draw_filled(
+        &self,
+        paint: &Paint,
+        gradient: &crate::gradient_fill::Gradient,
+        from: Vec2,
+        scale: f32,
+        (width, height): (u32, u32),
+    ) -> Vec<u8> {
+        let (filled, outline) = paint.apart();
+        let shape = self.draw(&filled, from, scale, width, height);
+        let mut out = vec![[0u8; 4]; width as usize * height as usize];
+        gradient.draw(from, scale, width, &mut out);
+        let part = |c: u8, k: u32| ((u32::from(c) * k + 127) / 255) as u8;
+        for (px, s) in out.iter_mut().zip(shape.as_chunks::<4>().0) {
+            *px = px.map(|c| part(c, u32::from(s[3])));
+        }
+        if let Some(outline) = outline {
+            let line = self.draw(&outline, from, scale, width, height);
+            for (px, l) in out.iter_mut().zip(line.as_chunks::<4>().0) {
+                let left = 255 - u32::from(l[3]);
+                for (c, l) in px.iter_mut().zip(l) {
+                    *c = part(*c, left).saturating_add(*l);
+                }
+            }
+        }
+        out.into_flattened()
     }
 
     /// The part of it from `from` (canvas pixels), `width` by `height` pixels at `scale` pixels a
@@ -301,6 +362,37 @@ mod tests {
 
     fn alpha(px: &[u8], x: usize, y: usize) -> u8 {
         px.get((y * 200 + x) * 4 + 3).copied().unwrap()
+    }
+
+    #[test]
+    fn a_gradient_fits_the_shape_turned_with_it_and_its_outline_lies_over_it() {
+        use crate::gradient_fill::{Ends, Gradient, Kind as Way, Stop};
+        let mut f = Figure { centre: Vec2::new(50.0, 50.0), half: Vec2::new(40.0, 20.0), ..figure(Kind::Rectangle) };
+        let near = |(a, b): (Vec2, Vec2), (c, d): (Vec2, Vec2)| a.distance(c) < 0.01 && b.distance(d) < 0.01;
+        let v = Vec2::new;
+        assert!(near(f.gradient_line(Way::Linear, 0.0), (v(50.0, 30.0), v(50.0, 70.0))));
+        assert!(near(f.gradient_line(Way::Radial, 0.0), (v(50.0, 50.0), v(50.0, 90.0))));
+        f.angle = std::f32::consts::FRAC_PI_2;
+        assert!(near(f.gradient_line(Way::Linear, 0.0), (v(70.0, 50.0), v(30.0, 50.0))));
+        f.angle = 0.0;
+        let (from, to) = f.gradient_line(Way::Linear, 0.0);
+        let stop = |position, colour| Stop { position, colour, opacity: 1.0 };
+        let stops = vec![stop(0.0, [1.0, 0.0, 0.0]), stop(1.0, [0.0, 0.0, 1.0])];
+        let g = Gradient {
+            kind: Way::Linear,
+            from,
+            to,
+            stops,
+            ends: Ends::Hold,
+            reversed: false,
+            vivid: false,
+            opacity: 1.0,
+        };
+        let paint = Paint { fill: Some(0), outline: Some(0x00FF00), width: 4.0, opacity: 1.0 };
+        let px = f.draw_filled(&paint, &g, Vec2::ZERO, 1.0, (100, 100));
+        let at = |x: usize, y: usize| <[u8; 4]>::try_from(&px[(y * 100 + x) * 4..][..4]).unwrap();
+        assert!(at(50, 34)[0] > 200 && at(50, 66)[2] > 200, "{:?} {:?}", at(50, 34), at(50, 66));
+        assert_eq!((at(50, 30), at(5, 5)), ([0, 255, 0, 255], [0; 4]));
     }
 
     #[test]

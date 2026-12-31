@@ -256,6 +256,8 @@ pub struct Interface {
     guide_editor: crate::guide_editor::GuideEditor,
     draw_tool: crate::draw_tool::DrawTool,
     line_tool: crate::line_tool::LineTool,
+    /// How many of the tools past Transform the top bar has room for.
+    tools_on_bar: usize,
     /// The artwork's folder in the gallery.
     pub artwork_dir: Option<String>,
     /// Layers lifted out of the layers panel, held by the pointer (across the gallery, into
@@ -421,6 +423,7 @@ impl Interface {
             guide_editor: crate::guide_editor::GuideEditor::default(),
             draw_tool: crate::draw_tool::DrawTool::default(),
             line_tool: crate::line_tool::LineTool::default(),
+            tools_on_bar: 0,
             artwork_dir: None,
             held: None,
             gallery_button: None,
@@ -1074,6 +1077,7 @@ impl Interface {
         self.side_bar.moved = moved.side_bar;
         self.side_bar.edges = side_edges;
         self.gallery_button = bar.rect(BarButton::Gallery);
+        self.tools_on_bar = crate::chrome::DRAWING.iter().filter(|(b, _)| bar.rect(*b).is_some()).count();
         let held = self.tool_hold(&ctx, session, &bar);
         match bar.pressed.filter(|_| !held) {
             Some(BarButton::Gallery) => self.actions.push(Action::Gallery),
@@ -2974,13 +2978,9 @@ impl Interface {
         self.open = (!floats).then_some(Popover::Layers);
     }
 
-    /// An adjustment kept as an effect of its layer: its settings are open there next.
+    /// Whether an adjustment was kept as an effect of its layer.
     fn effect_kept(&mut self, session: &CanvasSession) -> bool {
-        let kept = session.take_effect_kept();
-        if let Some((layer, effect)) = kept {
-            self.layers.effects.show_settings(layer, effect);
-        }
-        kept.is_some()
+        session.take_effect_kept().is_some()
     }
 
     /// The adjustments button: closes an open adjustment (keeping it), or opens the menu.
@@ -4143,6 +4143,7 @@ impl Interface {
             plugin_controls: self.prefs.plugins.controls_in(procraft_core::PluginPlace::Canvas),
             plugin_actions: self.prefs.plugins.actions_in(procraft_core::PluginPlace::Canvas),
             edit_layout: self.floating.layout.look().edit,
+            on_bar: self.tools_on_bar,
         };
         let (shown, act) = self.actions_panel.show(ctx, &mut self.look, button, &showing, &mut self.prefs, backdrops);
         // a live slider held: what it sets shows as it goes, and is kept as it is let go
@@ -6593,9 +6594,23 @@ mod tests {
         assert_eq!(order(&w), [line, blur], "and let go of");
         // one made part of the paint for good
         let before = w.painted();
-        w.ui.layers.effects.show_settings(id, line);
-        settle(&mut w);
-        let apply = w.text_at("Apply").expect("its settings offer Apply");
+        let shown = |w: &mut Window| (0..14).for_each(|_| w.frame());
+        for way in [-1.0, 1.0] {
+            let from = w.ui.layers.effects.grips[&line].center() + vec2(130.0, 0.0);
+            w.pen_stroke(from, from + vec2(90.0 * way, 2.0), 8);
+            shown(&mut w);
+            assert!(
+                w.text_at("Apply").is_some() && w.text_at("Delete").is_some(),
+                "slid aside, it shows what it can do"
+            );
+            if way < 0.0 {
+                // back over them again
+                w.pen_stroke(from - vec2(100.0, 0.0), from - vec2(60.0, 0.0), 6);
+                shown(&mut w);
+                assert!(w.text_at("Apply").is_none());
+            }
+        }
+        let apply = w.text_at("Apply").unwrap();
         w.pen_tap(apply);
         settle(&mut w);
         assert_eq!(order(&w), [blur]);
@@ -6631,6 +6646,13 @@ mod tests {
         w.ui.open = Some(Popover::Layers);
         settle(&mut w);
         assert_eq!(w.session.layer_effects()[&id].len(), 1);
+        // put away under its mark, till it is asked for
+        assert_eq!(w.text_at("Gaussian Blur"), None);
+        w.ui.layers.effects.toggle(id);
+        settle(&mut w);
+        let row = w.text_at("Gaussian Blur").expect("listed");
+        w.pen_tap(row);
+        settle(&mut w);
         let again = w.text_at(tr("Edit in Its Panel")).expect("its settings open there");
         w.pen_tap(again);
         settle(&mut w);
@@ -6639,8 +6661,8 @@ mod tests {
         assert_eq!(w.session.layer_effects()[&id].len(), 1);
     }
 
-    /// Ctrl Z takes back each change made inside a tool, Ctrl Shift Z and Ctrl Y make it again: a shape's
-    /// place and the shapes before it, a gradient's line and colors, an array, a transform, typed text.
+    /// A drawn line picked, its points added, dragged and taken off, copied and deleted; let go of, all of
+    /// it is as it was.
     #[test]
     fn a_drawn_line_is_edited_by_its_points_with_a_pen_and_cancel_puts_it_back() {
         let Some(mut w) = Window::open_canvas(vec2(1200.0, 900.0), (1000, 750), Default::default()) else { return };
@@ -6713,6 +6735,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Ctrl Z takes back each change made inside a tool, Ctrl Shift Z and Ctrl Y make it again: a shape's
+    /// place and the shapes before it, a gradient's line and colors, an array, a transform, typed text.
     #[test]
     fn every_tool_steps_back_and_on_through_what_was_changed_in_it() {
         use crate::draw_tool::Tool;

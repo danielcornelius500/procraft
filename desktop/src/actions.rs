@@ -24,6 +24,7 @@ use procraft_core::{
 
 use crate::alert::{Alert, Answer};
 use crate::animated_export::Animated;
+use crate::chrome::BarButton;
 use crate::colours::SWATCH_EDGE;
 use crate::compact_colours::{CompactColours, Picked};
 use crate::files::Format;
@@ -376,6 +377,9 @@ pub struct Showing {
     pub comparing: bool,
     /// The canvas is painted as a seamless tile.
     pub tile: bool,
+    /// How many of the tools past Transform the top bar has room for, in its order: those it leaves out
+    /// are here.
+    pub on_bar: usize,
     /// It is kept as a picture another app shows.
     pub live_link: bool,
     pub guide: bool,
@@ -449,6 +453,27 @@ fn kept_label(label: &str) -> &'static str {
     leaked
 }
 
+impl Showing {
+    /// Whether the top bar has no room for `button`.
+    fn off_bar(&self, button: BarButton) -> bool {
+        crate::chrome::DRAWING.iter().skip(self.on_bar).any(|(b, _)| *b == button)
+    }
+}
+
+/// The tools the top bar has no room for, but the seamless tile (among the canvas's rows) and symmetry
+/// (which the drawing guide's editor has).
+fn tools_off_bar(showing: &Showing) -> impl Iterator<Item = Row> {
+    use crate::draw_tool::Tool;
+    let tools = [
+        (BarButton::Text, tr("Add text"), Act::AddText),
+        (BarButton::Lines, tr("Edit Lines"), Act::Lines),
+        (BarButton::Shapes, tr("Add shapes"), Act::Draw(Tool::Shapes)),
+        (BarButton::Gradient, tr("Gradient fill"), Act::Draw(Tool::Gradient)),
+        (BarButton::Array, tr("Array"), Act::Draw(Tool::Array)),
+    ];
+    tools.into_iter().filter(|(b, ..)| showing.off_bar(*b)).map(|(_, name, does)| Row::Button(name, None, Some(does)))
+}
+
 /// The groups of rows of tab `tab`.
 fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
     use Row::{Button, Heading, Private, Slide, Switch};
@@ -473,12 +498,10 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                     Some(Act::InsertPrivatePhoto),
                 ),
                 Private(tr("Take a photo"), tr("Take a private photo"), None, None),
-                Button(tr("Add text"), None, Some(Act::AddText)),
-                Button(tr("Edit Lines"), None, Some(Act::Lines)),
-                Button(tr("Add shapes"), None, Some(Act::Draw(crate::draw_tool::Tool::Shapes))),
-                Button(tr("Gradient fill"), None, Some(Act::Draw(crate::draw_tool::Tool::Gradient))),
-                Button(tr("Array"), None, Some(Act::Draw(crate::draw_tool::Tool::Array))),
-            ],
+            ]
+            .into_iter()
+            .chain(tools_off_bar(showing))
+            .collect(),
             vec![
                 Button(tr("Cut"), None, Some(Act::Cut)),
                 Button(tr("Copy"), None, Some(Act::Copy)),
@@ -504,8 +527,10 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
             vec![
                 Switch(tr("Reference"), showing.reference, Some(Act::Reference)),
                 Switch(tr("Before and after"), showing.comparing, Some(Act::Compare)),
-                Switch(tr("Seamless tile"), showing.tile, Some(Act::Tile)),
-            ],
+            ]
+            .into_iter()
+            .chain(showing.off_bar(BarButton::Tile).then(|| Switch(tr("Seamless tile"), showing.tile, Some(Act::Tile))))
+            .collect(),
             vec![
                 Button(tr("Flip horizontal"), None, Some(Act::Flip { horizontal: true })),
                 Button(tr("Flip vertical"), None, Some(Act::Flip { horizontal: false })),

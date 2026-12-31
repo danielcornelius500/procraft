@@ -3632,6 +3632,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The way back shown after artworks are named together takes no press but its own: an artwork far
+    /// from it opens at once.
+    #[test]
+    fn artworks_open_right_after_they_are_named_together() {
+        let (mut shown, _, root) = with_a_stack("named-opens");
+        let made: Vec<String> = ["One", "Two", "Three"]
+            .map(|name| {
+                let dir = shown.gallery.store.new_folder(None);
+                let json = format!(r#"{{"name":"{name}","document":{{"width":64,"height":32}}}}"#);
+                std::fs::write(std::path::Path::new(&dir).join("artwork.json"), json).unwrap();
+                dir
+            })
+            .into();
+        let store = Arc::clone(&shown.gallery.store);
+        let names = ["Sky 1", "Sky 2", "Sky 3"].map(str::to_owned);
+        shown.gallery.renames.name(&store, made.into_iter().zip(names).collect(), shown.time);
+        shown.gallery.refresh();
+        for _ in 0..3 {
+            shown.whole(Vec::new());
+        }
+        let foot = pos2(shown.size.x / 2.0, shown.size.y - 38.0);
+        let layer = |shown: &Shown, at| shown.ctx.layer_id_at(at).map(|l| l.order);
+        assert_eq!(layer(&shown, foot), Some(Order::Middle), "the way back");
+        for at in [pos2(150.0, 200.0), pos2(400.0, 400.0), pos2(590.0, 700.0)] {
+            let there = shown.ctx.layer_id_at(at);
+            let rect = there.and_then(|l| shown.ctx.memory(|m| m.area_rect(l.id)));
+            assert_ne!(layer(&shown, at), Some(Order::Middle), "{at:?} isn't its: {there:?} {rect:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Typed into the search, letters from anywhere in a name find the artworks and stacks that have
     /// them, in a stack or not, capitals or not; emptied (its cross, or Escape) everything shows.
     /// Found, an artwork can be picked and is lifted nowhere; its stack picked too, it goes once.

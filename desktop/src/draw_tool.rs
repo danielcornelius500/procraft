@@ -42,6 +42,8 @@ const SEEN: f32 = 1_200_000.0;
 /// The sides of the canvas as a gradient is seen on it, and as what is selected is.
 const GRADIENT_SIDE: f32 = 800.0;
 const REACH_SIDE: u32 = 1024;
+/// How many buttons the gradient's bar has.
+const GRADIENT_BUTTONS: usize = 6;
 const STEP: f32 = std::f32::consts::PI / 12.0;
 
 macro_rules! line_icon {
@@ -176,6 +178,10 @@ pub(crate) const OPTIONS: Icon = line_icon!(
     "draw options",
     "M4 7.5L13 7.5M18 7.5L20 7.5M4 16.5L6 16.5M11 16.5L20 16.5M15.5 5C16.9 5 18 6.1 18 7.5C18 8.9 16.9 10 15.5 10C14.1 10 13 8.9 13 7.5C13 6.1 14.1 5 15.5 5ZM8.5 14C9.9 14 11 15.1 11 16.5C11 17.9 9.9 19 8.5 19C7.1 19 6 17.9 6 16.5C6 15.1 7.1 14 8.5 14Z"
 );
+const FIT: Icon = line_icon!(
+    "gradient fit",
+    "M4 8L4 4L8 4M16 4L20 4L20 8M20 16L20 20L16 20M8 20L4 20L4 16M12 7L12 17M9 14L12 17L15 14"
+);
 const LIBRARY: Icon =
     line_icon!("gradient library", "M4 5L20 5L20 9L4 9ZM4 11L20 11L20 15L4 15ZM4 17L20 17L20 20L4 20Z");
 const REVERSE: Icon = line_icon!("gradient reverse", "M4 8.5L19 8.5M15 4.5L19 8.5L15 12.5M20 16L5 16M9 12L5 16L9 20");
@@ -240,6 +246,8 @@ enum Hold {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Popup {
     Shapes,
+    /// A shape's gradient.
+    Blend,
     Library,
     Options,
 }
@@ -278,6 +286,9 @@ struct Set {
     inside: bool,
     array: Array,
     own_layers: bool,
+    /// A shape is filled with the gradient, turned so (radians).
+    blends: bool,
+    turn: f32,
 }
 
 pub struct DrawTool {
@@ -294,6 +305,9 @@ pub struct DrawTool {
     corner: f32,
     points: u32,
     inner: f32,
+    /// It is filled with the gradient, which fits it, turned so far (radians).
+    blends: bool,
+    turn: f32,
     // a gradient
     way: Way,
     line: Option<(Point, Point)>,
@@ -308,6 +322,8 @@ pub struct DrawTool {
     inside: bool,
     /// What the layer is shown with now.
     shown: Option<(Gradient, bool)>,
+    /// Where what is painted on the layer lies: its least and most corners.
+    fits: Option<(Point, Point)>,
     /// Drawn into the layer, or onto one of its own, for good: a model's layers have no effects.
     painted: bool,
     array: ArrayTool,
@@ -344,6 +360,8 @@ impl Default for DrawTool {
             corner: 0.0,
             points: 5,
             inner: 0.45,
+            blends: false,
+            turn: 0.0,
             way: Way::Linear,
             line: None,
             colours: Vec::new(),
@@ -354,6 +372,7 @@ impl Default for DrawTool {
             on: None,
             inside: false,
             shown: None,
+            fits: None,
             painted: false,
             array: ArrayTool::default(),
             transforms: false,
@@ -502,6 +521,12 @@ fn rgb_colour(rgb: u32) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// The gradient begun with: `rgb` to white, or white to black (nothing would be seen of it else).
+fn first_colours(rgb: u32) -> Vec<Colour> {
+    let other = if rgb == 0xFF_FFFF { 0 } else { 0xFF_FFFF };
+    vec![Colour { at: 0.0, rgb, opacity: 1.0 }, Colour { at: 1.0, rgb: other, opacity: 1.0 }]
+}
+
 fn stops_of(colours: &[Colour]) -> Vec<Stop> {
     let stop = |c: &Colour| {
         let [_, r, g, b] = c.rgb.to_be_bytes();
@@ -537,7 +562,13 @@ impl DrawTool {
             self.width = (self.size.x.min(self.size.y) / 120.0).clamp(2.0, 60.0).round();
             self.outline = if rgb == 0 { 0xFF_FFFF } else { 0 };
         }
+        if tool == Tool::Shapes {
+            self.colours = first_colours(rgb);
+            (self.vivid, self.ends, self.chosen) = (true, Ends::Hold, 0);
+        }
+        self.fits = None;
         if tool == Tool::Gradient {
+            self.fits = session.painted_corners(None);
             self.begin_gradient(session, rgb, effect);
         }
         self.reach = session.drawn_reach(self.new_layer(), REACH_SIDE);
@@ -567,9 +598,7 @@ impl DrawTool {
             (self.inside, self.own_layer) = (inside, false);
             return;
         }
-        // (to white, or from white to black: nothing would be seen of it else)
-        let other = if rgb == 0xFF_FFFF { 0 } else { 0xFF_FFFF };
-        self.colours = vec![Colour { at: 0.0, rgb, opacity: 1.0 }, Colour { at: 1.0, rgb: other, opacity: 1.0 }];
+        self.colours = first_colours(rgb);
         self.opacity = 1.0;
         let on = current.map(|(_, on)| on);
         let within = on == Some(GradientOn::Text) || session.layers().iter().any(|l| l.current && l.alpha_lock);
@@ -639,6 +668,8 @@ impl DrawTool {
             inside: self.inside,
             array: self.array.array,
             own_layers: self.array.own_layers,
+            blends: self.blends,
+            turn: self.turn,
         }
     }
 
@@ -649,6 +680,7 @@ impl DrawTool {
         (self.way, self.line, self.colours) = (to.way, to.line, to.colours);
         (self.ends, self.vivid, self.inside) = (to.ends, to.vivid, to.inside);
         (self.array.array, self.array.own_layers) = (to.array, to.own_layers);
+        (self.blends, self.turn) = (to.blends, to.turn);
         if self.own_layer != to.own_layer {
             self.own_layer = to.own_layer;
             self.reach = session.drawn_reach(self.new_layer(), REACH_SIDE);
@@ -718,7 +750,17 @@ impl DrawTool {
 
     fn gradient(&self) -> Option<Gradient> {
         let (from, to) = self.line?;
-        Some(Gradient {
+        Some(self.gradient_along(from, to, self.opacity))
+    }
+
+    /// The gradient `figure` is filled with, if it is.
+    fn figure_gradient(&self, figure: &Figure) -> Option<Gradient> {
+        let (from, to) = figure.gradient_line(self.way, self.turn);
+        self.blends.then(|| self.gradient_along(from, to, 1.0))
+    }
+
+    fn gradient_along(&self, from: Point, to: Point, opacity: f32) -> Gradient {
+        Gradient {
             kind: self.way,
             from,
             to,
@@ -726,8 +768,8 @@ impl DrawTool {
             ends: self.ends,
             reversed: false,
             vivid: self.vivid,
-            opacity: self.opacity,
-        })
+            opacity,
+        }
     }
 
     /// Paints what is set out, if anything; false if there was no room for its layer.
@@ -741,7 +783,9 @@ impl DrawTool {
         if let Some(figure) = self.figure.take() {
             let name = SHAPES.iter().find(|s| s.0 == self.kind).map_or("Shape", |s| s.1);
             let stats = session.layer_stats();
-            let id = session.draw_figure(&figure, &self.paint(), tr(name));
+            let gradient = self.figure_gradient(&figure);
+            let gradient = gradient.as_ref().map(|g| (g, tr("Outline")));
+            let id = session.draw_figure(&figure, &self.paint(), tr(name), gradient);
             // (all of it off the canvas, or of what is selected: nothing to paint, but no failure)
             return id.is_some() || stats.used < stats.maximum;
         }
@@ -1277,7 +1321,11 @@ impl DrawTool {
             }
             scale = view.scale().min(1.0).min((SEEN / (w * h)).sqrt());
             size = [(w * scale).ceil().max(1.0) as usize, (h * scale).ceil().max(1.0) as usize];
-            pixels = f.draw(&paint, from, scale, size[0] as u32, size[1] as u32);
+            let [w, h] = size.map(|n| n as u32);
+            pixels = match self.figure_gradient(f) {
+                Some(g) => f.draw_filled(&paint, &g, from, scale, (w, h)),
+                None => f.draw(&paint, from, scale, w, h),
+            };
         } else {
             let gradient = self.gradient()?;
             (from, to) = (Point::new(0.0, 0.0), self.size);
@@ -1411,10 +1459,12 @@ impl DrawTool {
                 Button::new(&shape.2, tr("Shape"), 34.0).active(open(Popup::Shapes)),
                 Button::new(&FILL_COLOUR, tr("Fill color"), 34.0)
                     .active(picking(&|p| matches!(p, Picks::Fill)))
-                    .enabled(fills),
+                    .enabled(fills && !self.blends),
                 Button::new(&LINE_COLOUR, tr("Outline color"), 34.0)
                     .active(picking(&|p| matches!(p, Picks::Outline)))
                     .enabled(outlines),
+                Button::new(&GRADIENT_ICON, tr("Gradient"), 34.0)
+                    .active(open(Popup::Blend) || picking(&|p| matches!(p, Picks::Stop(_)))),
                 Button::new(&OPTIONS, tr("Options"), 34.0).active(open(Popup::Options)),
             ];
             match floating_toolbar(ctx, look, "draw toolbar", ROOMY, &segments, &buttons, 24.0) {
@@ -1425,7 +1475,12 @@ impl DrawTool {
                 Some(Tapped::Button(0)) => self.toggle(Popup::Shapes),
                 Some(Tapped::Button(1)) => self.pick_colour(Picks::Fill),
                 Some(Tapped::Button(2)) => self.pick_colour(Picks::Outline),
-                Some(Tapped::Button(3)) => self.toggle(Popup::Options),
+                Some(Tapped::Button(3)) => {
+                    // (asked for: it is on from the first)
+                    self.changed |= !std::mem::replace(&mut self.blends, true);
+                    self.toggle(Popup::Blend);
+                }
+                Some(Tapped::Button(4)) => self.toggle(Popup::Options),
                 _ => {}
             }
             return false;
@@ -1437,6 +1492,7 @@ impl DrawTool {
             Button::new(&FILL_COLOUR, tr("Color"), 34.0).active(picking(&|p| matches!(p, Picks::Stop(_)))),
             Button::new(&REMOVE, tr("Remove color"), 34.0).enabled(self.colours.len() > 2),
             Button::new(&REVERSE, tr("Reverse"), 34.0),
+            Button::new(&FIT, tr("Fit to shape"), 34.0).enabled(self.fits.is_some()),
             Button::new(&OPTIONS, tr("Options"), 34.0).active(open(Popup::Options)),
         ];
         match floating_toolbar(ctx, look, "draw toolbar", ROOMY, &segments, &buttons, 24.0) {
@@ -1453,10 +1509,22 @@ impl DrawTool {
                 self.colours.iter_mut().for_each(|c| c.at = 1.0 - c.at);
                 self.changed = true;
             }
-            Some(Tapped::Button(4)) => self.toggle(Popup::Options),
+            Some(Tapped::Button(4)) => self.fit(),
+            Some(Tapped::Button(5)) => self.toggle(Popup::Options),
             _ => {}
         }
         false
+    }
+
+    /// The gradient laid over what is painted on the layer, from its top to its foot or from its middle out,
+    /// and in its shape.
+    fn fit(&mut self) {
+        let Some((lo, hi)) = self.fits else { return };
+        let mut box_of = self.new_figure(lo, hi, false, false);
+        box_of.kind = Shape::Rectangle;
+        self.line = Some(box_of.gradient_line(self.way, 0.0));
+        (self.inside, self.own_layer) = (true, self.own_layer && self.on.is_none());
+        self.changed = true;
     }
 
     fn toggle(&mut self, popup: Popup) {
@@ -1477,9 +1545,10 @@ impl DrawTool {
     fn pick(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession, colours: &Colours) {
         let Some((what, picker)) = &mut self.picking else { return };
         let (index, count) = match what {
-            Picks::Fill => (1, 4),
-            Picks::Outline => (2, 4),
-            Picks::Stop(_) => (1, 5),
+            Picks::Fill => (1, 5),
+            Picks::Outline => (2, 5),
+            Picks::Stop(_) if self.tool == Tool::Shapes => (3, 5),
+            Picks::Stop(_) => (1, GRADIENT_BUTTONS),
         };
         let (tip_x, tip_y) = button_tip(ctx, ROOMY, index, count);
         let screen = ctx.content_rect();
@@ -1512,12 +1581,14 @@ impl DrawTool {
         let arrays = self.tool == Tool::Array;
         let (index, count) = match popup {
             _ if arrays => (2, if self.array.array.kind == Kind::Curve { 5 } else { 4 }),
-            Popup::Shapes | Popup::Library => (0, if shapes { 4 } else { 5 }),
-            Popup::Options => (if shapes { 3 } else { 4 }, if shapes { 4 } else { 5 }),
+            Popup::Shapes | Popup::Library => (0, if shapes { 5 } else { GRADIENT_BUTTONS }),
+            Popup::Blend => (3, 5),
+            Popup::Options => (if shapes { 4 } else { 5 }, if shapes { 5 } else { GRADIENT_BUTTONS }),
         };
         let height = match popup {
             Popup::Shapes => 40.0 + 3.0 * 84.0,
             Popup::Library => 40.0 + 300.0,
+            Popup::Blend => 44.0 + 48.0 + 52.0 + 52.0 + 59.0 + 8.0 + 170.0,
             Popup::Options if arrays => {
                 44.0 + 59.0 * self.array.sliders().len() as f32 + 48.0 * self.array.switches().len() as f32 + 12.0
             }
@@ -1535,6 +1606,7 @@ impl DrawTool {
             match popup {
                 Popup::Shapes => self.shape_tiles(ui, look, inner),
                 Popup::Library => self.library(ui, look, inner, gradients),
+                Popup::Blend => self.blend(ui, look, inner, gradients),
                 Popup::Options => self.options(ui, session, inner, shapes),
             }
         });
@@ -1722,13 +1794,96 @@ impl DrawTool {
     /// Map has too, where "+" keeps this one.
     fn library(&mut self, ui: &mut Ui, look: &mut Look, inner: Rect, gradients: &Gradients) {
         menu_title(ui, inner, tr("Library"));
+        self.keep_button(ui, look, inner, gradients);
+        self.cards(ui, Rect::from_min_max(inner.min + vec2(0.0, 44.0), inner.max), gradients);
+    }
+
+    /// A shape's gradient: on or off, which way it goes, its colours, how it is turned, and the library's.
+    fn blend(&mut self, ui: &mut Ui, look: &mut Look, inner: Rect, gradients: &Gradients) {
+        menu_title(ui, inner, tr("Gradient"));
+        self.keep_button(ui, look, inner, gradients);
+        let group = Rect::from_min_size(inner.min + vec2(0.0, 44.0), vec2(inner.width(), 48.0 + 52.0 + 52.0 + 59.0));
+        ui.painter().rect_filled(group, 13, argb(MENU_GROUP));
+        if switch_row(ui, group, group.top(), 0, tr("Fill with a gradient"), self.blends) {
+            self.blends = !self.blends;
+            self.changed = true;
+        }
+        let row = |top: f32| Rect::from_min_size(group.min + vec2(0.0, top), vec2(group.width(), 52.0));
+        let ways = row(48.0);
+        let wide = ways.width() / WAYS.len() as f32;
+        for (i, (way, name, icon)) in WAYS.iter().enumerate() {
+            let at = Rect::from_min_size(ways.min + vec2(wide * i as f32, 0.0), vec2(wide, ways.height()));
+            let on = self.way == *way;
+            if on {
+                ui.painter().rect_filled(at.shrink(6.0), 9, argb(pc::ACCENT));
+            }
+            look.icon(ui, icon, at.center(), 24.0, if on { Color32::WHITE } else { argb(MENU_TEXT) });
+            let touch = ui.interact(at, ui.scope_id().with(("way", i)), Sense::click());
+            if touch.on_hover_text(tr(name)).clicked() {
+                self.way = *way;
+                self.changed = true;
+            }
+        }
+        // its colours: one tapped is picked, "+" puts one more half way along
+        let line = row(100.0);
+        let mut order: Vec<usize> = (0..self.colours.len()).collect();
+        let place = |i: &usize| self.colours.get(*i).map_or(0.0, |c| c.at);
+        order.sort_by(|a, b| place(a).total_cmp(&place(b)));
+        let step = (line.width() - 28.0) / (order.len() + 1).max(5) as f32;
+        let at = |n: usize| pos2(line.left() + 14.0 + step * (n as f32 + 0.5), line.center().y);
+        let mut picked = None;
+        for (n, i) in order.iter().enumerate() {
+            let rgb = self.colours.get(*i).map_or(0, |c| c.rgb);
+            ui.painter().circle_filled(at(n), 14.0, argb(MENU_TEXT).gamma_multiply(0.4));
+            ui.painter().circle_filled(at(n), 13.0, rgb_colour(rgb));
+            let touch = Rect::from_center_size(at(n), vec2(step.min(44.0), 44.0));
+            if ui.interact(touch, ui.scope_id().with(("stop", n)), Sense::click()).clicked() {
+                picked = Some(*i);
+            }
+        }
+        if order.len() < 8 {
+            let more = at(order.len());
+            look.icon(ui, &icons::ADD, more, 34.0, argb(MENU_TEXT));
+            let touch = Rect::from_center_size(more, vec2(step.min(44.0), 44.0));
+            if ui.interact(touch, ui.scope_id().with("one more colour"), Sense::click()).clicked() {
+                let ends = [order.len().saturating_sub(2), order.len().saturating_sub(1)];
+                let between = ends.map(|n| order.get(n).map_or(0.0, place));
+                self.add_colour((between[0] + between[1]) / 2.0);
+            }
+        }
+        let turn = row(152.0);
+        let turn = Rect::from_min_size(turn.min, vec2(turn.width(), 59.0));
+        let degrees = self.turn.to_degrees().round();
+        let shown = format!("{}\u{b0}", if degrees == 0.0 { 0.0 } else { degrees });
+        let slid = menu_slider_typed(ui, turn, tr("Angle"), self.turn / std::f32::consts::TAU + 0.5, &shown);
+        // (on its steps of 15 degrees as it is slid)
+        let to = slid.at.map(|v| ((v - 0.5) * std::f32::consts::TAU / STEP).round() * STEP);
+        if let Some(turn) = slid.typed.map(f32::to_radians).or(to) {
+            let half = std::f32::consts::PI;
+            self.turn = turn.clamp(-half, half);
+            self.changed = true;
+        }
+        if self.cards(ui, Rect::from_min_max(group.left_bottom() + vec2(0.0, 8.0), inner.max), gradients) {
+            self.blends = true;
+        }
+        if let Some(i) = picked {
+            self.blends = true;
+            self.pick_colour(Picks::Stop(i));
+        }
+    }
+
+    /// "+", which keeps the colours in the library.
+    fn keep_button(&self, ui: &Ui, look: &mut Look, inner: Rect, gradients: &Gradients) {
         let add = Rect::from_min_size(pos2(inner.right() - 40.0, inner.top() + 2.0), vec2(40.0, 36.0));
         look.icon(ui, &icons::ADD, add.center(), 40.0, argb(MENU_TEXT));
         if ui.interact(add, ui.scope_id().with("keep gradient"), Sense::click()).clicked() {
             keep_in_library(gradients, &self.colours);
         }
+    }
+
+    /// The library's gradients in `body`; true once one is taken.
+    fn cards(&mut self, ui: &mut Ui, body: Rect, gradients: &Gradients) -> bool {
         let list = gradients.list();
-        let body = Rect::from_min_max(inner.min + vec2(0.0, 44.0), inner.max);
         let mut taken: Option<Vec<Colour>> = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
             crate::scroll::ScrollArea::vertical().id_salt("gradients to fill with").show(ui, |ui| {
@@ -1748,11 +1903,11 @@ impl DrawTool {
                 }
             });
         });
-        if let Some(colours) = taken {
-            self.colours = colours;
-            self.chosen = 0;
-            self.changed = true;
-        }
+        let Some(colours) = taken else { return false };
+        self.colours = colours;
+        self.chosen = 0;
+        self.changed = true;
+        true
     }
 }
 

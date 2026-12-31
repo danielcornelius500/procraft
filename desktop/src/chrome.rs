@@ -77,7 +77,7 @@ impl Bar {
 
 /// The buttons past Transform's, where the bar has room: what they open, and their glyphs (each in a
 /// frame of 24).
-const DRAWING: [(BarButton, icons::Icon); 7] = [
+pub const DRAWING: [(BarButton, icons::Icon); 7] = [
     (BarButton::Lines, crate::line_tool::LINES_ICON),
     (BarButton::Shapes, crate::draw_tool::SHAPES_ICON),
     (BarButton::Gradient, crate::draw_tool::GRADIENT_ICON),

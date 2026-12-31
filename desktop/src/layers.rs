@@ -10,6 +10,7 @@
 //! and under a layer its channels (colour, roughness, metalness), one of which a click paints on.
 
 use procraft_core::tr;
+use procraft_engine::geom::Vec2 as Point;
 
 use crate::scroll::{RowDrag, ScrollArea};
 use std::collections::{HashMap, HashSet};
@@ -242,6 +243,9 @@ pub struct Layers {
     pub undock: Option<(egui::Pos2, egui::Pos2)>,
     /// Each layer's thumbnail and the pixels' version it shows.
     thumbnails: HashMap<u64, (u64, TextureHandle)>,
+    /// Where what is painted on a layer filled with a gradient lies, as of its pixels' version: its picture
+    /// shows that alone; and that picture in white, to take the gradient's colours.
+    painted: HashMap<u64, Painted>,
     /// The current layer's options: whose (kept while they fade), and their coming and going.
     options: Option<u64>,
     options_menu: Menu,
@@ -425,6 +429,7 @@ impl Layers {
     /// Another artwork is shown: its thumbnails are read anew.
     pub fn forget(&mut self) {
         self.thumbnails.clear();
+        self.painted.clear();
         self.options = None;
         self.options_menu.close();
         self.title_menu.close();
@@ -527,6 +532,7 @@ impl Layers {
             .collect();
         let editors: f32 = blend_shown.values().map(|k| k * BLEND_EDITOR_HEIGHT).sum();
         self.settle_slides(ctx, &shown);
+        self.effects.looked_at(ctx);
         let effects = session.layer_effects();
         let clip_bases = if effects.is_empty() { HashSet::new() } else { session.clip_bases() };
         let items = items(&shown, model.as_ref(), self.open_mesh, session.texture_set());
@@ -665,7 +671,7 @@ impl Layers {
                                 cube: (model.is_some() && l.kind != LayerType::Mask)
                                     .then_some(l.current && chosen_tile),
                                 chosen,
-                                effects: effects.contains_key(&l.id),
+                                effects: effects.get(&l.id).map_or(0, Vec::len),
                                 held: self.drag_now.as_ref().is_some_and(|n| n.place == RowDrop::Onto { target: l.id }),
                             };
                             if self.dragged_rows.contains(&l.id) {
@@ -1668,13 +1674,8 @@ impl Layers {
         let actions = std::mem::take(&mut self.plugin_actions);
         // its own effects, after the app's own
         let mut more = Vec::new();
-        if session.takes_effects(l.id) {
-            if session.layer_effects().contains_key(&l.id) {
-                more.push(procraft_core::message!("Effects"));
-            }
-            if self.effects.can_paste() {
-                more.push(procraft_core::message!("Paste Effects"));
-            }
+        if session.takes_effects(l.id) && (self.effects.can_paste() || session.layer_effects().contains_key(&l.id)) {
+            more.push(procraft_core::message!("Effects"));
         }
         let count = rows.len() + more.len() + actions.len();
         // as measured, an empty one (a locked group's or mask's) is a pill 64 tall
@@ -1685,7 +1686,7 @@ impl Layers {
         let rect = Rect::from_min_size(pos2(panel.left() + OPTIONS_LEFT, top), vec2(OPTIONS_WIDTH, height));
         let mut chosen = None;
         let mut action = None;
-        let mut asked = None;
+        let mut asked = false;
         self.options_menu.show(
             ctx,
             "layer options",
@@ -1707,7 +1708,7 @@ impl Layers {
                 }
                 for (&row, &label) in places.iter().skip(rows.len()).zip(&more) {
                     if menu::option(ui, look, row, tr(label), false, true, false) {
-                        asked = Some(label);
+                        asked = true;
                     }
                 }
                 for (&row, a) in places.iter().skip(rows.len() + more.len()).zip(&actions) {
@@ -1722,13 +1723,9 @@ impl Layers {
             self.run_action = Some(key);
             return;
         }
-        if let Some(label) = asked {
+        if asked {
             self.options_menu.close();
-            if label == "Effects" {
-                self.effects.list(l.id);
-            } else {
-                self.effects.paste(session, l.id);
-            }
+            self.effects.open_menu(l.id, Rect::from_center_size(rect.center(), vec2(menu::LIBRARY_WIDTH, 0.0)));
             return;
         }
         // every row closes the menu, a switch's too (it shows ticked next time)
@@ -1951,14 +1948,18 @@ impl Layers {
         let thumb =
             Rect::from_center_size(pos2(x + 4.0 + THUMB.0 / 2.0, row.center().y + shift), vec2(THUMB.0, THUMB.1));
         self.thumbnail(ui, look, session, l, thumb, version, read);
-        if looks.effects && !l.text && ui.is_rect_visible(thumb) {
+        if looks.effects > 0 && !l.text && ui.is_rect_visible(thumb) {
             self.gradient_thumbnail(ui, session, l.id, thumb);
         }
         if looks.held {
             ui.painter().rect_stroke(thumb, 4, egui::Stroke::new(2.0, HELD_OUTLINE), egui::StrokeKind::Inside);
         }
-        if looks.effects && crate::effects::mark(ui, l.id, thumb, self.effects.is_open(l.id)) {
-            self.effects.toggle(l.id);
+        if looks.effects > 0 {
+            match crate::effects::mark(ui, l.id, thumb, self.effects.is_open(l.id), looks.effects) {
+                Some(crate::effects::Marked::Tapped) => self.effects.toggle(l.id),
+                Some(crate::effects::Marked::Menu(from)) => self.effects.open_menu(l.id, from),
+                None => {}
+            }
         }
         let name_left = thumb.right();
         let blend =
@@ -2216,25 +2217,48 @@ impl Layers {
     }
     /// The gradient layer `layer` has as an effect, over its thumbnail: what is painted there on it, or
     /// cutting it.
-    fn gradient_thumbnail(&self, ui: &Ui, session: &CanvasSession, layer: u64, rect: Rect) {
+    fn gradient_thumbnail(&mut self, ui: &Ui, session: &CanvasSession, layer: u64, rect: Rect) {
         const ACROSS: u32 = 16;
         let Some((_, gradient, inside)) = session.gradient_on(layer, None) else { return };
-        let (w, h) = {
+        let whole = {
             let info = session.info();
-            (info.width.max(1) as f32, info.height.max(1) as f32)
+            (Point::new(0.0, 0.0), Point::new(info.width.max(1) as f32, info.height.max(1) as f32))
         };
-        let fit = (rect.width() / w).min(rect.height() / h);
-        let shown = Rect::from_center_size(rect.center(), vec2(w, h) * fit);
-        let down = ((ACROSS as f32 * h / w).round() as u32).clamp(1, 64);
+        let read = self.thumbnails.get(&layer).map(|(version, t)| (*version, t.id()));
+        if let Some((version, _)) = read
+            && self.painted.get(&layer).is_none_or(|p| p.version != version)
+        {
+            let white = session.layer_thumbnail(layer, THUMB_SIDE).map(|t| {
+                let shape: Vec<u8> = t.rgba.as_chunks::<4>().0.iter().flat_map(|px| [px[3]; 4]).collect();
+                let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &shape);
+                ui.ctx().load_texture(format!("shape of layer {layer}"), image, TextureOptions::LINEAR)
+            });
+            self.painted.insert(layer, Painted { version, corners: session.painted_corners(Some(layer)), white });
+        }
+        let kept = read.and_then(|_| self.painted.get(&layer));
+        let painted = kept.and_then(|p| p.corners);
+        let paint = if inside { kept.and_then(|p| p.white.as_ref()).map(TextureHandle::id) } else { read.map(|r| r.1) };
+        // its picture is of what is painted alone: the gradient over that
+        let (lo, hi) = match (inside, painted) {
+            (false, _) => whole,
+            (true, Some(painted)) => painted,
+            // (still to come: over the whole of it, it would show where nothing is painted)
+            (true, None) => return,
+        };
+        let (w, h) = ((hi.x - lo.x).max(1.0), (hi.y - lo.y).max(1.0));
+        let fitted = |w: f32, h: f32| {
+            Rect::from_center_size(rect.center(), vec2(w, h) * (rect.width() / w).min(rect.height() / h))
+        };
+        let shown = fitted(w, h);
+        let down = ((ACROSS as f32 * h / w).round() as u32).clamp(2, 64);
         let mut colours = vec![[0u8; 4]; (ACROSS * down) as usize];
-        gradient.draw(procraft_engine::geom::Vec2::new(0.0, 0.0), ACROSS as f32 / w, ACROSS, &mut colours);
-        let paint = self.thumbnails.get(&layer).map(|(_, t)| t.id());
+        gradient.draw(lo, ACROSS as f32 / w, ACROSS, &mut colours);
         // (in the paint's shape: the picture of it, in the gradient's colours)
         let mut mesh = match paint.filter(|_| inside) {
             Some(texture) => egui::Mesh::with_texture(texture),
             None => egui::Mesh::default(),
         };
-        let (columns, rows) = ((ACROSS - 1) as f32, (down - 1).max(1) as f32);
+        let (columns, rows) = ((ACROSS - 1) as f32, (down - 1) as f32);
         for (i, [r, g, b, a]) in colours.into_iter().enumerate() {
             let (x, y) = ((i as u32 % ACROSS) as f32 / columns, (i as u32 / ACROSS) as f32 / rows);
             let uv = if mesh.texture_id == egui::TextureId::default() { egui::epaint::WHITE_UV } else { pos2(x, y) };
@@ -2250,9 +2274,11 @@ impl Layers {
         }
         let painter = ui.painter_at(rect);
         painter.add(egui::Shape::mesh(mesh));
-        if let Some(texture) = paint.filter(|_| !inside) {
-            let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            painter.image(texture, shown, whole, Color32::WHITE);
+        if let Some((texture, (lo, hi))) = paint.zip(painted).filter(|_| !inside) {
+            let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            let k = shown.width() / w;
+            let at = Rect::from_min_max(shown.min + vec2(lo.x, lo.y) * k, shown.min + vec2(hi.x, hi.y) * k);
+            painter.image(texture, at, all, Color32::WHITE);
         }
     }
 
@@ -2320,6 +2346,13 @@ impl Layers {
             plugin_badge(&painter, rect, badge);
         }
     }
+}
+
+/// What is painted on a layer filled with a gradient, as of its pixels' `version`.
+struct Painted {
+    version: u64,
+    corners: Option<(Point, Point)>,
+    white: Option<TextureHandle>,
 }
 
 /// The +'s menu's rows: a plain layer, then each kind of layer, named as its plugin names it, beside
@@ -2435,8 +2468,8 @@ struct RowLook {
     shared: bool,
     cube: Option<bool>,
     chosen: bool,
-    /// It has effects of its own: its thumbnail is marked.
-    effects: bool,
+    /// How many effects it has of its own: its thumbnail is marked.
+    effects: usize,
     /// Held over by a dragged row long enough to take it: its thumbnail (a group's line) outlined.
     held: bool,
 }
