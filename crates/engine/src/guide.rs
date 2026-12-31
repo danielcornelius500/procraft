@@ -92,6 +92,9 @@ pub struct Guide {
     /// plugin): held only while the app runs, never written to the artwork.
     #[serde(skip)]
     pub radial: Option<u32>,
+    /// As many as were chosen for this artwork, where not the usual eight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<u32>,
     /// The canvas's size where it is painted as a seamless tile: what goes off one side comes in at
     /// the other. Held only while the app runs, never written to the artwork.
     #[serde(skip)]
@@ -235,6 +238,7 @@ impl Guide {
             vanishing: Vec::new(),
             set_up: false,
             radial: None,
+            parts: None,
             tile: None,
         }
     }
@@ -242,7 +246,7 @@ impl Guide {
     /// How many parts radial symmetry makes: eight, or as asked for (2 to 64; even, when copies
     /// are mirrored in between).
     pub fn radial_parts(&self) -> u32 {
-        match self.radial {
+        match self.radial.or(self.parts) {
             None => 8,
             Some(n) => {
                 let n = n.clamp(2, 64);
@@ -666,6 +670,12 @@ mod tests {
         assert_eq!(Guide { radial: Some(5), rotational: true, ..radial.clone() }.copies(p).len(), 4);
         // kept within 2 and 64
         assert_eq!(Guide { radial: Some(500), ..radial.clone() }.radial_parts(), 64);
+        // chosen for the artwork, kept with it; a plugin's goes before it
+        let twelve = Guide { parts: Some(12), ..radial.clone() };
+        assert_eq!((twelve.radial_parts(), twelve.copies(p).len()), (12, 11));
+        assert_eq!(Guide { radial: Some(6), ..twelve.clone() }.radial_parts(), 6);
+        let back: Guide = serde_json::from_str(&serde_json::to_string(&twelve).unwrap()).unwrap();
+        assert_eq!(back.radial_parts(), 12);
         assert_eq!(Guide { radial: Some(0), ..radial.clone() }.radial_parts(), 2);
         // never written with the artwork
         let text = serde_json::to_string(&six).unwrap();

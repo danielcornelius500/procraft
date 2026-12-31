@@ -235,7 +235,7 @@ pub fn floating_in(ctx: &egui::Context, window: Option<(Rect, bool)>) {
     });
 }
 
-fn float_window(ctx: &egui::Context) -> Option<(Rect, bool)> {
+pub fn float_window(ctx: &egui::Context) -> Option<(Rect, bool)> {
     ctx.data(|d| d.get_temp::<Option<(Rect, bool)>>(egui::Id::unique("panel floating in"))).flatten()
 }
 

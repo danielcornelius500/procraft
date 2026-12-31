@@ -32,8 +32,6 @@ pub enum Picked {
 
 /// The sheet, while open: the filters offered when it opened.
 pub struct FilterList {
-    title: &'static str,
-    columns: usize,
     filters: Vec<PluginLayerFilter>,
 }
 
@@ -51,12 +49,7 @@ fn grouped(filters: &[PluginLayerFilter]) -> Vec<(&str, Vec<&PluginLayerFilter>)
 
 impl FilterList {
     pub fn new(filters: Vec<PluginLayerFilter>) -> FilterList {
-        FilterList { title: tr("Filter Layer"), columns: 1, filters }
-    }
-
-    /// The same sheet for something else to pick from, headed `title`, two to a row.
-    pub fn titled(title: &'static str, filters: Vec<PluginLayerFilter>) -> FilterList {
-        FilterList { title, columns: 2, filters }
+        FilterList { filters }
     }
 
     /// Draws the sheet over the window.
@@ -76,17 +69,15 @@ impl FilterList {
     fn sheet(&self, ui: &mut Ui, screen: Rect) -> Picked {
         ui.painter().rect_filled(screen, 0, argb(VEIL));
         let veil = ui.interact(screen, ui.scope_id().with("filter layers veil"), Sense::click_and_drag());
-        let width = if self.columns > 1 { 520.0_f32.min(screen.width() - 24.0) } else { 440.0 };
         let height = (screen.height() - 148.0).clamp(240.0, 640.0);
-        let sheet =
-            Rect::from_min_size(pos2(screen.center().x - width / 2.0, screen.top() + 74.0), vec2(width, height));
+        let sheet = Rect::from_min_size(pos2(screen.center().x - 220.0, screen.top() + 74.0), vec2(440.0, height));
         ui.painter().rect_filled(sheet, 26, argb(SHEET));
         if veil.clicked() && veil.interact_pointer_pos().is_some_and(|p| !sheet.contains(p)) {
             return Picked::Cancelled;
         }
         let head = Rect::from_min_size(pos2(sheet.left() + 19.0, sheet.top() + 30.0), vec2(sheet.width() - 38.0, 39.0));
         let title_at = pos2(head.left(), head.center().y);
-        text(ui.painter(), title_at, Align2::LEFT_CENTER, self.title, 28.0, Weight::Bold, argb(TITLE));
+        text(ui.painter(), title_at, Align2::LEFT_CENTER, tr("Filter Layer"), 28.0, Weight::Bold, argb(TITLE));
         let cancel_at = pos2(head.right(), head.center().y);
         let cancel =
             text(ui.painter(), cancel_at, Align2::RIGHT_CENTER, tr("Cancel"), 17.0, Weight::Regular, argb(DIM));
@@ -104,17 +95,8 @@ impl FilterList {
                     let (rect, _) = ui.allocate_exact_size(vec2(list.width(), HEADING), Sense::hover());
                     let at = pos2(rect.left(), rect.bottom() - 10.0);
                     text(ui.painter(), at, Align2::LEFT_BOTTOM, group, 15.0, Weight::Bold, argb(DIM));
-                    let gap = 14.0;
-                    let across = (list.width() - gap * (self.columns - 1) as f32) / self.columns as f32;
-                    let mut row = Rect::NOTHING;
-                    for (i, f) in filters.into_iter().enumerate() {
-                        let column = i % self.columns;
-                        if column == 0 {
-                            row = ui.allocate_exact_size(vec2(list.width(), ROW), Sense::hover()).0;
-                        }
-                        let left = row.left() + (across + gap) * column as f32;
-                        let rect = Rect::from_min_size(pos2(left, row.top()), vec2(across, ROW));
-                        let response = ui.interact(rect, ui.scope_id().with(("filter", &f.id)), Sense::click());
+                    for f in filters {
+                        let (rect, response) = ui.allocate_exact_size(vec2(list.width(), ROW), Sense::click());
                         if response.hovered() {
                             ui.painter().rect_filled(rect, 8, argb(RULE));
                         }

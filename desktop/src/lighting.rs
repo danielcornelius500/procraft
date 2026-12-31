@@ -82,7 +82,8 @@ pub fn light_model(session: &CanvasSession) {
     choose_environment(session, name.as_deref().unwrap_or(DEFAULT_ENVIRONMENT));
 }
 
-/// The lighting as the studio found it, put back by Cancel.
+/// The lighting: as the studio found it, put back by Cancel, and before each change.
+#[derive(Clone, PartialEq)]
 struct Kept {
     environment: String,
     exposure: f32,
@@ -105,6 +106,7 @@ pub struct LightingStudio {
     /// The light whose settings are showing.
     light_open: Option<u32>,
     kept: Option<Kept>,
+    steps: crate::steps::Steps<Kept>,
     press: Option<Press>,
     /// A slider held: which, and where the pointer was across it last frame (points).
     held: Option<(Id, f32)>,
@@ -129,18 +131,45 @@ fn level(v: f32) -> String {
     }
 }
 
+impl Kept {
+    fn of(session: &CanvasSession) -> Kept {
+        Kept {
+            environment: session.model_environment().unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_owned()),
+            exposure: session.model_exposure(),
+            shown: session.model_environment_shown(),
+            lights: session.model_lights(),
+        }
+    }
+
+    fn put(self, session: &CanvasSession) {
+        if session.model_environment().as_deref() != Some(self.environment.as_str()) {
+            choose_environment(session, &self.environment);
+        }
+        session.set_model_exposure(self.exposure);
+        session.set_model_environment_shown(self.shown);
+        session.set_model_lights(self.lights);
+    }
+}
+
 impl LightingStudio {
+    /// The last change to the lighting taken back (`undo`), or made again.
+    fn step(&mut self, session: &CanvasSession, undo: bool) {
+        if let Some(to) = self.steps.step(undo, &Kept::of(session)) {
+            to.put(session);
+            self.steps.landed(Kept::of(session));
+            self.light_open = None;
+        }
+    }
+
     /// Opens the studio over the model (not while its 2D texture shows).
     pub fn begin(&mut self, session: &CanvasSession) {
         if session.model_info().is_none() || session.model_flat() {
             return;
         }
-        self.kept = Some(Kept {
-            environment: session.model_environment().unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_owned()),
-            exposure: session.model_exposure(),
-            shown: session.model_environment_shown(),
-            lights: session.model_lights(),
-        });
+        let now = Kept::of(session);
+        self.steps = crate::steps::Steps::default();
+        self.steps.landed(now.clone());
+        self.kept = Some(now);
         session.set_lighting_studio(true);
         self.open = true;
         self.environment_open = false;
@@ -151,12 +180,7 @@ impl LightingStudio {
     /// Leaves the studio, keeping what was changed or (`keep` false) putting the lighting back.
     fn close(&mut self, session: &CanvasSession, keep: bool) {
         if let (false, Some(kept)) = (keep, self.kept.take()) {
-            if session.model_environment().as_deref() != Some(kept.environment.as_str()) {
-                choose_environment(session, &kept.environment);
-            }
-            session.set_model_exposure(kept.exposure);
-            session.set_model_environment_shown(kept.shown);
-            session.set_model_lights(kept.lights);
+            kept.put(session);
             session.put_back_light_turn();
         }
         session.set_lighting_studio(false);
@@ -249,6 +273,11 @@ impl LightingStudio {
                 let pill = Rect::from_min_size(pos2(done.left() - 13.0 - 278.0, bar.top() + 21.0), vec2(278.0, 43.0));
                 ui.painter().rect_filled(pill, 21.5, argb(PILL_FILL));
                 ui.painter().rect_stroke(pill, 21.5, Stroke::new(1.0, argb(PILL_EDGE)), egui::StrokeKind::Inside);
+                let at = pos2(pill.left() - 13.0 - crate::steps::WIDTH, pill.top());
+                let tapped = crate::steps::buttons(ui, look, at, self.steps.left());
+                if let Some(undo) = tapped.or_else(|| crate::steps::keys(ctx)) {
+                    self.step(session, undo);
+                }
                 let mut x = pill.left();
                 use procraft_core::message;
                 for (label, width) in
@@ -289,6 +318,7 @@ impl LightingStudio {
         if !self.open {
             return said;
         }
+        self.steps.watch(&Kept::of(session), crate::steps::settled(ctx));
         if self.environment_open {
             self.environment_popover(ctx, look, session, screen);
         }
@@ -513,15 +543,14 @@ impl LightingStudio {
                         Weight::Regular,
                         argb(DIM_INK),
                     );
-                    text(
-                        ui.painter(),
-                        pos2(row.right() - 16.0, row.top() + 6.0),
-                        Align2::RIGHT_TOP,
-                        &shown,
-                        17.0,
-                        Weight::Regular,
-                        Color32::WHITE,
-                    );
+                    let at = pos2(row.right() - 16.0, row.top() + 17.0);
+                    let typed = crate::type_number::reading(ui, ("light", k), at, &shown, 17.0, Color32::WHITE).1;
+                    let typed = typed.map(|n| match k {
+                        0 => crate::type_number::along(n, |t| {
+                            if t >= 1.0 { 360.0 } else { egui::ecolor::Hsva::from(hue_colour(t)).h * 360.0 }
+                        }),
+                        _ => (n / 100.0).clamp(0.0, 1.0),
+                    });
                     let slider = Rect::from_min_max(pos2(row.left(), row.bottom() - 24.0), row.max);
                     let track = Rect::from_min_max(
                         pos2(slider.left() + 14.0, slider.center().y - 1.5),
@@ -553,9 +582,9 @@ impl LightingStudio {
                     let response =
                         ui.interact(slider, ui.scope_id().with(("light slider", label)), Sense::click_and_drag());
                     let by = dragged_by(&mut self.held, &response);
-                    if by != 0.0 {
+                    if by != 0.0 || typed.is_some() {
                         let moved = by / (slider.width() - 2.0 * ends_in);
-                        let v = (value + moved).clamp(0.0, 1.0);
+                        let v = typed.unwrap_or((value + moved).clamp(0.0, 1.0));
                         let changed = match k {
                             0 => ModelLight { hue: v, ..light },
                             1 => ModelLight { saturation: v, ..light },

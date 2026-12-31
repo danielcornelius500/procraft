@@ -2,7 +2,11 @@
 //! Every pixel's colour is worked out from where it is, finer than the 8 bits it is kept in and
 //! rounded with a little noise, so a long gradient shows no bands.
 
+use crate::document::LayerFilter;
 use crate::geom::Vec2;
+
+/// The effect a layer keeps one as.
+pub const EFFECT: &str = "effect.gradient_fill";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -80,6 +84,70 @@ fn from_lab([l, a, b]: [f32; 3]) -> [f32; 3] {
 }
 
 impl Gradient {
+    /// Kept as `filter`'s values: over what is painted alone (`inside`, in the paint's shape), or behind
+    /// it across the whole canvas.
+    pub fn keep(&self, inside: bool, filter: &mut LayerFilter) {
+        let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        for (key, v) in [
+            ("kind", self.kind as u8 as f32),
+            ("ends", self.ends as u8 as f32),
+            ("from_x", self.from.x),
+            ("from_y", self.from.y),
+            ("to_x", self.to.x),
+            ("to_y", self.to.y),
+            ("reversed", flag(self.reversed)),
+            ("vivid", flag(self.vivid)),
+            ("strength", self.opacity),
+            ("inside", flag(inside)),
+        ] {
+            filter.set(key, v);
+        }
+        let most = crate::document::MOST_TABLE_NUMBERS / 5;
+        let stops: Vec<f32> = self
+            .stops
+            .iter()
+            .take(most)
+            .flat_map(|s| [s.position, s.colour[0], s.colour[1], s.colour[2], s.opacity])
+            .collect();
+        filter.set_table("stops", &stops);
+    }
+
+    /// The gradient `filter` keeps, and whether it is over what is painted alone; none if it is something
+    /// else.
+    pub fn kept(filter: &LayerFilter) -> Option<(Gradient, bool)> {
+        if filter.filter != EFFECT {
+            return None;
+        }
+        let v = |key: &str| filter.value(key).unwrap_or(0.0);
+        let kinds = [Kind::Linear, Kind::Radial, Kind::Reflected, Kind::Angle, Kind::Diamond];
+        let ends = [Ends::Hold, Ends::Repeat, Ends::Mirror];
+        let stops = filter.table("stops").unwrap_or_default().as_chunks::<5>().0;
+        let gradient = Gradient {
+            kind: kinds.get(v("kind").max(0.0) as usize).copied().unwrap_or(Kind::Linear),
+            from: Vec2::new(v("from_x"), v("from_y")),
+            to: Vec2::new(v("to_x"), v("to_y")),
+            stops: stops
+                .iter()
+                .map(|&[position, r, g, b, opacity]| Stop { position, colour: [r, g, b], opacity })
+                .collect(),
+            ends: ends.get(v("ends").max(0.0) as usize).copied().unwrap_or(Ends::Hold),
+            reversed: v("reversed") >= 0.5,
+            vivid: v("vivid") >= 0.5,
+            opacity: filter.value("strength").unwrap_or(1.0),
+        };
+        Some((gradient, v("inside") >= 0.5))
+    }
+
+    /// Its colours along it for the GPU, premultiplied RGBA in 16 bits a channel: eight rows of 256 of
+    /// their upper bytes, then as many of their lower.
+    pub fn table(&self) -> Vec<u8> {
+        let ramp = self.ramp();
+        let at = |i: usize| ramp.get(i * STEPS / (STEPS - 1)).copied().unwrap_or_default();
+        let whole: Vec<u16> = (0..STEPS).flat_map(at).map(|v| (v * 256.0).round() as u16).collect();
+        let upper = whole.iter().map(|v| (v >> 8) as u8);
+        upper.chain(whole.iter().map(|v| (v & 0xFF) as u8)).collect()
+    }
+
     /// Its colours along it, premultiplied, 0..255.
     fn ramp(&self) -> Vec<[f32; 4]> {
         let mut stops = self.stops.clone();

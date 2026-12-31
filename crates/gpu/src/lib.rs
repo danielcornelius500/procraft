@@ -50,11 +50,12 @@ pub use work_said::WorkSaid;
 
 #[doc(hidden)]
 pub use canvas::ShownCost;
+pub use canvas::adjust_effects as adjusted;
 pub use canvas::filter_layers::{FilterReach, FilterTable, LayerFilterProgram, MOST_LAYER_FILTER_VALUES};
 pub use canvas::history_file::{
     HistoryKept, HistoryNow, HistoryPiece, PendingPiece, PiecePixels, PieceReads, StepNow, fresh_history_key,
 };
-pub use canvas::layer_effects::{EFFECT_VALUES, OwnEffect};
+pub use canvas::layer_effects::{EFFECT_VALUES, OwnEffect, clip_way};
 pub use canvas::plugin_compute::{
     COMPUTE_BUFFERS, ComputeCode, ComputeProgram, ComputeStop, ITEM_BUDGET, items_at_once, read_compute,
 };

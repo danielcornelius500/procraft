@@ -67,6 +67,8 @@ pub struct Transform {
     hull: Vec<Vec2>,
     now: Placement,
     history: Vec<Placement>,
+    /// The changes taken back, to be made again.
+    undone: Vec<Placement>,
     /// Turns, scales and flips are all about the pivot, wherever it is; else turns and flips are
     /// about the box's centre, and a handle scales about the one across from it.
     pinned: bool,
@@ -123,6 +125,7 @@ impl Transform {
             hull,
             now,
             history: Vec::new(),
+            undone: Vec::new(),
             pinned: false,
             drag: None,
             snap_lines: (Vec::new(), Vec::new()),
@@ -294,6 +297,7 @@ impl Transform {
             && start != self.now
         {
             self.history.push(start);
+            self.undone.clear();
         }
     }
 
@@ -428,11 +432,23 @@ impl Transform {
         self.drag = None;
         match self.history.pop() {
             Some(p) => {
-                self.now = p;
+                self.undone.push(std::mem::replace(&mut self.now, p));
                 true
             }
             None => false,
         }
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.undone.is_empty()
+    }
+
+    /// Makes the last change taken back again. Returns whether there was one.
+    pub fn redo(&mut self) -> bool {
+        self.drag = None;
+        let Some(p) = self.undone.pop() else { return false };
+        self.history.push(std::mem::replace(&mut self.now, p));
+        true
     }
 
     /// Applies `f` to the placement, kept as an undo step when it changes anything.
@@ -445,6 +461,7 @@ impl Transform {
             && next != self.now
         {
             self.history.push(self.now);
+            self.undone.clear();
             self.now = next;
         }
     }

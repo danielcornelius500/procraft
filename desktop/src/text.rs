@@ -216,6 +216,9 @@ struct Geometry {
 
 #[derive(Default)]
 pub struct TextEditor {
+    /// What was changed since the editing began, and the text as it was last typed in, and when.
+    steps: crate::steps::Steps<TextInfo>,
+    last_typed: (String, f64),
     /// The text being edited, as it stands; none when no text is.
     info: Option<TextInfo>,
     /// What the field holds, the letters chosen in it (characters, first to last), and those the
@@ -294,6 +297,9 @@ fn to_canvas([a, b, c, d, e, f]: [f32; 6], ppp: f32, p: Pos2) -> Option<(f32, f3
     let (x, y) = (p.x * ppp - e, p.y * ppp - f);
     Some(((d * x - c * y) / det, (a * y - b * x) / det))
 }
+
+/// Typing left alone this long is a step (seconds).
+const TYPING_PAUSE_S: f64 = 0.6;
 
 impl TextEditor {
     pub fn editing(&self) -> bool {
@@ -381,6 +387,9 @@ impl TextEditor {
         self.chosen = (0, self.typed.chars().count());
         self.told = self.chosen;
         self.choose_all = true;
+        self.steps = crate::steps::Steps::default();
+        self.steps.landed(info.clone());
+        self.last_typed = (info.text.clone(), f64::NEG_INFINITY);
         self.style_open = false;
         self.before_style = None;
         self.dragging = None;
@@ -431,15 +440,38 @@ impl TextEditor {
         })
     }
 
-    /// The text being edited as the core now has it (a change to its box's width undone or
-    /// redone), drawn again.
-    pub fn reread(&mut self, session: &CanvasSession) {
-        if self.info.is_some()
-            && let Some(info) = session.editing_text().and_then(|id| session.layer_text(id))
-        {
-            self.info = Some(info);
-            self.draw(session);
+    /// The last change made while editing taken back (`undo`), or made again: what was typed, how it looks
+    /// or where it is. False with no more.
+    pub fn step(&mut self, session: &CanvasSession, undo: bool) -> bool {
+        let Some(now) = self.info.clone() else { return false };
+        let Some(to) = self.steps.step(undo, &now) else { return false };
+        self.typed = to.text.clone();
+        self.change(session, |i| *i = to);
+        if let Some(info) = &self.info {
+            self.steps.landed(info.clone());
+            let end = info.text.chars().count();
+            self.take_chosen(Some(vec![end as u32, end as u32]));
         }
+        true
+    }
+
+    /// Whether a change made while editing is there to undo, and one to redo.
+    pub fn steps_left(&self) -> (bool, bool) {
+        self.steps.left()
+    }
+
+    /// A change is a step once it is let go, and typing at a pause.
+    fn watch(&mut self, ctx: &egui::Context) {
+        let Some(info) = &self.info else { return };
+        let now = ctx.input(|i| i.time);
+        if self.last_typed.0 != info.text {
+            self.last_typed = (info.text.clone(), now);
+        }
+        let left = TYPING_PAUSE_S - (now - self.last_typed.1);
+        if left > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+        self.steps.watch(info, left <= 0.0 && crate::steps::settled(ctx));
     }
 
     fn draw(&mut self, session: &CanvasSession) {
@@ -540,6 +572,7 @@ impl TextEditor {
         if let Some(s) = self.canvas_part(ctx, session) {
             said = Some(s);
         }
+        self.watch(ctx);
         if self.info.is_none() {
             return said;
         }
@@ -763,7 +796,7 @@ impl TextEditor {
             session.text_select(self.chosen.0 as u32, self.chosen.1 as u32);
         }
         // Escape is Done
-        if crate::ui::escape(ctx) {
+        if !crate::type_number::typing(ctx) && crate::ui::escape(ctx) {
             self.end(session, true);
         }
         None
@@ -788,7 +821,14 @@ impl TextEditor {
             && let Some((x, y)) = to_canvas(m, ctx.pixels_per_point(), at)
         {
             let [a, b, c, d, e, f] = text_map;
+            let (was, shift) = (self.chosen, ctx.input(|i| i.modifiers.shift));
             self.take_chosen(session.text_tap(a * x + c * y + e, b * x + d * y + f, taps));
+            // with Shift, what was chosen goes on to there
+            if shift && taps == 1 {
+                let to = self.chosen.0;
+                self.chosen = (was.0.min(to), was.1.max(to));
+                self.clicked = Some(self.chosen);
+            }
         }
     }
 
@@ -801,8 +841,8 @@ impl TextEditor {
         }
     }
 
-    /// The field the keys type into: unseen, at `at`. It has the keys unless the style sheet is
-    /// open.
+    /// The field the keys type into: unseen, at `at`. It has the keys, the style sheet open or not, but
+    /// while a number is typed there.
     fn field(&mut self, ui: &mut egui::Ui, at: Pos2) {
         let id = Id::unique("text field");
         let mut child = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(at, vec2(1.0, 1.0))));
@@ -814,8 +854,8 @@ impl TextEditor {
             .desired_width(1.0)
             .desired_rows(1)
             .show(&mut child);
-        if self.style_open {
-            output.response.surrender_focus();
+        if crate::type_number::typing(ui.ctx()) {
+            // (a number in the style sheet has the keys)
         } else if self.choose_all {
             self.choose_all = false;
             output.response.request_focus();
@@ -1210,7 +1250,9 @@ impl TextEditor {
             let painter = ui.painter();
             text(painter, pos2(x0, cy), Align2::LEFT_CENTER, label, 15.0, Weight::Regular, ink);
             let behind = painter.add(Shape::Noop);
-            let words = text(painter, pos2(x1 - 10.0, cy), Align2::RIGHT_CENTER, &shown, 13.0, Weight::Regular, ink);
+            let (words, typed) =
+                crate::type_number::reading(ui, ("design number", label), pos2(x1 - 10.0, cy), &shown, 13.0, ink);
+            let painter = ui.painter();
             let pill = Rect::from_min_max(pos2(words.left() - 10.0, cy - 12.0), pos2(x1, cy + 12.0));
             painter.set(behind, Shape::rect_filled(pill, 12.0, argb(BUTTON_FILL)));
             // the bar: filled from the left, or a tick in its middle
@@ -1232,6 +1274,22 @@ impl TextEditor {
             // (never a panic for a bar narrower than the knob: it then stays at the bar's left)
             let x = (x0 + track.width() * v).min(x1 - 8.0).max(x0 + 8.0);
             painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(16.0, 10.0)), 5.0, Color32::WHITE);
+            if let Some(n) = typed {
+                let px = n * dpi / 72.0;
+                let share = (n / 100.0).clamp(-1.0, 1.0);
+                match label {
+                    "Size" => self.restyle(session, TextStyleChange::Size { size: px.clamp(1.0, 2000.0) }),
+                    "Kerning" => self.restyle(session, TextStyleChange::Kerning { value: share }),
+                    "Tracking" => self.restyle(session, TextStyleChange::Tracking { value: share }),
+                    "Baseline" => {
+                        let value = (px / chosen.size.max(1e-3)).clamp(-1.0, 1.0);
+                        self.restyle(session, TextStyleChange::Baseline { value });
+                    }
+                    "Opacity" => self.restyle(session, TextStyleChange::Opacity { value: share.max(0.0) }),
+                    _ if label == tr("Curve") => self.change(session, |t| t.curve = share),
+                    _ => self.change(session, |t| t.leading = (px / t.size.max(1e-3)).clamp(-1.0, 1.0)),
+                }
+            }
             let response = ui.interact(slider, ui.scope_id().with(("design", label)), Sense::click_and_drag());
             if response.is_pointer_button_down_on()
                 && let Some(p) = response.interact_pointer_pos()

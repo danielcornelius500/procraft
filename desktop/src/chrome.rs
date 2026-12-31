@@ -1128,7 +1128,7 @@ pub fn stamp_key(stamp: &[u8], side: usize) -> u64 {
 /// A button at `rect` that goes on while held (the side bar's Undo and Redo): how many times it is
 /// done this frame. A press let go soon inside it is done once as it is let go; held, it is done
 /// again as often as the shared core times it ([`procraft_core::button_repeats`]) until let go.
-fn repeating(ui: &Ui, rect: Rect, id: Id) -> u32 {
+pub fn repeating(ui: &Ui, rect: Rect, id: Id) -> u32 {
     // (a drag too, so a press that slides stays down until it is let go: a pen's tap may slide a
     // few points, and one slid off is none)
     let response = ui.interact(rect, id, Sense::click_and_drag());

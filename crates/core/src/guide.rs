@@ -797,6 +797,26 @@ impl CanvasSession {
     }
 }
 
+/// The most parts radial symmetry can have, and the fewest.
+pub const RADIAL_PARTS: (u32, u32) = (2, 64);
+
+impl CanvasSession {
+    /// How many parts radial symmetry makes, as it draws now.
+    pub fn guide_parts(&self) -> u32 {
+        let st = self.shared.lock();
+        let mut guide = st.doc.guide.clone();
+        guide.radial = st.hooks.as_ref().and_then(|hooks| hooks.radial_segments());
+        guide.radial_parts()
+    }
+
+    /// Radial symmetry makes `parts` parts from now on (even, unless they are turned copies). Kept with the
+    /// artwork.
+    pub fn set_guide_parts(&self, parts: u32) {
+        let parts = parts.clamp(RADIAL_PARTS.0, RADIAL_PARTS.1);
+        self.change_guide(going(SYMMETRY_STEP), |g| g.parts = Some(parts));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

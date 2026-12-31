@@ -15,6 +15,16 @@ struct Typing {
     drawn: u64,
 }
 
+/// Whether a number is being typed in one: what else types gives the keys up meanwhile.
+pub fn typing(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(typing_id())).is_some_and(|drawn| drawn + 2 >= pass)
+}
+
+fn typing_id() -> Id {
+    Id::unique("a number typed") // i18n: literal
+}
+
 /// The number `said` reads as ("37.5%", "-12 px", "45°"), if it begins with one.
 pub fn number(said: &str) -> Option<f32> {
     let said = said.trim().replace(',', ".").replace('\u{2212}', "-");
@@ -87,16 +97,22 @@ pub fn reading(
         }
         if response.clicked() {
             let typed = number(said).map_or(String::new(), |v| v.to_string());
-            ui.data_mut(|d| d.insert_temp(id, Typing { typed, focused: false, drawn: pass }));
+            ui.data_mut(|d| {
+                d.insert_temp(id, Typing { typed, focused: false, drawn: pass });
+                d.insert_temp(typing_id(), pass);
+            });
             ui.ctx().request_repaint();
         }
         return (drawn, None);
     };
     typing.drawn = pass;
-    let field = Rect::from_min_max(pos2(at.x - 74.0, at.y - 13.0), pos2(at.x + 6.0, at.y + 13.0));
+    ui.data_mut(|d| d.insert_temp(typing_id(), pass));
+    // (small ones stand close to a slider's end)
+    let wide = if size < 15.5 { 42.0 } else { 74.0 };
+    let field = Rect::from_min_max(pos2(at.x - wide, at.y - 13.0), pos2(at.x + 6.0, at.y + 13.0));
     ui.painter().rect_filled(field, 6, argb(FIELD));
     ui.painter().rect_stroke(field, 6, egui::Stroke::new(1.5, argb(pc::ACCENT)), egui::StrokeKind::Inside);
-    let words = field.shrink2(vec2(7.0, 0.0));
+    let words = field.shrink2(vec2(if size < 15.5 { 4.0 } else { 7.0 }, 0.0));
     let edit = egui::TextEdit::singleline(&mut typing.typed)
         .id(id.with("field"))
         .font(Weight::Regular.font(size))
@@ -128,12 +144,31 @@ pub fn reading(
     let elsewhere =
         ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !field.contains(p)));
     if left || elsewhere || output.response.lost_focus() {
-        ui.data_mut(|d| d.remove_temp::<Typing>(id));
+        ui.data_mut(|d| {
+            d.remove_temp::<Typing>(id);
+            d.remove_temp::<u64>(typing_id());
+        });
         let typed = number(&typing.typed).filter(|_| !left && number(said) != number(&typing.typed));
         return (field, typed);
     }
     ui.data_mut(|d| d.insert_temp(id, typing));
     (field, None)
+}
+
+/// [`reading`] in the corner of something whose whole face is dragged (`face`, drawn already): the number,
+/// and whether the press on it is the number's.
+pub fn reading_over(
+    ui: &Ui,
+    id: impl std::hash::Hash,
+    at: Pos2,
+    said: &str,
+    size: f32,
+    ink: Color32,
+) -> (bool, Option<f32>) {
+    let (place, typed) = reading(ui, id, at, said, size, ink);
+    let place = place.expand2(vec2(8.0, 5.0));
+    let pressed = ui.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()));
+    (pressed.is_some_and(|p| place.contains(p)), typed)
 }
 
 /// What `id` hashes to, for an id to be made of.

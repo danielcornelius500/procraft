@@ -103,6 +103,8 @@ pub struct Prefs {
     pub live_links: Vec<(String, String)>,
     /// Artworks saved in a folder of the person's too, and which.
     pub save_folder_on: bool,
+    /// How a seamless tile's repeats show.
+    pub tile: crate::seamless::Shown,
     pub save_folder: Option<String>,
     pub speed_distance: f32,
     pub colour_names: bool,
@@ -169,6 +171,7 @@ impl Default for Prefs {
             gallery_columns: 0,
             live_links: Vec::new(),
             save_folder_on: false,
+            tile: crate::seamless::Shown::default(),
             save_folder: None,
             speed_distance: 1.0,
             colour_names: false,
@@ -345,6 +348,8 @@ impl Prefs {
                 "simplified_undos" => p.simplified_undos = on,
                 "keep_history" => p.keep_history = on,
                 "save_folder_on" => p.save_folder_on = on,
+                "tile_dim" => p.tile.dim = unit.unwrap_or(p.tile.dim),
+                "tile_line" => p.tile.line = on,
                 "save_folder" => p.save_folder = Some(value.to_owned()).filter(|v| !v.is_empty()),
                 "live_link" => {
                     p.live_links.extend(value.split_once('\t').map(|(a, b)| (a.to_owned(), b.to_owned())));
@@ -438,6 +443,8 @@ impl Prefs {
             format!("keep_history {}", self.keep_history),
             format!("gallery_columns {}", self.gallery_columns),
             format!("save_folder_on {}", self.save_folder_on),
+            format!("tile_dim {}", self.tile.dim),
+            format!("tile_line {}", self.tile.line),
             format!("save_folder {}", self.save_folder.as_deref().unwrap_or_default()),
             format!("keep_off_canvas {}", self.keep_off_canvas),
             format!("speed_distance {}", self.speed_distance),
@@ -531,6 +538,8 @@ impl Prefs {
         crate::look::set_light(self.light_interface);
         session.set_light_interface(self.light_interface);
         session.set_selection_x_ray(self.selection_x_ray);
+        // the adjustments stay with the layer, to be changed or taken off again
+        session.set_adjust_as_effects(true);
         session.set_brush_scaling(self.brush_on_screen);
         session.set_selection_visibility(self.selection_visibility);
         session.use_plugins(Arc::clone(&self.plugins));

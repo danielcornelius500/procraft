@@ -340,9 +340,16 @@ pub(crate) fn value_view(
         let ink = argb(PANEL_TITLE);
         let y = row.center().y;
         text(ui.painter(), pos2(row.left(), y), Align2::LEFT_CENTER, letter, 15.0, Weight::Regular, ink);
-        text(ui.painter(), pos2(row.right(), y), Align2::RIGHT_CENTER, &shown, 15.0, Weight::Regular, ink);
+        let at = pos2(row.right(), y);
+        let typed = crate::type_number::reading(ui, ("compact number", *rgb_shown, i), at, &shown, 15.0, ink).1;
+        let typed = typed.map(|n| match (*rgb_shown, i) {
+            (false, 0) => hue_position(HueControl::Slider, (n / 360.0).clamp(0.0, 1.0)),
+            (false, _) => (n / 100.0).clamp(0.0, 1.0),
+            _ => (n / 255.0).clamp(0.0, 1.0),
+        });
         let track = Rect::from_min_max(pos2(row.left() + 20.0, y - 18.0), pos2(row.right() - 48.0, y + 18.0));
-        let Some(to) = slider_row(ui, track, ("compact value", *rgb_shown, i), value, &colours) else {
+        let slid = slider_row(ui, track, ("compact value", *rgb_shown, i), value, &colours);
+        let Some(to) = typed.or(slid) else {
             continue;
         };
         let byte = (to * 255.0).round() as u32;

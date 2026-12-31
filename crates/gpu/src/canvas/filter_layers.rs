@@ -51,6 +51,13 @@ pub enum FilterTable {
     Curves { channels: u32 },
     /// A gradient: list `<key>` (place, red, green, blue stops), one row of its colours.
     Gradient,
+    /// The Curves adjustment's one row: red's, green's and blue's heights, and in the alpha those of the
+    /// curve for all three (lists `<key>.0` for all, then theirs).
+    AllCurves,
+    /// A gradient fill's colours (see `Gradient::table`).
+    Fill,
+    /// The Gradient Map adjustment's row, its stops as [`FilterTable::Gradient`]'s.
+    Tones,
 }
 
 /// The most rows a table has.
@@ -69,6 +76,25 @@ impl FilterTable {
                     out.extend(tone::curve_table(&points).iter().flat_map(|&h| [h, h, h, 255]));
                 }
                 (channels, out)
+            }
+            // each as the adjustment's own table is made
+            FilterTable::AllCurves => {
+                let curve = |n: usize| {
+                    let numbers = filter.table(&format!("{key}.{n}")).unwrap_or_default();
+                    let points: Vec<(f32, f32)> = numbers.as_chunks::<2>().0.iter().map(|&[x, y]| (x, y)).collect();
+                    tone::curve_table(&points)
+                };
+                let [a, r, g, b] = std::array::from_fn(curve);
+                let all = r.iter().zip(&g).zip(&b).zip(&a);
+                (1, all.flat_map(|(((&r, &g), &b), &a)| [r, g, b, a]).collect())
+            }
+            FilterTable::Fill => {
+                (16, procraft_engine::gradient_fill::Gradient::kept(filter).map(|(g, _)| g.table()).unwrap_or_default())
+            }
+            FilterTable::Tones => {
+                let numbers = filter.table(key).unwrap_or_default().as_chunks::<4>().0;
+                let stops: Vec<(f32, [f32; 3])> = numbers.iter().map(|&[p, r, g, b]| (p, [r, g, b])).collect();
+                (1, tone::gradient_table(&stops).iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect())
             }
             FilterTable::Gradient => (1, gradient_row(filter.table(key).unwrap_or_default())),
         }
@@ -200,11 +226,11 @@ impl Canvas {
         tables.extend(doc.layers().iter().filter_map(|layer| {
             let filter = layer.filter.as_ref()?;
             let (key, table) = self.layer_filters.get(&filter.filter)?.table.clone()?;
-            Some(((layer.id, 0), filter, key, table))
+            Some(((layer.id, 0), filter.clone(), key, table))
         }));
         for (at, filter, key, table) in tables {
             seen.push(at);
-            let (rows, bytes) = table.rows(filter, &key);
+            let (rows, bytes) = table.rows(&filter, &key);
             if self.filter_tables.get(&at).is_some_and(|t| t.made_of == bytes) {
                 continue;
             }
@@ -388,6 +414,29 @@ impl Canvas {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(other) },
+            ],
+        })
+    }
+
+    /// The table effect `of` has, once it is made.
+    pub(super) fn effect_table(&self, of: (LayerId, u32)) -> Option<&wgpu::TextureView> {
+        self.filter_tables.get(&of).map(|t| &t.view)
+    }
+
+    /// The adjustments' last group for one kept as effect `of`: `from`, what it is given, and its table.
+    pub(super) fn effect_before(
+        &self,
+        device: &wgpu::Device,
+        from: &wgpu::TextureView,
+        of: (LayerId, u32),
+    ) -> wgpu::BindGroup {
+        let table = self.filter_tables.get(&of).map_or(&self.everything, |t| &t.view);
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("layer effect table"),
+            layout: &self.pipelines.before_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(from) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(table) },
             ],
         })
     }

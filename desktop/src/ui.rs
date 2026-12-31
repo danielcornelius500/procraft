@@ -140,6 +140,9 @@ impl Named {
     }
 }
 
+/// Where undo and redo's buttons are under a tool's own header (points).
+const STEPS_UNDER_HEADER: f32 = 98.0;
+
 pub struct Interface {
     pub actions: Vec<Action>,
     /// Where the canvas shows, clear of the bar (points).
@@ -236,6 +239,7 @@ pub struct Interface {
     reference: crate::reference::Reference,
     compare: crate::compare::Compare,
     symmetry: crate::symmetry::Symmetry,
+    seamless: crate::seamless::Seamless,
     /// The artwork as a file in the folder chosen for them.
     save_folder: crate::save_folder::SaveFolder,
     /// The picture of the artwork another app shows, kept as it is painted.
@@ -405,6 +409,7 @@ impl Interface {
             reference: crate::reference::Reference::default(),
             compare: crate::compare::Compare::default(),
             symmetry: crate::symmetry::Symmetry::default(),
+            seamless: crate::seamless::Seamless::default(),
             save_folder: crate::save_folder::SaveFolder::default(),
             live: crate::live_link::LiveLink::default(),
             paste_clips: false,
@@ -518,6 +523,7 @@ impl Interface {
         self.model = session.model_info().is_some();
         self.compare.begin(session, self.model);
         self.symmetry.open = false;
+        self.seamless.open = false;
         let folder = self.prefs.save_folder_on.then(|| self.prefs.save_folder.clone()).flatten();
         let folder = folder.map(std::path::PathBuf::from);
         self.save_folder = crate::save_folder::SaveFolder::open(folder, self.artwork_dir.clone(), session.edits());
@@ -832,7 +838,13 @@ impl Interface {
         });
         self.recolor_frame(&ctx, session);
         if let Some(opacity) = session.touch_layer_opacity().filter(|_| !self.bars_hidden) {
-            crate::adjustments::layer_opacity_bar(&ctx, opacity, crate::panel::bar_shown(&ctx));
+            let typed = crate::adjustments::layer_opacity_bar(&ctx, opacity, crate::panel::bar_shown(&ctx));
+            if let Some(opacity) = typed
+                && let Some(id) = session.layers().into_iter().find(|l| l.current).map(|l| l.id)
+            {
+                session.set_layer_opacity(id, opacity, true);
+                session.set_touch_layer_opacity(Some(id));
+            }
         }
         let lit = Lit {
             actions: self.open == Some(Popover::Actions),
@@ -922,6 +934,9 @@ impl Interface {
         if self.crop.open {
             self.canvas_rect = Rect::EVERYTHING;
             self.crop.show(&ctx, &mut self.look, session);
+            if self.crop.open {
+                self.step_buttons(&ctx, session, STEPS_UNDER_HEADER);
+            }
             self.overlays.show(ui, &mut self.look, colour, false);
             session.set_backdrops(Vec::new());
             self.popover_open = false;
@@ -930,9 +945,12 @@ impl Interface {
         // the drawing guide's editor: the canvas, the guide and the editor alone
         if self.guide_editor.open {
             self.canvas_rect = Rect::EVERYTHING;
+            crate::seamless::draw(ui.painter(), session, self.prefs.tile);
             guide_lines(ui.painter(), session);
             let mut glass = Vec::new();
             self.guide_editor.show(&ctx, &mut self.look, session, &mut glass);
+            // (under the colour bar, and the note there)
+            self.step_buttons(&ctx, session, STEPS_UNDER_HEADER + 24.0);
             self.overlays.show(ui, &mut self.look, colour, false);
             session.set_backdrops(glass);
             // a handle's menu takes a press on the canvas, to close
@@ -943,7 +961,9 @@ impl Interface {
         // presses on the canvas itself)
         if self.draw_tool.open {
             self.canvas_rect = Rect::NOTHING;
+            crate::seamless::draw(ui.painter(), session, self.prefs.tile);
             guide_lines(ui.painter(), session);
+            self.step_buttons(&ctx, session, STEPS_UNDER_HEADER);
             let ended = self.draw_tool.show(&ctx, &mut self.look, session, &self.colours, &self.gradients);
             if let Some(crate::draw_tool::Ended::NoRoom) = ended {
                 crate::files::no_room(session);
@@ -957,6 +977,7 @@ impl Interface {
             return;
         }
         // the drawing guide over the canvas, under the bars (and shown full screen too)
+        crate::seamless::draw(ui.painter(), session, self.prefs.tile);
         guide_lines(ui.painter(), session);
         if self.bars_hidden {
             // full screen: the canvas alone (the overlays still show)
@@ -1053,7 +1074,10 @@ impl Interface {
             }
             Some(BarButton::Transform) => self.toggle_transform(session),
             Some(BarButton::Array) => self.begin_drawing(&ctx, session, crate::draw_tool::Tool::Array),
-            Some(BarButton::Tile) => self.toggle_tile(session),
+            Some(BarButton::Tile) => {
+                self.open = None;
+                self.seamless.tapped(session);
+            }
             Some(BarButton::Symmetry) => {
                 self.open = None;
                 self.symmetry.tapped(session);
@@ -1123,6 +1147,9 @@ impl Interface {
         } else {
             crate::chrome::SideTaps::default()
         };
+        if !side_bar && !self.lighting.open && self.mode_open(session) {
+            self.step_buttons(&ctx, session, crate::panel::bar_shown(&ctx) + 32.0 + 14.0);
+        }
         self.keep_brushes |= taps.brush_changed;
         // the side bar moved by its modify button: kept where it was let go
         if let Some(centre) = taps.centre {
@@ -1209,6 +1236,14 @@ impl Interface {
                 }
             }
             None => self.symmetry.open = false,
+        }
+        match bar.rect(BarButton::Tile) {
+            Some(button) => {
+                if self.seamless.show(&ctx, session, button, &mut self.prefs.tile) {
+                    self.prefs.keep();
+                }
+            }
+            None => self.seamless.open = false,
         }
         // its rows not showing, held layers find none to drop on
         let layers_floating = self.floating.shown(procraft_core::FloatingPanel::Layers).is_some();
@@ -1480,8 +1515,9 @@ impl Interface {
             let icon = if input.zooming_view() { egui::CursorIcon::ZoomIn } else { egui::CursorIcon::Grab };
             ctx.set_cursor_icon(icon);
         }
-        self.popover_open = self.open.is_some() || self.symmetry.open || self.settings || self.text.editing();
-        let lets_through = self.open.map_or(self.symmetry.open, |p| !self.modal(p));
+        let card = self.symmetry.open || self.seamless.open;
+        self.popover_open = self.open.is_some() || card || self.settings || self.text.editing();
+        let lets_through = self.open.map_or(card, |p| !self.modal(p));
         self.panel_lets_through = lets_through && !self.settings && !self.text.editing();
     }
 
@@ -1669,7 +1705,7 @@ impl Interface {
         self.begin_drawing_on(ctx, session, tool, None);
     }
 
-    /// [`Self::begin_drawing`], an array taking up `effect` of the layer's.
+    /// [`Self::begin_drawing`], an array or a gradient taking up `effect` of the layer's (none: its last).
     fn begin_drawing_on(
         &mut self,
         ctx: &egui::Context,
@@ -2101,12 +2137,8 @@ impl Interface {
         {
             return;
         }
-        // editing text, a change to its box's width goes back a step at a time, still editing
-        if self.text.editing()
-            && let Some(name) = session.text_box_undo()
-        {
-            self.text.reread(session);
-            self.step_notice(session, true, Some(name));
+        // editing text, what was changed goes back a step at a time, still editing
+        if self.text.step(session, true) || self.adjustments.step(session, &self.gradients, true) {
             return;
         }
         // undoing while editing text otherwise undoes the whole edit
@@ -2121,11 +2153,37 @@ impl Interface {
         self.layers.follow_channel(session, &mut self.colours);
     }
 
+    /// Undo and redo's buttons over the canvas, where a mode has put the side bar away, `top` from the
+    /// window's top; what is tapped done.
+    fn step_buttons(&mut self, ctx: &egui::Context, session: &CanvasSession, top: f32) {
+        let info = session.info();
+        let can = if self.draw_tool.open {
+            self.draw_tool.steps_left()
+        } else if self.transform.on {
+            session.transform_steps()
+        } else if self.text.editing() {
+            let (undo, redo) = self.text.steps_left();
+            (undo || info.can_undo, redo || info.can_redo)
+        } else {
+            let (undo, redo) = self.adjustments.steps_left();
+            (undo || info.can_undo, redo || info.can_redo)
+        };
+        match crate::steps::over_canvas(ctx, &mut self.look, top, self.prefs.right_handed, can) {
+            Some(true) => self.undo_by_person(session),
+            Some(false) => self.redo_by_person(session),
+            None => {}
+        }
+    }
+
     /// Undo (`undo`) or redo with Crop and Resize or the guide editor open: the core steps the
     /// editor's own changes, the artwork under it staying as it is. False with neither open.
     fn step_editor(&mut self, session: &CanvasSession, undo: bool) -> bool {
         if !self.crop.open && !self.guide_editor.open && !self.draw_tool.open {
             return false;
+        }
+        if self.draw_tool.open {
+            self.draw_tool.step(session, undo);
+            return true;
         }
         // (a handle's menu goes with the handle)
         self.guide_editor.touched();
@@ -2148,15 +2206,15 @@ impl Interface {
         if self.step_editor(session, false) {
             return;
         }
-        // transforming, nothing is redone until it ends
+        // transforming, only the transform's own change taken back
         if self.transform.on {
+            self.transform.moved(session.transform_redo());
             return;
         }
-        if self.text.editing()
-            && let Some(name) = session.text_box_redo()
+        let could = session.info().can_redo;
+        if self.text.step(session, false)
+            || (!could && (self.text.editing() || self.adjustments.step(session, &self.gradients, false)))
         {
-            self.text.reread(session);
-            self.step_notice(session, false, Some(name));
             return;
         }
         // text being edited is kept first
@@ -2824,9 +2882,56 @@ impl Interface {
     /// Ends the open adjustment: `commit` keeps it (and says so), otherwise the layer goes back.
     fn end_adjustment(&mut self, session: &CanvasSession, commit: bool) {
         self.adjustments.menu_at = None;
-        if session.adjustment_end(commit) && commit {
-            self.overlays.done(tr("Adjustment applied"), false);
+        let effect = session.adjusts_effect().is_some();
+        if session.adjustment_end(commit) {
+            let kept = self.effect_kept(session);
+            if commit && !effect {
+                self.overlays.done(tr("Adjustment applied"), false);
+            } else if commit && kept {
+                self.overlays.done(tr("Kept with the layer"), false);
+            }
         }
+    }
+
+    /// Puts effect `kind` on the current layer: one with a panel of its own set there, an array or a
+    /// gradient set out on the canvas, any other in the Layers panel, its settings open.
+    fn add_effect(&mut self, ctx: &egui::Context, session: &CanvasSession, kind: &str) {
+        if let Some(a) = procraft_core::layer_effects::effect_adjustment(kind) {
+            self.start_adjustment(session, a);
+            return;
+        }
+        let tool = match kind {
+            procraft_engine::array::EFFECT => Some(crate::draw_tool::Tool::Array),
+            procraft_engine::gradient_fill::EFFECT => Some(crate::draw_tool::Tool::Gradient),
+            _ => None,
+        };
+        if let Some(tool) = tool {
+            // (one more, whatever the layer has: 0 is none of its)
+            self.begin_drawing_on(ctx, session, tool, Some(0));
+            return;
+        }
+        if !self.takes_changes(session) {
+            return;
+        }
+        self.switch_modes(session, ModeButton::Adjustment);
+        let current = session.layers().into_iter().find(|l| l.current).map(|l| l.id);
+        let added = current.and_then(|id| Some((id, session.add_layer_effect(id, kind, to_hex(self.colours.rgb()))?)));
+        let Some((layer, effect)) = added else {
+            self.overlays.notice(tr("This layer can\u{2019}t take another effect"), true);
+            return;
+        };
+        self.layers.effects.show_settings(layer, effect);
+        let floats = self.floating.layout.shown(procraft_core::LayoutPiece::Layers).is_some();
+        self.open = (!floats).then_some(Popover::Layers);
+    }
+
+    /// An adjustment kept as an effect of its layer: its settings are open there next.
+    fn effect_kept(&mut self, session: &CanvasSession) -> bool {
+        let kept = session.take_effect_kept();
+        if let Some((layer, effect)) = kept {
+            self.layers.effects.show_settings(layer, effect);
+        }
+        kept.is_some()
     }
 
     /// The adjustments button: closes an open adjustment (keeping it), or opens the menu.
@@ -2840,6 +2945,7 @@ impl Interface {
     fn adjustment_asked(&mut self, session: &CanvasSession, asked: crate::adjustments::Asked) {
         use crate::adjustments::Asked;
         match asked {
+            Asked::Apply if session.adjusts_effect().is_some() => self.end_adjustment(session, true),
             Asked::Apply => {
                 session.adjustment_apply();
                 self.overlays.done(tr("Adjustment applied"), false);
@@ -3531,6 +3637,15 @@ impl Interface {
         }
     }
 
+    /// A mode that puts the side bar away is on.
+    fn mode_open(&self, session: &CanvasSession) -> bool {
+        self.transform.on
+            || self.selection.on
+            || self.text.editing()
+            || session.touch_layer_opacity().is_some()
+            || session.adjustment_shown().adjustment.is_some()
+    }
+
     /// `button` pressed: the modes it leaves behind end first (keeping what they made, but for
     /// the selection its own button lets go of), as the core says; true if it goes on to do what
     /// it does.
@@ -3765,8 +3880,17 @@ impl Interface {
         if std::mem::take(&mut self.layers.layer_opacity) {
             self.start_layer_opacity(session);
         }
-        if let Some(effect) = self.layers.set_out_array.take() {
-            self.begin_drawing_on(ctx, session, crate::draw_tool::Tool::Array, Some(effect));
+        if let Some(effect) = self.layers.set_out.take() {
+            let current = session.layers().into_iter().find(|l| l.current).map(|l| l.id);
+            let gradient = current.is_some_and(|id| session.gradient_on(id, Some(effect)).is_some());
+            let tool = if gradient { crate::draw_tool::Tool::Gradient } else { crate::draw_tool::Tool::Array };
+            self.begin_drawing_on(ctx, session, tool, Some(effect));
+        }
+        if let Some((layer, effect)) = self.layers.effects.in_panel.take() {
+            self.switch_modes(session, ModeButton::Adjustment);
+            self.open = None;
+            session.set_pick_next(false);
+            session.edit_adjust_effect(layer, effect);
         }
         if std::mem::take(&mut self.layers.filter_list) {
             self.filter_list = Some(crate::filter_list::FilterList::new(self.layers.layer_filters.clone()));
@@ -3924,6 +4048,7 @@ impl Interface {
             crate::adjustments::menu(ctx, &mut self.look, button, backdrops, &filters, &actions, turned);
         match tapped {
             Some(MenuRow::Open(a)) => self.start_adjustment(session, a),
+            Some(MenuRow::Effect(kind)) => self.add_effect(ctx, session, kind),
             Some(MenuRow::Plugins) => self.adjustments.showing_filters = true,
             Some(MenuRow::Back) => self.adjustments.showing_filters = false,
             Some(MenuRow::Filter(id)) => {
@@ -4554,7 +4679,8 @@ impl Interface {
             | KeyShortcut::TurnView { .. }
             | KeyShortcut::PanView { .. }
             | KeyShortcut::FitView => true,
-            KeyShortcut::Undo | KeyShortcut::Redo => !self.lighting.open && !self.draw_tool.pending(),
+            // (the Lighting Studio takes its own)
+            KeyShortcut::Undo | KeyShortcut::Redo => !self.lighting.open,
             _ => false,
         }
     }
@@ -6351,27 +6477,39 @@ mod tests {
         w.pen_stroke(pos2(300.0, 200.0), pos2(600.0, 400.0), 8);
         assert!(w.ui.draw_tool.idle() && w.ui.draw_tool.pending());
         w.pen_tap(done);
-        assert!(w.painted() > one * 4, "the whole layer filled");
+        // on a layer of its own over the painted one, nothing of it painted, and there to be laid again
+        let gradient = |w: &Window| w.session.gradients_current().and_then(|(l, _)| w.session.gradient_on(l, None));
+        assert_eq!((layers(&w), w.painted()), (start + 3, 0));
+        let was = gradient(&w).expect("an effect of its layer");
+        begin(&mut w, Tool::Gradient);
+        assert!(w.ui.draw_tool.pending(), "its line there again");
+        w.pen_stroke(pos2(600.0, 400.0), pos2(700.0, 300.0), 8);
+        w.pen_tap(done);
+        let now = gradient(&w).expect("still there");
+        assert_eq!((layers(&w), now.0, now.1.from == was.1.from), (start + 3, was.0, true), "its end alone moved");
+        assert!((now.1.to - was.1.to).length() > 50.0);
+        // let go of, it is as it was
+        begin(&mut w, Tool::Gradient);
+        w.pen_stroke(pos2(700.0, 300.0), pos2(500.0, 500.0), 8);
+        w.pen_tap(pos2(1000.0 - 64.0 - 50.0, 42.0));
+        assert!(!w.ui.draw_tool.open);
+        assert_eq!(gradient(&w).map(|g| g.1), Some(now.1));
     }
 
     /// A layer's effects with a pen, which has no place on the window once it lifts: one added from
-    /// the list, its slider dragged as one step, and one dragged over the other by its grip.
+    /// the Adjustments menu, its slider dragged as one step, and one dragged over the other by its grip.
     #[test]
     fn a_pen_adds_sets_and_moves_a_layer_s_effects() {
         let Some(mut w) = Window::open_canvas(vec2(1000.0, 900.0), (1000, 750), Default::default()) else { return };
         w.pen_stroke(pos2(300.0, 300.0), pos2(420.0, 320.0), 8);
-        w.ui.open = Some(Popover::Layers);
+        w.ui.open = Some(Popover::Adjustments);
         let id = w.session.layers().iter().find(|l| l.current).unwrap().id;
-        w.frame();
-        w.ui.layers.open_options(id);
         let settle = |w: &mut Window| (0..4).for_each(|_| w.frame());
-        settle(&mut w);
-        let effects = w.text_at("Effects").expect("its options offer Effects");
-        w.pen_tap(effects);
         settle(&mut w);
         let outline = w.text_at("Outline").expect("the list of effects");
         w.pen_tap(outline);
         settle(&mut w);
+        assert_eq!(w.ui.open, Some(Popover::Layers), "its settings in the Layers panel");
         let own = |w: &Window| w.session.layer_effects().get(&id).cloned().unwrap_or_default();
         let width = |w: &Window| {
             own(w).iter().find(|e| e.kind == "effect.outline").and_then(|e| {
@@ -6402,6 +6540,185 @@ mod tests {
         assert_eq!(order(&w), [line, blur], "dragged over it");
         w.pen_stroke(pos2(300.0, 500.0), pos2(420.0, 520.0), 8);
         assert_eq!(order(&w), [line, blur], "and let go of");
+        // one made part of the paint for good
+        let before = w.painted();
+        w.ui.layers.effects.show_settings(id, line);
+        settle(&mut w);
+        let apply = w.text_at("Apply").expect("its settings offer Apply");
+        w.pen_tap(apply);
+        settle(&mut w);
+        assert_eq!(order(&w), [blur]);
+        assert!(w.painted() > before, "the outline painted");
+    }
+
+    /// An adjustment from the menu stays with its layer, its settings listed there and opened again in its
+    /// own panel, a number typed over what a slider reads.
+    #[test]
+    fn an_adjustment_stays_with_its_layer_and_is_set_again_by_a_number() {
+        let Some(mut w) = Window::open_canvas(vec2(1200.0, 900.0), (1000, 750), Default::default()) else { return };
+        w.pen_stroke(pos2(300.0, 300.0), pos2(420.0, 320.0), 8);
+        let id = w.session.layers().iter().find(|l| l.current).unwrap().id;
+        let settle = |w: &mut Window| (0..6).for_each(|_| w.frame());
+        w.ui.open = Some(Popover::Adjustments);
+        settle(&mut w);
+        let blur = w.text_at("Gaussian Blur").expect("in the menu once");
+        w.pen_tap(blur);
+        settle(&mut w);
+        assert_eq!(w.session.adjusts_effect(), Some(None));
+        // its amount in the bar, typed
+        let amount = w.text_at("0%").expect("its amount");
+        w.pen_tap(amount);
+        settle(&mut w);
+        w.events.push(Event::Text("30".to_owned()));
+        w.frame();
+        w.key_with(Key::Enter, Modifiers::NONE);
+        settle(&mut w);
+        let read = |w: &Window| w.session.adjustment_shown().amount;
+        assert!((read(&w) - 0.3).abs() < 0.001, "{}", read(&w));
+        let session = Arc::clone(&w.session);
+        w.ui.end_adjustment(&session, true);
+        w.ui.open = Some(Popover::Layers);
+        settle(&mut w);
+        assert_eq!(w.session.layer_effects()[&id].len(), 1);
+        let again = w.text_at(tr("Edit in Its Panel")).expect("its settings open there");
+        w.pen_tap(again);
+        settle(&mut w);
+        assert!(matches!(w.session.adjusts_effect(), Some(Some(_))) && (read(&w) - 0.3).abs() < 0.001);
+        w.ui.end_adjustment(&session, false);
+        assert_eq!(w.session.layer_effects()[&id].len(), 1);
+    }
+
+    /// Ctrl Z takes back each change made inside a tool, Ctrl Shift Z and Ctrl Y make it again: a shape's
+    /// place and the shapes before it, a gradient's line and colors, an array, a transform, typed text.
+    #[test]
+    fn every_tool_steps_back_and_on_through_what_was_changed_in_it() {
+        use crate::draw_tool::Tool;
+        let Some(mut w) = Window::open_canvas(vec2(1200.0, 900.0), (1000, 750), Default::default()) else { return };
+        let session = Arc::clone(&w.session);
+        let begin = |w: &mut Window, tool: Tool| {
+            let (ctx, session) = (w.ctx.clone(), Arc::clone(&w.session));
+            w.ui.begin_drawing(&ctx, &session, tool);
+            w.frame();
+        };
+        let undo = |w: &mut Window| {
+            w.ctrl_key(Key::Z, false);
+            w.frame();
+        };
+        let redo = |w: &mut Window| {
+            w.ctrl_key(Key::Z, true);
+            w.frame();
+        };
+        let layers = |w: &Window| w.session.layers().len();
+        let done = pos2(1200.0 - 42.0, 42.0);
+        let start = layers(&w);
+        // two shapes, the first painted as the second begins
+        begin(&mut w, Tool::Shapes);
+        w.pen_stroke(pos2(300.0, 300.0), pos2(400.0, 400.0), 8);
+        w.pen_stroke(pos2(600.0, 300.0), pos2(700.0, 400.0), 8);
+        assert_eq!((layers(&w), w.ui.draw_tool.pending()), (start + 1, true));
+        undo(&mut w);
+        assert_eq!((layers(&w), w.ui.draw_tool.pending()), (start + 1, false), "the second goes");
+        undo(&mut w);
+        assert_eq!(layers(&w), start, "then the first");
+        undo(&mut w);
+        assert!(w.ui.draw_tool.open && w.ui.draw_tool.steps_left() == (false, true));
+        redo(&mut w);
+        redo(&mut w);
+        assert_eq!((layers(&w), w.ui.draw_tool.pending()), (start + 1, true), "both again");
+        // the button on the canvas
+        w.pen_tap(pos2(16.0 + 23.0, 98.0 + 21.0));
+        assert!(!w.ui.draw_tool.pending());
+        w.pen_tap(pos2(16.0 + 69.0, 98.0 + 21.0));
+        assert!(w.ui.draw_tool.pending());
+        w.pen_tap(done);
+        assert_eq!((layers(&w), w.ui.draw_tool.open), (start + 2, false));
+        // an array of it: spread twice
+        let arrayed = |w: &Window| w.session.arrays_current().and_then(|l| w.session.array_on(l, None)).map(|a| a.1);
+        begin(&mut w, Tool::Array);
+        w.pen_stroke(pos2(500.0, 500.0), pos2(420.0, 520.0), 8);
+        w.pen_stroke(pos2(500.0, 500.0), pos2(420.0, 520.0), 8);
+        undo(&mut w);
+        w.pen_tap(done);
+        let once = arrayed(&w).unwrap();
+        begin(&mut w, Tool::Array);
+        w.pen_stroke(pos2(500.0, 500.0), pos2(420.0, 520.0), 8);
+        undo(&mut w);
+        redo(&mut w);
+        undo(&mut w);
+        w.pen_tap(done);
+        assert_eq!(arrayed(&w), Some(once), "back to how it was opened");
+        // a transform, back and on
+        w.ui.toggle_transform(&session);
+        w.frame();
+        let boxed = |w: &Window| w.session.transform_steps();
+        session.transform_apply(procraft_core::TransformAction::FlipHorizontal);
+        session.transform_apply(procraft_core::TransformAction::FlipVertical);
+        assert_eq!(boxed(&w), (true, false));
+        undo(&mut w);
+        undo(&mut w);
+        assert_eq!(boxed(&w), (false, true));
+        redo(&mut w);
+        assert_eq!(boxed(&w), (true, true));
+        w.ui.transform.end(&session, false);
+        w.frame();
+        // text: what was typed, then its size
+        let ctx = w.ctx.clone();
+        assert!(w.ui.text.add(&ctx, &session, [0.0; 3]));
+        w.frame();
+        let settle = |w: &mut Window| (0..60).for_each(|_| w.frame());
+        let said = |w: &Window| w.session.layer_text(w.session.editing_text().unwrap()).unwrap().text;
+        settle(&mut w);
+        w.events.push(Event::Text("one".to_owned()));
+        settle(&mut w);
+        w.events.push(Event::Text(" two".to_owned()));
+        settle(&mut w);
+        assert_eq!(said(&w), "one two");
+        undo(&mut w);
+        assert_eq!(said(&w), "one");
+        undo(&mut w);
+        assert_eq!(said(&w), "Text", "as it was added");
+        redo(&mut w);
+        redo(&mut w);
+        assert_eq!(said(&w), "one two");
+        w.events.push(Event::Text("!".to_owned()));
+        settle(&mut w);
+        assert_eq!(said(&w), "one two!", "typed on from its end");
+    }
+
+    /// With the style sheet open, what is typed goes in the text, and a number tapped takes the keys until
+    /// it is done.
+    #[test]
+    fn text_is_typed_with_its_style_open_and_a_size_too() {
+        let Some(mut w) = Window::open(vec2(1400.0, 900.0), true) else { return };
+        let ctx = w.ctx.clone();
+        assert!(w.ui.text.add(&ctx, &w.session, [0.0; 3]));
+        let settle = |w: &mut Window| (0..3).for_each(|_| w.frame());
+        settle(&mut w);
+        w.events.push(Event::Text("one".to_owned()));
+        settle(&mut w);
+        let open = w.text_at(tr("Edit style")).expect("the bar");
+        w.click(open);
+        settle(&mut w);
+        w.events.push(Event::Text(" two".to_owned()));
+        settle(&mut w);
+        let info = |w: &Window| w.session.layer_text(w.session.editing_text().unwrap()).unwrap();
+        assert_eq!(info(&w).text, "one two");
+        // its curve, tapped and typed
+        let curve = w.text_at(tr("Curve")).expect("the design card");
+        let number = (0..40).map(|k| curve + vec2(200.0 + 10.0 * k as f32, 0.0));
+        let at = w.text_at("0%").expect("what it reads");
+        assert!(number.into_iter().any(|p| (p - at).length() < 12.0), "{curve:?} {at:?}");
+        w.click(at);
+        settle(&mut w);
+        w.events.push(Event::Text("25".to_owned()));
+        settle(&mut w);
+        assert_eq!(info(&w).text, "one two", "the number has the keys");
+        w.key_with(Key::Enter, Modifiers::NONE);
+        settle(&mut w);
+        assert!((info(&w).curve - 0.25).abs() < 1e-4, "{}", info(&w).curve);
+        w.events.push(Event::Text("!".to_owned()));
+        settle(&mut w);
+        assert_eq!(info(&w).text, "one two!", "and the text after");
     }
 
     /// Collapse to edge: the side bar's collapse button slides it into its side (0.2 seconds), giving

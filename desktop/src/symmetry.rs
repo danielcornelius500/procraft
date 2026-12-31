@@ -2,7 +2,7 @@
 //! The drawing guide's own symmetry: the same as Edit Drawing Guide sets, a tap away.
 
 use egui::{Align2, Color32, Id, Order, Rect, Sense, Stroke, pos2, vec2};
-use procraft_core::{CanvasSession, GuideType, SymmetryType, tr};
+use procraft_core::{CanvasSession, GuideType, RADIAL_PARTS, SymmetryType, tr};
 
 use crate::icons::{Icon, Part};
 use crate::look::{Look, Themed, Weight, argb, pc, text};
@@ -55,6 +55,24 @@ const INK: Themed = Themed(0xFFE2_E2E4, 0xFF2A_2A2C);
 const WIDTH: f32 = 300.0;
 const HEIGHT: f32 = 16.0 + 32.0 + 12.0 + 72.0 + 8.0 + 42.0 + 42.0 + 8.0;
 
+const PARTS: f32 = 59.0;
+
+/// How many parts radial symmetry makes, slid or typed: two by two where every other one is mirrored.
+fn parts_row(ui: &egui::Ui, session: &CanvasSession, row: Rect, turned: bool) {
+    let (least, most) = (RADIAL_PARTS.0 as f32, RADIAL_PARTS.1 as f32);
+    let now = session.guide_parts();
+    // (the few used most take most of the slider)
+    let along = ((now as f32 - least) / (most - least)).clamp(0.0, 1.0).sqrt();
+    let slid = crate::transform::menu_slider_typed(ui, row, tr("Sections"), along, &now.to_string());
+    let wants = slid.typed.or(slid.at.map(|k| least + k * k * (most - least)));
+    let Some(wants) = wants else { return };
+    let step = if turned { 1.0 } else { 2.0 };
+    let parts = ((wants / step).round() * step).clamp(least, most) as u32;
+    if parts != now {
+        session.set_guide_parts(parts);
+    }
+}
+
 #[derive(Default)]
 pub struct Symmetry {
     pub open: bool,
@@ -100,7 +118,10 @@ impl Symmetry {
         let screen = ctx.content_rect();
         let left =
             crate::panel::within(button.center().x - WIDTH / 2.0, screen.left() + 8.0, screen.right() - WIDTH - 8.0);
-        let card = Rect::from_min_size(pos2(left, button.bottom() + 10.0), vec2(WIDTH, HEIGHT));
+        // (how many parts, where it goes round)
+        let radial = session.guide().symmetry == SymmetryType::Radial;
+        let height = HEIGHT + if radial { PARTS } else { 0.0 };
+        let card = Rect::from_min_size(pos2(left, button.bottom() + 10.0), vec2(WIDTH, height));
         let mut places = false;
         egui::Area::new(Id::unique("symmetry")).fixed_pos(card.min).order(Order::Foreground).show(ctx, |ui| {
             ui.allocate_rect(card, Sense::click_and_drag());
@@ -143,8 +164,14 @@ impl Symmetry {
                     session.set_guide_symmetry(*kind, g.rotational);
                 }
             }
+            let first = top.bottom() + 12.0 + 72.0 + 8.0;
+            if radial {
+                let at = pos2(inner.left() - 14.0, first);
+                parts_row(ui, session, Rect::from_min_size(at, vec2(inner.width() + 27.0, PARTS)), g.rotational);
+            }
+            let first = first + if radial { PARTS } else { 0.0 };
             let row = |i: usize| {
-                let top = top.bottom() + 12.0 + 72.0 + 8.0 + 42.0 * i as f32;
+                let top = first + 42.0 * i as f32;
                 Rect::from_min_size(pos2(inner.left(), top), vec2(inner.width(), 42.0))
             };
             let words = |i: usize, said: &str, ink: Color32| {

@@ -342,6 +342,7 @@ pub struct Gallery {
     dates: crate::gallery_dates::DateCard,
     /// What is picked being named together: each one's folder, in the order they show.
     naming: Option<(Vec<String>, crate::rename_many::RenameMany)>,
+    renames: crate::rename_many::Renames,
     /// The folders of the artworks Share last looked at, and whether one of them is a model's.
     share_models: (Vec<String>, bool),
     share_button: Rect,
@@ -543,6 +544,7 @@ impl Gallery {
             sharing: None,
             dates: crate::gallery_dates::DateCard::default(),
             naming: None,
+            renames: crate::rename_many::Renames::default(),
             share_models: (Vec::new(), false),
             share_button: Rect::NOTHING,
             header_fit: None,
@@ -810,6 +812,12 @@ impl Gallery {
         }
         self.rename_fade(ctx, screen);
         self.naming(ctx);
+        if self.preview.is_none()
+            && self.renaming.is_none()
+            && let Some(again) = self.renames.offer(ctx)
+        {
+            self.undo_names(ctx, again);
+        }
         if self.sharing.is_some() {
             asked = self.formats(ctx, look, screen).or(asked);
         }
@@ -970,7 +978,7 @@ impl Gallery {
     }
 
     /// Keys over the gallery: Ctrl A picks everything shown, Escape ends selecting, and Ctrl with +,
-    /// - or the wheel shows the artworks bigger or smaller.
+    /// - or the wheel shows the artworks bigger or smaller; Ctrl Z takes names given together back.
     fn keys(&mut self, ui: &Ui, grid: Rect) {
         let free = !ui.ctx().egui_wants_keyboard_input()
             && !self.new_open
@@ -993,6 +1001,14 @@ impl Gallery {
                 if i.multi_touch().is_none() { zoomed } else { 1.0 },
             )
         });
+        let shifted = command | egui::Modifiers::SHIFT;
+        let (redo, undo) = ui.input_mut(|i| {
+            let redo = i.consume_key(shifted, egui::Key::Z) || i.consume_key(command, egui::Key::Y);
+            (redo, i.consume_key(command, egui::Key::Z))
+        });
+        if (redo || undo) && self.naming.is_none() {
+            self.undo_names(ui.ctx(), redo);
+        }
         if all && !self.entries.is_empty() {
             self.selecting = true;
             self.picked = self.entries.iter().map(|e| entry_dir(e).to_owned()).collect();
@@ -1080,14 +1096,23 @@ impl Gallery {
             crate::rename_many::Named::Names(names) => {
                 let dirs = std::mem::take(dirs);
                 self.naming = None;
-                for (dir, name) in dirs.into_iter().zip(names) {
-                    let stack =
-                        self.entries.iter().any(|e| matches!(e, GalleryEntry::Stack { dir: d, .. } if *d == dir));
-                    if stack { self.store.rename_stack(dir, name) } else { self.store.rename(dir, name) }
-                }
+                let now = ctx.input(|i| i.time);
+                self.renames.name(&self.store, dirs.into_iter().zip(names).collect(), now);
                 self.end_selecting();
             }
         }
+    }
+
+    /// The last names given together taken back, or given again: not while one of them is open in another
+    /// window.
+    fn undo_names(&mut self, ctx: &egui::Context, again: bool) {
+        let mut renames = std::mem::take(&mut self.renames);
+        let store = Arc::clone(&self.store);
+        let now = ctx.input(|i| i.time);
+        if renames.step(&store, again, now, |dirs| self.not_open_elsewhere(dirs, tr("Rename"))) > 0 {
+            self.refresh();
+        }
+        self.renames = renames;
     }
 
     fn end_selecting(&mut self) {
@@ -3552,6 +3577,59 @@ mod tests {
             GalleryEntry::Stack { name, .. } => format!("[{name}]"),
         };
         gallery.entries.iter().map(name).collect()
+    }
+
+    /// Artworks and a stack named together get their own names back, one moved since too; not one
+    /// named otherwise since. Ctrl Z and the button at the foot do it, and it can be done again.
+    #[test]
+    fn names_given_together_are_taken_back_and_given_again() {
+        let (mut shown, stack, root) = with_a_stack("undo-names");
+        let mut made = Vec::new();
+        for name in ["One", "Two", "Three"] {
+            let dir = shown.gallery.store.new_folder(None);
+            let json = format!(r#"{{"name":"{name}","document":{{"width":64,"height":32}}}}"#);
+            std::fs::write(std::path::Path::new(&dir).join("artwork.json"), json).unwrap();
+            made.push(dir);
+        }
+        let store = Arc::clone(&shown.gallery.store);
+        let all = |shown: &mut Shown| {
+            shown.gallery.refresh();
+            let mut names = names(&shown.gallery);
+            names.sort();
+            names
+        };
+        let first = all(&mut shown);
+        assert_eq!(first, ["One", "Three", "Two", "[Pair]"]);
+        let dirs = made.iter().cloned().chain([stack.clone()]);
+        let given = dirs.zip(["Sky 1", "Sky 2", "Sky 3", "Sky 4"].map(str::to_owned)).collect();
+        shown.gallery.renames.name(&store, given, shown.time);
+        assert_eq!(all(&mut shown), ["Sky 1", "Sky 2", "Sky 3", "[Sky 4]"]);
+        // the button at the foot, in the middle
+        shown.whole(Vec::new());
+        shown.whole(Vec::new());
+        let at = pos2(shown.size.x / 2.0 + 55.0, shown.size.y - 38.0);
+        shown.whole(vec![Event::PointerMoved(at), Shown::button(at, true)]);
+        shown.whole(vec![Shown::button(at, false)]);
+        assert_eq!(all(&mut shown), first, "its Undo");
+        // the keys: again, and back
+        let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        shown.whole(vec![key(egui::Key::Y, egui::Modifiers::COMMAND)]);
+        assert_eq!(all(&mut shown), ["Sky 1", "Sky 2", "Sky 3", "[Sky 4]"]);
+        // one moved into the stack, one named by itself since
+        store.put_onto(made[0].clone(), stack);
+        store.rename(made[1].clone(), "Mine".into());
+        shown.gallery.refresh();
+        shown.whole(vec![key(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        assert_eq!(all(&mut shown), ["Mine", "Three", "[Pair]"]);
+        let inside = store.list(None).into_iter().find_map(|e| match e {
+            GalleryEntry::Stack { artworks, .. } => Some(artworks.into_iter().map(|a| a.name).collect::<Vec<_>>()),
+            GalleryEntry::Artwork { .. } => None,
+        });
+        assert!(inside.is_some_and(|names| names.contains(&"One".to_owned())), "the one moved too");
+        // nothing more to take back
+        shown.whole(vec![key(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        assert_eq!(all(&mut shown), ["Mine", "Three", "[Pair]"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Typed into the search, letters from anywhere in a name find the artworks and stacks that have

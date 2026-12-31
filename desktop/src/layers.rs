@@ -12,7 +12,7 @@
 use procraft_core::tr;
 
 use crate::scroll::{RowDrag, ScrollArea};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
@@ -316,7 +316,7 @@ pub struct Layers {
     pub layer_filters: Vec<procraft_core::PluginLayerFilter>,
     pub filter_list: bool,
     /// An array to be set out on the canvas (see `EffectsList::on_canvas`).
-    pub set_out_array: Option<u32>,
+    pub set_out: Option<u32>,
     pub filter_settings: bool,
     pub run_action: Option<String>,
     /// Layer Opacity asked for the current layer (two fingers tapped on its row).
@@ -528,6 +528,7 @@ impl Layers {
         let editors: f32 = blend_shown.values().map(|k| k * BLEND_EDITOR_HEIGHT).sum();
         self.settle_slides(ctx, &shown);
         let effects = session.layer_effects();
+        let clip_bases = if effects.is_empty() { HashSet::new() } else { session.clip_bases() };
         let items = items(&shown, model.as_ref(), self.open_mesh, session.texture_set());
         let tray_for = self.tray_for.filter(|_| model.is_some());
         let item_height = |item: &Item| match item {
@@ -728,7 +729,7 @@ impl Layers {
                             }
                             // its own effects under it, while its mark has them open
                             if let Some(own) = effects.get(&l.id).filter(|_| self.effects.is_open(l.id)) {
-                                self.effects.show(ui, look, session, l.id, own);
+                                self.effects.show(ui, look, session, l.id, own, clip_bases.contains(&l.id));
                             }
                         }
                         if model.is_none() {
@@ -811,7 +812,7 @@ impl Layers {
             self.layer_options(ctx, look, session, l, rect, row_y, backdrops);
         }
         self.effects.over(ctx, look, session, colours, rect, backdrops);
-        self.set_out_array = self.effects.on_canvas.take().or(self.set_out_array.take());
+        self.set_out = self.effects.on_canvas.take().or(self.set_out.take());
         self.said = self.effects.said.take().or(self.said.take());
         self.title_menu(ctx, look, session, title, any_picked, backdrops);
         self.add_menu(ctx, look, session, plus, backdrops);
@@ -1668,7 +1669,9 @@ impl Layers {
         // its own effects, after the app's own
         let mut more = Vec::new();
         if session.takes_effects(l.id) {
-            more.push(procraft_core::message!("Effects"));
+            if session.layer_effects().contains_key(&l.id) {
+                more.push(procraft_core::message!("Effects"));
+            }
             if self.effects.can_paste() {
                 more.push(procraft_core::message!("Paste Effects"));
             }
@@ -1722,7 +1725,7 @@ impl Layers {
         if let Some(label) = asked {
             self.options_menu.close();
             if label == "Effects" {
-                self.effects.ask(l.id, session.layer_effects().contains_key(&l.id));
+                self.effects.list(l.id);
             } else {
                 self.effects.paste(session, l.id);
             }
@@ -1792,7 +1795,10 @@ impl Layers {
         text(ui.painter(), pos2(left, y), Align2::LEFT_CENTER, tr("Opacity"), 17.0, Weight::Regular, ink);
         let reading =
             if l.opacity >= 0.995 { "Max".to_owned() } else { format!("{}%", (l.opacity * 100.0).round() as i32) };
-        text(ui.painter(), pos2(right, y), Align2::RIGHT_CENTER, &reading, 17.0, Weight::Regular, ink);
+        let typed = crate::type_number::reading(ui, ("layer opacity", l.id), pos2(right, y), &reading, 17.0, ink).1;
+        if let Some(n) = typed {
+            session.set_layer_opacity(l.id, (n / 100.0).clamp(0.0, 1.0), true);
+        }
         // a thin blue slider with a white knob, set by dragging anywhere along it
         let slider = Rect::from_min_max(
             pos2(left, rect.top() + 22.0 + 23.0 + 2.0),
@@ -1945,6 +1951,9 @@ impl Layers {
         let thumb =
             Rect::from_center_size(pos2(x + 4.0 + THUMB.0 / 2.0, row.center().y + shift), vec2(THUMB.0, THUMB.1));
         self.thumbnail(ui, look, session, l, thumb, version, read);
+        if looks.effects && !l.text && ui.is_rect_visible(thumb) {
+            self.gradient_thumbnail(ui, session, l.id, thumb);
+        }
         if looks.held {
             ui.painter().rect_stroke(thumb, 4, egui::Stroke::new(2.0, HELD_OUTLINE), egui::StrokeKind::Inside);
         }
@@ -2203,6 +2212,47 @@ impl Layers {
                     egui::StrokeKind::Inside,
                 );
             }
+        }
+    }
+    /// The gradient layer `layer` has as an effect, over its thumbnail: what is painted there on it, or
+    /// cutting it.
+    fn gradient_thumbnail(&self, ui: &Ui, session: &CanvasSession, layer: u64, rect: Rect) {
+        const ACROSS: u32 = 16;
+        let Some((_, gradient, inside)) = session.gradient_on(layer, None) else { return };
+        let (w, h) = {
+            let info = session.info();
+            (info.width.max(1) as f32, info.height.max(1) as f32)
+        };
+        let fit = (rect.width() / w).min(rect.height() / h);
+        let shown = Rect::from_center_size(rect.center(), vec2(w, h) * fit);
+        let down = ((ACROSS as f32 * h / w).round() as u32).clamp(1, 64);
+        let mut colours = vec![[0u8; 4]; (ACROSS * down) as usize];
+        gradient.draw(procraft_engine::geom::Vec2::new(0.0, 0.0), ACROSS as f32 / w, ACROSS, &mut colours);
+        let paint = self.thumbnails.get(&layer).map(|(_, t)| t.id());
+        // (in the paint's shape: the picture of it, in the gradient's colours)
+        let mut mesh = match paint.filter(|_| inside) {
+            Some(texture) => egui::Mesh::with_texture(texture),
+            None => egui::Mesh::default(),
+        };
+        let (columns, rows) = ((ACROSS - 1) as f32, (down - 1).max(1) as f32);
+        for (i, [r, g, b, a]) in colours.into_iter().enumerate() {
+            let (x, y) = ((i as u32 % ACROSS) as f32 / columns, (i as u32 / ACROSS) as f32 / rows);
+            let uv = if mesh.texture_id == egui::TextureId::default() { egui::epaint::WHITE_UV } else { pos2(x, y) };
+            let pos = shown.min + shown.size() * vec2(x, y);
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: Color32::from_rgba_premultiplied(r, g, b, a) });
+        }
+        for y in 0..down.saturating_sub(1) {
+            for x in 0..ACROSS - 1 {
+                let k = y * ACROSS + x;
+                mesh.add_triangle(k, k + 1, k + ACROSS);
+                mesh.add_triangle(k + 1, k + ACROSS, k + ACROSS + 1);
+            }
+        }
+        let painter = ui.painter_at(rect);
+        painter.add(egui::Shape::mesh(mesh));
+        if let Some(texture) = paint.filter(|_| !inside) {
+            let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            painter.image(texture, shown, whole, Color32::WHITE);
         }
     }
 

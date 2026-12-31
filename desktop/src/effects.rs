@@ -1,19 +1,20 @@
 //! A layer's own effects in the layers panel: a short row for each under the layer's, the last its
 //! paint goes through on top, as layers lie. A tap on one opens its settings under it, its box shows
-//! or hides it, its grip drags it up or down; under them, a row that adds another and a menu for them
-//! all. They show while the layer's "fx" mark, on its thumbnail, has them open.
+//! or hides it, its grip drags it up or down; over a layer with others clipped to it, an icon has the
+//! effect go under them, leave them alone or lie over them too. Under them all, a menu for them all.
+//! They are added from the Adjustments menu, and show while the layer's "fx" mark, on its thumbnail,
+//! has them open.
 
 use std::collections::HashSet;
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use procraft_core::layer_effects::{EffectControl, EffectInfo, effect_kinds};
-use procraft_core::{CanvasSession, PluginLayerFilter, message, tr};
-use procraft_engine::document::LayerEffect;
+use procraft_core::layer_effects::{EffectControl, EffectInfo, clip_ways};
+use procraft_core::{CanvasSession, message, tr};
+use procraft_engine::document::{EffectClip, LayerEffect};
 
-use crate::colours::{Colours, to_hex};
+use crate::colours::Colours;
 use crate::compact_colours::{CompactColours, Picked};
-use crate::filter_list::{self, FilterList};
-use crate::icons;
+use crate::icons::{self, Icon, Part};
 use crate::layers::check_box;
 use crate::look::{Look, Themed, Weight, argb, pc, text, text_in};
 use crate::menu::{self, Entry, Menu};
@@ -32,11 +33,47 @@ const LINE: Themed = Themed(0xFF48_484A, 0xFFC6_C6C8);
 const EDGE: Themed = Themed(0x40FF_FFFF, 0x4000_0000);
 const DANGER: u32 = 0xFFFF_473D;
 
+/// How an effect goes with what is clipped to its layer: under it, beside it, over it. The clipped
+/// layer is the smaller square, the effect the larger.
+const CLIP_UNDER: Icon = Icon {
+    name: "clip over effect",
+    width: 24.0,
+    height: 24.0,
+    parts: &[
+        Part { d: "M4 4L15 4L15 15L4 15Z", stroke: 1.4, fill: false, even_odd: false },
+        Part { d: "M9 9L20 9L20 20L9 20Z", stroke: 0.0, fill: true, even_odd: false },
+    ],
+};
+const CLIP_ASIDE: Icon = Icon {
+    name: "clip skips effect",
+    width: 24.0,
+    height: 24.0,
+    parts: &[
+        Part {
+            d: "M12 4C16.4 4 20 7.6 20 12C20 16.4 16.4 20 12 20C7.6 20 4 16.4 4 12C4 7.6 7.6 4 12 4Z",
+            stroke: 1.6,
+            fill: false,
+            even_odd: false,
+        },
+        Part { d: "M6.5 6.5L17.5 17.5", stroke: 1.6, fill: false, even_odd: false },
+    ],
+};
+const CLIP_OVER: Icon = Icon {
+    name: "effect over clip",
+    width: 24.0,
+    height: 24.0,
+    parts: &[
+        Part { d: "M4 4L15 4L15 15L4 15Z", stroke: 0.0, fill: true, even_odd: false },
+        Part { d: "M17.5 9L20 9L20 20L9 20L9 17.5", stroke: 1.4, fill: false, even_odd: false },
+    ],
+};
+
 /// Where a picker beside the panel has its arrow: off it.
 const NO_ARROW: f32 = -10_000.0;
 const SLIDER: f32 = 59.0;
 const PLAIN: f32 = 42.0;
 const CURVE: f32 = 150.0;
+const CHOICE: f32 = 46.0;
 const CHANNELS: [u32; 4] = [0xFFC7_C7C7, 0xFFFF_5A52, 0xFF3C_C864, 0xFF4A_90FF];
 /// A press this near a curve's point takes it.
 const NEAR: f32 = 16.0;
@@ -78,7 +115,6 @@ pub struct EffectsList {
     open: HashSet<u64>,
     /// The effect whose settings show.
     chosen: Option<(u64, u32)>,
-    adding: Option<(u64, FilterList)>,
     picking: Option<Picking>,
     dragged: Option<Dragged>,
     channel: usize,
@@ -89,8 +125,12 @@ pub struct EffectsList {
     /// Where each effect's grip was last drawn, for the tests to take.
     #[cfg(test)]
     pub grips: std::collections::HashMap<u32, Rect>,
-    /// An array to be set out on the canvas: which effect of the current layer, or 0 for a new one.
+    /// An array or a gradient to be set out on the canvas: which effect of the current layer.
     pub on_canvas: Option<u32>,
+    /// An adjustment to be set in its own panel: its layer and which effect.
+    pub in_panel: Option<(u64, u32)>,
+    /// The effect chosen is to be brought into view.
+    reveal: bool,
     /// Something to tell of what was tapped.
     pub said: Option<&'static str>,
 }
@@ -102,7 +142,9 @@ fn control_height(c: &EffectControl) -> f32 {
         | EffectControl::Switch { .. }
         | EffectControl::Shuffle { .. }
         | EffectControl::OnCanvas
+        | EffectControl::InPanel
         | EffectControl::Tones { .. } => PLAIN,
+        EffectControl::Choice { .. } => CHOICE,
         EffectControl::Curves { .. } => 34.0 + CURVE + 12.0,
     }
 }
@@ -134,7 +176,7 @@ impl EffectsList {
     }
 
     pub fn modal(&self) -> bool {
-        self.adding.is_some() || self.picking.is_some() || self.menu.is_open()
+        self.picking.is_some() || self.menu.is_open()
     }
 
     pub fn can_paste(&self) -> bool {
@@ -151,22 +193,16 @@ impl EffectsList {
         }
     }
 
-    /// Effects asked for from layer `layer`'s options: what it has listed, or what there is to add.
-    pub fn ask(&mut self, layer: u64, has: bool) {
+    /// Lists layer `layer`'s effects.
+    pub fn list(&mut self, layer: u64) {
         self.open.insert(layer);
-        if !has {
-            self.add(layer);
-        }
     }
 
-    fn add(&mut self, layer: u64) {
-        let kinds = effect_kinds();
-        let listed = kinds.iter().map(|k| PluginLayerFilter {
-            id: k.id.to_owned(),
-            label: tr(k.label).to_owned(),
-            group: tr(k.group).to_owned(),
-        });
-        self.adding = Some((layer, FilterList::titled(tr("Add Effect"), listed.collect())));
+    /// Lists layer `layer`'s effects with the settings of `effect` open, brought into view.
+    pub fn show_settings(&mut self, layer: u64, effect: u32) {
+        self.open.insert(layer);
+        self.chosen = Some((layer, effect));
+        self.reveal = true;
     }
 
     pub fn paste(&mut self, session: &CanvasSession, layer: u64) {
@@ -182,8 +218,16 @@ impl EffectsList {
         (ROW + GAP) * (effects.len() + 1) as f32 + settings
     }
 
-    /// The effects of layer `layer`, laid out where `ui` has got to.
-    pub fn show(&mut self, ui: &mut Ui, look: &mut Look, session: &CanvasSession, layer: u64, effects: &[EffectInfo]) {
+    /// The effects of layer `layer`, laid out where `ui` has got to; whether others are clipped to it.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        look: &mut Look,
+        session: &CanvasSession,
+        layer: u64,
+        effects: &[EffectInfo],
+        clipped_to: bool,
+    ) {
         let mut middles = Vec::with_capacity(effects.len());
         let mut tops = Vec::with_capacity(effects.len() + 1);
         for e in effects {
@@ -198,16 +242,29 @@ impl EffectsList {
             tops.push(all.top());
             let mut inner = ui.new_child(UiBuilder::new().id_salt(("effect", layer, e.id)).max_rect(all));
             inner.set_clip_rect(all.intersect(ui.clip_rect()));
-            self.row(&mut inner, look, session, layer, e, row);
+            self.row(&mut inner, look, session, layer, e, row, clipped_to);
             if chosen {
+                if std::mem::take(&mut self.reveal) {
+                    ui.scroll_to_rect(all, None);
+                }
                 self.settings(&mut inner, session, layer, e, all.with_min_y(row.bottom()));
             }
         }
         self.reorder(ui, session, layer, effects, &middles, &tops);
-        self.last_row(ui, look, layer);
+        self.last_row(ui, layer);
     }
 
-    fn row(&mut self, ui: &mut Ui, look: &mut Look, session: &CanvasSession, layer: u64, e: &EffectInfo, row: Rect) {
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &mut self,
+        ui: &mut Ui,
+        look: &mut Look,
+        session: &CanvasSession,
+        layer: u64,
+        e: &EffectInfo,
+        row: Rect,
+        clipped_to: bool,
+    ) {
         let held = self.dragged.as_ref().is_some_and(|d| (d.layer, d.effect) == (layer, e.id));
         let ink = if e.on && !held { argb(PANEL_TITLE) } else { argb(FAINT) };
         let whole = ui.interact(row, ui.scope_id().with("row"), Sense::click());
@@ -241,6 +298,21 @@ impl EffectsList {
             session.set_layer_effect_on(layer, e.id, !e.on);
         }
         let mut right = check.left() - 4.0;
+        if clipped_to {
+            let place = Rect::from_center_size(pos2(right - 12.0, row.center().y), vec2(28.0, row.height()));
+            let (icon, _) = clip_look(e.clip);
+            look.icon(ui, icon, place.center(), 22.0, argb(CHECK));
+            let tapped = ui.interact(place, ui.scope_id().with("clip"), Sense::click());
+            if tapped.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if tapped.clicked() {
+                let next = next_way(e);
+                session.set_layer_effect_clip(layer, e.id, next);
+                self.said = Some(clip_look(next).1);
+            }
+            right = place.left() - 2.0;
+        }
         if e.opacity < 0.995 {
             let at = pos2(right, row.center().y);
             let shown = reading(e.opacity, 100.0, "%");
@@ -286,25 +358,17 @@ impl EffectsList {
         ui.ctx().request_repaint();
     }
 
-    /// Under the effects: Add Effect, and the menu for them all.
-    fn last_row(&mut self, ui: &mut Ui, look: &mut Look, layer: u64) {
+    /// Under the effects: the menu for them all.
+    fn last_row(&mut self, ui: &mut Ui, layer: u64) {
         let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
         ui.add_space(GAP);
         let row = all.with_min_x(all.left() + INDENT);
         ui.painter().rect_filled(row, 0, argb(FILL));
-        let more = Rect::from_center_size(pos2(row.right() - 30.0, row.center().y), vec2(44.0, row.height()));
         for dx in [-6.0, 0.0, 6.0] {
-            ui.painter().circle_filled(more.center() + vec2(dx, 0.0), 1.8, argb(CHECK));
+            ui.painter().circle_filled(row.center() + vec2(dx, 0.0), 1.8, argb(CHECK));
         }
-        let adds = row.with_max_x(more.left());
-        look.icon(ui, &icons::PLUS_MEDIUM, pos2(adds.left() + 17.0, adds.center().y), 28.0, argb(pc::ACCENT));
-        let at = pos2(adds.left() + 36.0, adds.center().y);
-        text(ui.painter(), at, Align2::LEFT_CENTER, tr("Add Effect"), 15.0, Weight::Regular, argb(pc::ACCENT));
-        if ui.interact(adds, ui.scope_id().with(("add effect", layer)), Sense::click()).clicked() {
-            self.add(layer);
-        }
-        if ui.interact(more, ui.scope_id().with(("effects menu", layer)), Sense::click()).clicked() {
-            self.menu_for = Some((layer, more));
+        if ui.interact(row, ui.scope_id().with(("effects menu", layer)), Sense::click()).clicked() {
+            self.menu_for = Some((layer, row));
             self.menu.open();
         }
     }
@@ -325,6 +389,16 @@ impl EffectsList {
                         if !session.layers().iter().any(|l| l.current && l.id == layer) {
                             session.select_layer(layer);
                         }
+                    }
+                }
+                EffectControl::InPanel => {
+                    if button(ui, at, tr("Edit in Its Panel"), argb(pc::ACCENT), "in panel") {
+                        self.in_panel = Some((layer, e.id));
+                    }
+                }
+                EffectControl::Choice { names, at: chosen } => {
+                    if let Some(k) = choice(ui, at, names, *chosen) {
+                        session.set_layer_effect_choice(layer, e.id, k);
                     }
                 }
                 &EffectControl::Slider { key, label, least, most, value, times, unit, .. } => {
@@ -390,8 +464,8 @@ impl EffectsList {
         }
         let at = next(PLAIN);
         ui.painter().line_segment([at.left_top(), at.right_top()], Stroke::new(1.0, argb(LINE)));
-        let third = at.width() / 3.0;
-        let part = |n: f32| Rect::from_min_size(pos2(at.left() + third * n, at.top()), vec2(third, at.height()));
+        let wide = at.width() / 4.0;
+        let part = |n: f32| Rect::from_min_size(pos2(at.left() + wide * n, at.top()), vec2(wide, at.height()));
         let ink = argb(PANEL_TITLE);
         if button(ui, part(0.0), tr("Reset"), ink, "reset") {
             session.reset_layer_effect(layer, e.id);
@@ -401,7 +475,15 @@ impl EffectsList {
         {
             self.chosen = Some((layer, copy));
         }
-        if button(ui, part(2.0), tr("Delete"), argb(DANGER), "delete") {
+        // made part of the paint for good; what comes before it then goes over it
+        if button(ui, part(2.0), tr("Apply"), ink, "apply") {
+            let reordered = session.applies_out_of_order(layer, e.id);
+            if session.apply_layer_effect(layer, e.id) {
+                self.chosen = None;
+                self.said = reordered.then(|| tr("Applied under the layer\u{2019}s other effects"));
+            }
+        }
+        if button(ui, part(3.0), tr("Delete"), argb(DANGER), "delete") {
             session.remove_layer_effect(layer, e.id);
             self.chosen = None;
         }
@@ -494,7 +576,7 @@ impl EffectsList {
         self.picking = Some(Picking { layer, effect, slot, colors: CompactColours::new(color, 0.0), at });
     }
 
-    /// What opens over the panel: the effects to add, a colour's picker, the menu for them all.
+    /// What opens over the panel: a colour's picker, the menu for them all.
     pub fn over(
         &mut self,
         ctx: &egui::Context,
@@ -504,32 +586,6 @@ impl EffectsList {
         panel: Rect,
         backdrops: &mut Vec<f32>,
     ) {
-        if let Some((layer, list)) = &mut self.adding {
-            let layer = *layer;
-            match list.show(ctx) {
-                filter_list::Picked::Open => {}
-                filter_list::Picked::Cancelled => self.adding = None,
-                filter_list::Picked::Filter(kind) => {
-                    self.adding = None;
-                    // (an array is set out on the canvas, about what the layer has)
-                    if kind == procraft_engine::array::EFFECT {
-                        self.open.insert(layer);
-                        if !session.layers().iter().any(|l| l.current && l.id == layer) {
-                            session.select_layer(layer);
-                        }
-                        self.on_canvas = Some(0);
-                        return;
-                    }
-                    match session.add_layer_effect(layer, &kind, to_hex(colours.rgb())) {
-                        Some(new) => {
-                            self.chosen = Some((layer, new));
-                            self.open.insert(layer);
-                        }
-                        None => self.said = Some(tr("This layer can\u{2019}t take another effect")),
-                    }
-                }
-            }
-        }
         self.picker(ctx, look, session, colours, panel::to_window(ctx).mul_rect(panel));
         self.menu(ctx, look, session, backdrops);
     }
@@ -591,7 +647,7 @@ impl EffectsList {
         if !self.copied.is_empty() {
             entries.push(Entry::Item(&icons::MENU_DUPLICATE, message!("Paste Effects"), ink));
         }
-        entries.push(Entry::Item(&icons::MENU_MERGE, message!("Flatten Effects"), ink));
+        entries.push(Entry::Item(&icons::MENU_MERGE, message!("Apply All"), ink));
         entries.push(menu::DIVIDER);
         entries.push(Entry::Item(&icons::MENU_TRASH, message!("Delete All"), menu::DANGER));
         let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
@@ -609,10 +665,49 @@ impl EffectsList {
         match *label {
             "Copy Effects" => self.copied = session.copy_layer_effects(layer),
             "Paste Effects" => self.paste(session, layer),
-            "Flatten Effects" => _ = session.flatten_layer_effects(layer),
+            "Apply All" => _ = session.flatten_layer_effects(layer),
             _ => _ = session.clear_layer_effects(layer),
         }
     }
+}
+
+/// How an effect going `clip` with the layers clipped to its layer is marked, and what is said of it.
+fn clip_look(clip: EffectClip) -> (&'static Icon, &'static str) {
+    match clip {
+        EffectClip::Aside => (&CLIP_ASIDE, tr("Clipped layers skip this effect")),
+        EffectClip::Over => (&CLIP_OVER, tr("This effect lies over the clipped layers")),
+        EffectClip::Under | EffectClip::Usual => (&CLIP_UNDER, tr("Clipped layers cover this effect")),
+    }
+}
+
+/// The way after the one effect `e` goes now, of those it can.
+fn next_way(e: &EffectInfo) -> EffectClip {
+    let inside = e.controls.iter().any(|c| matches!(c, EffectControl::Switch { key: "inside", on: true, .. }));
+    let ways = clip_ways(&e.kind, inside);
+    let now = ways.iter().position(|w| *w == e.clip).unwrap_or(0);
+    ways.get((now + 1) % ways.len().max(1)).copied().unwrap_or(EffectClip::Under)
+}
+
+/// A few kinds side by side, the one at `chosen` lit; the one tapped.
+fn choice(ui: &Ui, at: Rect, names: &[&'static str], chosen: usize) -> Option<usize> {
+    let track = Rect::from_center_size(at.center(), vec2(at.width() - 20.0, 30.0));
+    ui.painter().rect_filled(track, 9, argb(FILL));
+    let wide = track.width() / names.len().max(1) as f32;
+    let mut tapped = None;
+    for (n, name) in names.iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(track.left() + wide * n as f32, track.top()), vec2(wide, track.height()));
+        let on = n == chosen;
+        if on {
+            ui.painter().rect_filled(cell.shrink(2.0), 7, argb(pc::ACCENT));
+        }
+        let ink = if on { Color32::WHITE } else { argb(PANEL_TITLE) };
+        let words = tr(name);
+        text_in(ui.painter(), cell.center(), Align2::CENTER_CENTER, words, 13.0, Weight::Regular, ink, wide - 8.0);
+        if ui.interact(cell, ui.scope_id().with(("choice", n)), Sense::click()).clicked() && !on {
+            tapped = Some(n);
+        }
+    }
+    tapped
 }
 
 fn named(ui: &Ui, at: Rect, label: &str) {

@@ -826,6 +826,10 @@ pub struct Studio {
     /// The source images, by kind; the Disclosure cards open.
     sources: HashMap<String, TextureHandle>,
     open_cards: HashSet<&'static str>,
+    /// The brush before each change since the studio opened; looked at again in this many frames.
+    steps: crate::steps::Steps<Box<procraft_engine::brush::Brush>>,
+    look_again: u8,
+    step_asked: Option<bool>,
     /// The Stylus page's pressure curve and its editor.
     curve_points: Vec<[f32; 2]>,
     curve: crate::curve::CurveEditor,
@@ -882,6 +886,10 @@ impl Studio {
         self.source_editor = None;
         self.open_cards.clear();
         self.started = Some(Instant::now());
+        self.steps = crate::steps::Steps::default();
+        if let Some(brush) = session.studio_state() {
+            self.steps.landed(brush);
+        }
         self.read(ctx, session);
     }
 
@@ -907,6 +915,39 @@ impl Studio {
             self.curve_points = crate::curve::straight();
         }
         self.preview_due = Some(Instant::now());
+    }
+
+    /// The last change to the brush taken back (`undo`), or made again.
+    fn step(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, undo: bool) {
+        let Some(now) = session.studio_state() else { return };
+        let Some(to) = self.steps.step(undo, &now) else { return };
+        session.set_studio_state(&to);
+        self.name = session.current_brush().name;
+        self.dual = session.studio_is_dual();
+        self.parts_stale = self.dual;
+        (self.keypad, self.blend_list, self.renaming) = (None, None, None);
+        self.read(ctx, session);
+        self.changed(session);
+    }
+
+    /// A change is a step once it is let go. (The brush, its pictures with it, is only looked at where
+    /// something may have changed it.)
+    fn watch(&mut self, ctx: &egui::Context, session: &CanvasSession) {
+        let touched = ctx.input(|i| {
+            let key = |e: &egui::Event| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_));
+            i.pointer.any_released() || i.pointer.any_down() || i.events.iter().any(key)
+        });
+        if touched {
+            self.look_again = 2;
+        }
+        if self.look_again == 0 || !crate::steps::settled(ctx) {
+            return;
+        }
+        self.look_again -= 1;
+        ctx.request_repaint();
+        if let Some(now) = session.studio_state() {
+            self.steps.watch(&now, true);
+        }
     }
 
     fn read_sources(&mut self, ctx: &egui::Context, session: &CanvasSession) {
@@ -1267,6 +1308,12 @@ impl Studio {
             asked = Some(Asked::Closed);
         }
         self.blend_list_view(ctx, look, session);
+        if self.source_editor.is_none()
+            && let Some(undo) = self.step_asked.take().or_else(|| crate::steps::keys(ctx))
+        {
+            self.step(ctx, session, undo);
+        }
+        self.watch(ctx, session);
         let mut curve = std::mem::take(&mut self.curve_points);
         if self.curve.menu(ctx, &mut curve) {
             session.set_studio_curve(curve.iter().flatten().copied().collect());
@@ -1821,6 +1868,8 @@ impl Studio {
             self.pad_menu = !self.pad_menu;
             self.pad_menu_frame = ui.ctx().cumulative_frame_nr();
         }
+        let at = pos2(button.right() + 12.0, button.top());
+        self.step_asked = crate::steps::buttons(ui, look, at, self.steps.left()).or(self.step_asked);
         // Cancel and Done at the top right
         let done = Rect::from_min_size(pos2(area.right() - 20.0 - 44.0, area.top() + 20.0), vec2(44.0, 44.0));
         let cancel = Rect::from_min_size(pos2(done.left() - 13.0 - 73.0, done.top()), vec2(73.0, 43.0));
@@ -1960,7 +2009,10 @@ impl Studio {
                 ink,
             );
             let shown = format!("{}%", (size * 100.0).round() as i32);
-            text(ui.painter(), pos2(right - 10.0, y + 10.0), Align2::RIGHT_CENTER, &shown, 16.0, Weight::Regular, ink);
+            let at = pos2(right - 10.0, y + 10.0);
+            if let Some(n) = crate::type_number::reading(ui, "preview size", at, &shown, 16.0, ink).1 {
+                self.set(session, "preview_size", (n / 100.0).clamp(0.0, 1.0));
+            }
             y += 20.0;
             let bar = Rect::from_min_max(pos2(left + 10.0, y), pos2(right - 10.0, y + 28.0));
             let (cy, x) = (bar.center().y, bar.left() + bar.width() * size.clamp(0.0, 1.0));
@@ -2421,9 +2473,14 @@ fn tilt_angle(ui: &Ui, rect: Rect, value: f32, look: &TiltLook, active: bool) ->
     painter.circle_filled(corner + dir * r, 5.5, Color32::WHITE);
     painter.circle_filled(corner + dir * r, 3.5, if active { argb(pc::ACCENT) } else { argb(look.off) });
     let degrees = (value.clamp(0.0, 1.0) * 90.0).round() as i32;
-    let at = pos2(rect.right() - 9.0, rect.top() + 7.0);
-    text(painter, at, Align2::RIGHT_TOP, &format!("{degrees}\u{b0}"), 17.0, Weight::Regular, argb(look.label));
     let response = ui.interact(rect, ui.scope_id().with(("tilt angle", look.rounded)), Sense::click_and_drag());
+    let at = pos2(rect.right() - 9.0, rect.top() + 18.0);
+    let said = format!("{degrees}\u{b0}");
+    let id = ("tilt degrees", look.rounded);
+    let (on_it, typed) = crate::type_number::reading_over(ui, id, at, &said, 17.0, argb(look.label));
+    if on_it || typed.is_some() {
+        return typed.map(|n| (n / 90.0).clamp(0.0, 1.0));
+    }
     let p = response.interact_pointer_pos().filter(|_| response.is_pointer_button_down_on() || response.clicked())?;
     // the angle of the press from the bottom-left corner, a quarter turn at most
     let angle = (corner.y - p.y).atan2(p.x - corner.x) / std::f32::consts::FRAC_PI_2;
@@ -2466,9 +2523,13 @@ fn roundness_graph(ui: &Ui, rect: Rect, roundness: f32, angle: f32) -> Option<Tu
     painter.circle_filled(c + long * r, 5.6, Color32::WHITE);
     painter.circle_filled(c + long * r, 3.7, argb(ROUND_GREEN));
     let degrees = ((angle.clamp(0.0, 1.0) * 360.0).round() as i32) % 360;
-    let at = pos2(rect.right() - 14.0, rect.top() + 12.0);
-    text(&painter, at, Align2::RIGHT_TOP, &format!("{degrees}\u{b0}"), 17.0, Weight::Regular, argb(TILT_LABEL));
     let response = ui.interact(rect, ui.scope_id().with("roundness"), Sense::drag());
+    let at = pos2(rect.right() - 14.0, rect.top() + 23.0);
+    let said = format!("{degrees}\u{b0}");
+    let (on_it, typed) = crate::type_number::reading_over(ui, "shape degrees", at, &said, 17.0, argb(TILT_LABEL));
+    if on_it || typed.is_some() {
+        return typed.map(|n| Turned::Angle(n.rem_euclid(360.0) / 360.0));
+    }
     let p = response.interact_pointer_pos().filter(|_| response.dragged())?;
     let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
     // the green handle turns it; anything else squashes it
@@ -2734,7 +2795,28 @@ impl Keypad {
                 }
             }
         });
-        if let Some(label) = typed_key {
+        // the keyboard types on it too
+        let mut keys: Vec<&str> = typed_key.into_iter().collect();
+        let mut done = false;
+        ctx.input_mut(|i| {
+            i.events.retain(|e| {
+                match e {
+                    egui::Event::Text(t) => {
+                        const TYPED: [&str; 11] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "-"];
+                        let (_, signed) = typed(self.how, self.most);
+                        for c in t.chars() {
+                            let key = TYPED.into_iter().find(|k| k.starts_with(c));
+                            keys.extend(key.filter(|k| *k != "-" || signed));
+                        }
+                    }
+                    egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. } => keys.push("<"),
+                    egui::Event::Key { key: egui::Key::Enter | egui::Key::Escape, pressed: true, .. } => done = true,
+                    _ => return true,
+                }
+                false
+            });
+        });
+        for label in keys {
             let next = match label {
                 "<" => {
                     let mut t = self.text.clone();
@@ -2761,7 +2843,7 @@ impl Keypad {
         // a press outside it (and its node menu) closes it
         let outside =
             ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)));
-        !(outside && !self.editor.menu_open() && ctx.cumulative_frame_nr() != self.frame)
+        !done && !(outside && !self.editor.menu_open() && ctx.cumulative_frame_nr() != self.frame)
     }
 }
 
@@ -3110,6 +3192,47 @@ mod tests {
         assert!(open.studio.uncombine_alert.is_open());
         assert!(open.studio.part_cards.is_none() && open.studio.part_callout.is_none());
         assert!(open.session.studio_is_dual(), "nothing parted before the answer");
+    }
+
+    #[test]
+    fn the_brush_steps_back_and_on_through_what_was_changed() {
+        let session = CanvasSession::new(64, 64);
+        let mut open = Open {
+            ctx: egui::Context::default(),
+            look: Look::default(),
+            prefs: crate::prefs::Prefs::default(),
+            studio: Studio::default(),
+            session,
+            time: 0.0,
+        };
+        let ctx = open.ctx.clone();
+        open.studio.begin(&ctx, &open.session, None);
+        open.frame(Vec::new());
+        let read = |open: &Open| open.session.studio_settings(vec!["spacing".to_owned()])[0];
+        let set = |open: &mut Open, v: f32| {
+            let session = Arc::clone(&open.session);
+            open.studio.set(&session, "spacing", v);
+            open.studio.look_again = 2;
+            (0..3).for_each(|_| _ = open.frame(Vec::new()));
+        };
+        let first = read(&open);
+        set(&mut open, 0.4);
+        let second = read(&open);
+        set(&mut open, 0.8);
+        let third = read(&open);
+        assert!(first != second && second != third);
+        let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let command = egui::Modifiers::COMMAND;
+        for (press, wants) in [
+            (key(egui::Key::Z, command), second),
+            (key(egui::Key::Z, command), first),
+            (key(egui::Key::Y, command), second),
+            (key(egui::Key::Z, command | egui::Modifiers::SHIFT), third),
+        ] {
+            open.frame(vec![press]);
+            (0..3).for_each(|_| _ = open.frame(Vec::new()));
+            assert!((read(&open) - wants).abs() < 1e-6 && (open.studio.value("spacing") - wants).abs() < 1e-6);
+        }
     }
 
     #[test]

@@ -276,15 +276,8 @@ impl Crop {
                 Weight::Regular,
                 ink,
             );
-            text(
-                ui.painter(),
-                pos2(turn.right() - 10.0, top),
-                Align2::RIGHT_TOP,
-                &format!("{degrees:.1}\u{b0}"),
-                17.0,
-                Weight::Regular,
-                ink,
-            );
+            let (at, said) = (pos2(turn.right() - 10.0, top + 11.0), format!("{degrees:.1}\u{b0}"));
+            let typed = crate::type_number::reading(ui, "crop turn", at, &said, 17.0, ink).1;
             let bar = Rect::from_min_size(
                 pos2(turn.left() + 10.0, turn.bottom() - 8.0 - 22.0),
                 vec2(turn.width() - 20.0, 22.0),
@@ -304,7 +297,9 @@ impl Crop {
                 .clamp(bar.left() + knob.x / 2.0, bar.right() - knob.x / 2.0);
             ui.painter().rect_filled(Rect::from_center_size(pos2(x, y), knob), 7.5, Color32::WHITE);
             let response = ui.interact(bar, ui.scope_id().with("crop turn"), Sense::click_and_drag());
-            if let Some(p) = response.interact_pointer_pos()
+            if let Some(d) = typed {
+                session.crop_set_angle(d.clamp(-180.0, 180.0).to_radians());
+            } else if let Some(p) = response.interact_pointer_pos()
                 && response.is_pointer_button_down_on()
             {
                 let d = ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0) * 360.0 - 180.0;

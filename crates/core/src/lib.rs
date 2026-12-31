@@ -403,7 +403,7 @@ pub use gestures::{
     modify_lit, stroke_turned_notice, tool_after_pick,
 };
 pub use gradients::{GradientInfo, GradientStop, Gradients};
-pub use guide::{GuideInfo, GuideType, GuideUnit, SymmetryType};
+pub use guide::{GuideInfo, GuideType, GuideUnit, RADIAL_PARTS, SymmetryType};
 pub use history::{COLOUR_HOLD_MS, ColourHistory};
 pub use hues::{HueControl, RING_HUES, SLIDER_HUES, hue_at, hue_position, hue_stops};
 pub use i18n::{
@@ -1359,6 +1359,11 @@ pub(crate) struct State {
     cloning: bool,
     /// Leaving an adjustment makes the steps made in it (Pencil and clone strokes) one.
     simplified_undos: bool,
+    /// Adjustments are kept as effects of their layer (the desktop's); the one open so; and the last
+    /// that ended.
+    adjust_as_effects: bool,
+    effect_edit: Option<adjusting::EffectEdit>,
+    effect_kept: Option<(procraft_engine::document::LayerId, u32)>,
     /// The clone brush's sliders (it is the soft airbrush).
     clone_sliders: Sliders,
     clone_source: Option<Vec2>,
@@ -4064,6 +4069,9 @@ impl CanvasSession {
             pencil: false,
             cloning: false,
             simplified_undos: true,
+            adjust_as_effects: false,
+            effect_edit: None,
+            effect_kept: None,
             clone_sliders: DEFAULT_SLIDERS,
             clone_source: None,
             clone_offset: None,
@@ -5714,8 +5722,8 @@ impl CanvasSession {
         }
         self.await_pour();
         self.shared.lock().end_reveal();
-        // transforming, nothing is redone until it ends
-        if self.shared.lock().transform.is_some() {
+        // transforming, only the transform's own change taken back, until it ends
+        if self.transform_redo().is_some() || self.shared.lock().transform.is_some() {
             return None;
         }
         if let Some(name) = self.text_box_redo() {

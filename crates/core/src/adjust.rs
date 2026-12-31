@@ -3,8 +3,9 @@
 
 use procraft_engine::document::LayerId;
 use procraft_engine::geom::Vec2;
-use procraft_engine::selection::feather_radius;
 use procraft_engine::tone;
+use procraft_gpu::adjusted::{self, DIRECTIONAL_GAIN, MOTION_LENGTH as MOTION_LENGTH_PX, PERSPECTIVE_REACH};
+pub(crate) use procraft_gpu::adjusted::{bloom, gaussian_blur_sigma, halftone_pitch};
 use procraft_gpu::{Filter, LiquifyStamp};
 
 use procraft_engine::stroke::StrokeBuilder;
@@ -55,22 +56,10 @@ pub enum PerspectiveKind {
     Directional,
 }
 
-/// At its whole amount a perspective blur draws each pixel out this much of the way to its puck;
-/// directional, this many times that straight along its arrow (it reads a little stronger).
-const PERSPECTIVE_REACH: f32 = 0.25;
-const DIRECTIONAL_GAIN: f32 = 1.25;
-
 /// Perspective blur of `kind` from `centre` (canvas pixels), `amount` (0..1) of it; directional,
 /// towards `arrow` (a canvas angle, radians).
 pub(crate) fn perspective(centre: [f32; 2], kind: PerspectiveKind, amount: f32, arrow: f32) -> Filter {
-    match kind {
-        PerspectiveKind::Positional => Filter::Zoom { centre, amount: amount * PERSPECTIVE_REACH, toward: [0.0; 2] },
-        PerspectiveKind::Directional => Filter::Zoom {
-            centre,
-            amount: amount * PERSPECTIVE_REACH * DIRECTIONAL_GAIN,
-            toward: if arrow.is_finite() { [arrow.cos(), arrow.sin()] } else { [0.0, -1.0] },
-        },
-    }
+    adjusted::perspective(centre, amount, (kind == PerspectiveKind::Directional).then_some(arrow))
 }
 
 /// The divisor of the canvas's size `filter` is drawn at while a touch drags it: a motion blur at
@@ -88,70 +77,6 @@ pub(crate) fn dragged_divisor(filter: &Filter) -> u32 {
         _ => return 1,
     };
     if wanted.is_finite() { wanted.round().clamp(1.0, 8.0) as u32 } else { 1 }
-}
-
-/// Noise from its sliders (0..1): the amount reads three times as strong (mixed in, all of it by a
-/// third, then stronger); the scale makes it coarser, the octaves add finer layers (one to five),
-/// the turbulence swirls it (up to a third of its lumps either way).
-fn noise(amount: f32, kind: NoiseKind, scale: f32, octaves: f32, turbulence: f32, multi: bool, added: bool) -> Filter {
-    Filter::Noise {
-        amount: amount * 3.0,
-        frequency: 0.0000517 + 0.4564 * (scale - 1.0).powi(4),
-        octaves: (octaves * 4.0) as u32 + 1,
-        turbulence: turbulence * 0.32,
-        kind: kind as u32,
-        multi,
-        added,
-    }
-}
-
-/// Bloom from its sliders (0..1): the size through the blur's own curve, the burn from a little
-/// weaker to much stronger.
-fn bloom(amount: f32, transition: f32, size: f32, burn: f32) -> Filter {
-    Filter::Bloom {
-        sigma: feather_radius(size.powf(1.8)),
-        amount,
-        threshold: BLOOM_THRESHOLD,
-        transition,
-        burn: -0.3 + 1.3 * burn,
-    }
-}
-
-/// Chromatic aberration from its sliders (0..1): perspective pulls from `centre` by the amount,
-/// `a` smearing the fringes and `b` keeping them off the middle; displace moves them by `offset`
-/// (canvas pixels), `a` smearing them and `b` making them transparent.
-fn chromatic(centre: [f32; 2], kind: ChromaticKind, amount: f32, offset: [f32; 2], a: f32, b: f32) -> Filter {
-    let displace = kind == ChromaticKind::Displace;
-    Filter::Chromatic {
-        centre,
-        amount: amount * 0.05,
-        displace,
-        offset,
-        blur: a,
-        falloff: if displace { 0.0 } else { b },
-        transparency: if displace { b } else { 0.0 },
-    }
-}
-
-/// The Gaussian blur's sigma (canvas pixels) at `amount` (0..1), on the layer. It runs on the
-/// layer made smaller by 32 × the amount (rounded up), as many taps as one more than 63 × the
-/// amount's root, a third of them its sigma there at the share of that smaller size the amount
-/// reaches: so on the canvas a third of the taps times 32 × the amount, and a step narrower where
-/// that is a whole number (the smaller layer then as small as it reaches).
-pub(crate) fn gaussian_blur_sigma(amount: f32) -> f32 {
-    if amount.is_nan() || amount <= 0.0 {
-        return 0.0;
-    }
-    let a = amount.min(1.0);
-    let taps = (a.sqrt() * 63.0).floor() + 1.0;
-    let steps = a * 32.0;
-    let whole = steps >= 1.0 && steps.fract() == 0.0;
-    taps / 3.0 * if whole { steps - 1.0 } else { steps }
-}
-
-/// A halftone's cells (canvas pixels) for the amount.
-fn halftone_pitch(amount: f32) -> f32 {
-    amount * 96.0 + 2.0
 }
 
 /// A slider's value kept to 0..1 (0 if not a number).
@@ -201,13 +126,11 @@ const NOISE_TURBULENCE: f32 = 0.7;
 /// Bloom's size and burn sliders as they start.
 const BLOOM_SIZE: f32 = 0.3;
 const BLOOM_BURN: f32 = 0.35;
-const BLOOM_THRESHOLD: f32 = 0.5;
 /// The (set, brush) cloning paints with: the soft airbrush.
 const CLONE_BRUSH: (usize, usize) = (3, 0);
 /// How far (points) a motion blur's drag goes for its whole amount, and the blur that is (canvas
 /// pixels).
 pub(crate) const MOTION_DRAG_PT: f32 = 500.0;
-const MOTION_LENGTH_PX: f32 = 256.0;
 /// Nothing sharpened: the layer as it was, shown while Preview is held.
 const AS_IT_WAS: Filter = Filter::Sharpen { amount: 0.0 };
 
@@ -325,6 +248,9 @@ impl State {
 
     /// Ends an open adjustment: `commit` keeps it as one undo step, otherwise the layer goes back.
     pub(crate) fn end_adjustment(&mut self, commit: bool) {
+        if self.end_effect_edit(commit) {
+            return;
+        }
         // what is kept is drawn whole (put back, it needn't be)
         if commit {
             self.adjust_drag_ended();
@@ -387,6 +313,9 @@ impl State {
     }
 
     fn adjust(&mut self, filter: Filter) {
+        if self.show_effect_edit(&filter) {
+            return;
+        }
         if self.adjusting
             && let Some(canvas) = self.canvas.as_mut()
         {
@@ -495,11 +424,9 @@ impl CanvasSession {
             SwipeAdjustment::GaussianBlur => Filter::Blur { sigma: gaussian_blur_sigma(a) },
             SwipeAdjustment::Sharpen => Filter::Sharpen { amount: a },
             // the amount reads three times as strong
-            SwipeAdjustment::Noise => noise(a, NoiseKind::Clouds, 0.0, 0.0, NOISE_TURBULENCE, false, true),
+            SwipeAdjustment::Noise => adjusted::noise(a, 0, [0.0, 0.0, NOISE_TURBULENCE], false, true),
             SwipeAdjustment::PerspectiveBlur => perspective(centre, PerspectiveKind::Positional, a, 0.0),
-            SwipeAdjustment::ChromaticAberration => {
-                chromatic(centre, ChromaticKind::Perspective, a, [0.0; 2], 0.0, 0.0)
-            }
+            SwipeAdjustment::ChromaticAberration => adjusted::chromatic(centre, false, a, [0.0; 2], 0.0, 0.0),
             SwipeAdjustment::Halftone => Filter::Halftone { pitch: halftone_pitch(a), kind: 0 },
             SwipeAdjustment::Bloom => bloom(a, 1.0, BLOOM_SIZE, BLOOM_BURN),
         };
@@ -561,7 +488,8 @@ impl CanvasSession {
     ) {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        st.adjust(noise(unit(amount), kind, unit(scale), unit(octaves), unit(turbulence), multi, added));
+        let sliders = [unit(scale), unit(octaves), unit(turbulence)];
+        st.adjust(adjusted::noise(unit(amount), kind as u32, sliders, multi, added));
         self.shared.frame(st);
     }
 
@@ -595,7 +523,8 @@ impl CanvasSession {
             .map(|inv| inv.apply(Vec2::new(dx, dy)) - inv.apply(Vec2::new(0.0, 0.0)))
             .filter(|o| o.is_finite())
             .map_or([0.0; 2], |o| [o.x, o.y]);
-        st.adjust(chromatic(centre, kind, unit(amount), offset, unit(a), unit(b)));
+        let displace = kind == ChromaticKind::Displace;
+        st.adjust(adjusted::chromatic(centre, displace, unit(amount), offset, unit(a), unit(b)));
         self.shared.frame(st);
     }
 
@@ -817,6 +746,7 @@ impl CanvasSession {
 
     /// From now on the adjustment shows only where it is painted on with the paint brush.
     pub fn adjust_pencil(&self) {
+        self.paint_effect_edit();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         if !st.adjusting || st.pencil {
@@ -869,6 +799,10 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         if !st.adjusting {
+            return;
+        }
+        if st.preview_effect_edit(original) {
+            self.shared.frame(st);
             return;
         }
         // back from it, a plugin's filter draws as it does on any change
@@ -936,6 +870,7 @@ impl CanvasSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use procraft_engine::selection::feather_radius;
 
     /// The Gaussian blur on the layer worked out as it runs, step by step: the layer made smaller
     /// by 32 × the amount rounded up (once that is past one), the taps one more than 63 × the
