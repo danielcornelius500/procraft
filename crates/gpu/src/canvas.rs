@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 
 use procraft_engine::animation::{self, FrameLook};
 use procraft_engine::brush::{BRUSH_BEHIND, Brush, GRAIN_LINEAR_HEIGHT, GrainMode, Rendering, Source, run_out};
-use procraft_engine::document::{BlendMode, Document, Layer, LayerId, LayerKind};
+use procraft_engine::document::{BlendMode, Document, EffectClip, Layer, LayerId, LayerKind};
 use procraft_engine::geom::{Affine, IRect, apart};
 use procraft_engine::stroke::{MOST_ROUNDNESS, PickUp, Stamp};
 use procraft_engine::textures::{self, GrayImage, TEXTURE_SIZE};
@@ -19,6 +19,7 @@ use procraft_engine::textures::{self, GrayImage, TEXTURE_SIZE};
 use crate::stale::ClearedTogether;
 use crate::{Gpu, GpuError};
 
+pub mod adjust_effects;
 mod board;
 mod carry_check;
 mod copies;
@@ -4144,6 +4145,8 @@ enum Op {
     /// it once this is queued (`before` is the document with them).
     BakeEffects {
         layer: LayerId,
+        /// Only the one of this id.
+        only: Option<u32>,
         before: Box<Document>,
     },
     /// Group `group` of `before` is drawn into `into`, a new layer.
@@ -9854,9 +9857,9 @@ impl Canvas {
     /// Layer `layer` made what it shows through its mask and its effects, as one undo step; the
     /// caller takes the mask and the effects off it once this is queued (`before` is the document
     /// with them).
-    pub fn bake_layer_effects(&mut self, layer: LayerId, before: Document) {
+    pub fn bake_layer_effects(&mut self, layer: LayerId, only: Option<u32>, before: Document) {
         self.end_stroke();
-        self.ops.push(Op::BakeEffects { layer, before: Box::new(before) });
+        self.ops.push(Op::BakeEffects { layer, only, before: Box::new(before) });
         self.invalidate();
     }
 
@@ -10201,7 +10204,7 @@ impl Canvas {
                     read.extend([*layer, *mask]);
                     written.push(*layer);
                 }
-                Op::BakeEffects { layer, before } => {
+                Op::BakeEffects { layer, before, .. } => {
                     read.extend(before.mask_of(*layer));
                     read.push(*layer);
                     written.push(*layer);
@@ -13107,9 +13110,11 @@ impl Canvas {
                     self.dirty = self.full();
                     history_changed = true;
                 }
-                Op::BakeEffects { layer, before } => {
-                    let pixels =
-                        self.bake_effects(gpu, &mut encoder, &mut uniforms, &before, layer).into_iter().collect();
+                Op::BakeEffects { layer, only, before } => {
+                    let pixels = self
+                        .bake_effects(gpu, &mut encoder, &mut uniforms, &before, (layer, only))
+                        .into_iter()
+                        .collect();
                     self.push_step(Step {
                         made: 0,
                         name: None,
@@ -14864,24 +14869,12 @@ impl Canvas {
         }
     }
 
-    /// Draws the layer being edited from its copy through `filter`, kept to the selection; a
-    /// motion or perspective blur at 1/`divisor` of the canvas's size (see
-    /// [`Canvas::set_filter_at`]).
-    fn filter(
-        &mut self,
-        gpu: &Gpu,
-        encoder: &mut wgpu::CommandEncoder,
-        uniforms: &mut UniformData,
-        filter: Filter,
-        divisor: u32,
-    ) {
-        let Some(t) = &self.transforming else { return };
-        let Some(layer) = self.layers.get(&t.layer) else { return };
-        let (w, h) = (self.width as f32, self.height as f32);
-        let full = [w, h, if t.masked { 1.0 } else { 0.0 }, if self.filter_keeps_alpha { 1.0 } else { 0.0 }];
-        let values = |a: [f32; 4], b: [f32; 4]| FilterUniform { a, b, size: full, c: [0.0; 4] };
+    /// The last pass of `filter` and what it is given, drawing into `size` (its width and height, 1
+    /// with a selection, 1 with the alpha locked).
+    fn filter_pass(&self, filter: &Filter, size: [f32; 4]) -> (&'static str, FilterUniform) {
+        let values = |a: [f32; 4], b: [f32; 4]| FilterUniform { a, b, size, c: [0.0; 4] };
         // most adjustments are one pass from the copy into the layer
-        let (pass, uniform) = match filter {
+        match *filter {
             Filter::Hsb { hue, saturation, brightness } => {
                 ("fs_hsb", values([hue, saturation, brightness, 0.0], [0.0; 4]))
             }
@@ -14922,16 +14915,34 @@ impl Canvas {
                 ("fs_glitch", values([kind.min(3) as f32, amount, v0, v1], [v2, zoom, seed, 0.0]))
             }
             Filter::GradientMap { amount } => ("fs_gradient", values([amount, 0.0, 0.0, 0.0], [0.0; 4])),
-            Filter::ColorBalance { shadows: [s0, s1, s2], midtones: [m0, m1, m2], highlights: [h0, h1, h2] } => (
-                "fs_balance",
-                FilterUniform { a: [s0, s1, s2, 0.0], b: [m0, m1, m2, 0.0], size: full, c: [h0, h1, h2, 0.0] },
-            ),
-        };
+            Filter::ColorBalance { shadows: [s0, s1, s2], midtones: [m0, m1, m2], highlights: [h0, h1, h2] } => {
+                ("fs_balance", FilterUniform { a: [s0, s1, s2, 0.0], b: [m0, m1, m2, 0.0], size, c: [h0, h1, h2, 0.0] })
+            }
+        }
+    }
+
+    /// Draws the layer being edited from its copy through `filter`, kept to the selection; a
+    /// motion or perspective blur at 1/`divisor` of the canvas's size (see
+    /// [`Canvas::set_filter_at`]).
+    fn filter(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        filter: Filter,
+        divisor: u32,
+    ) {
+        let Some(t) = &self.transforming else { return };
+        let Some(layer) = self.layers.get(&t.layer) else { return };
+        let (w, h) = (self.width as f32, self.height as f32);
+        let full = [w, h, if t.masked { 1.0 } else { 0.0 }, if self.filter_keeps_alpha { 1.0 } else { 0.0 }];
+        let values = |a: [f32; 4], b: [f32; 4]| FilterUniform { a, b, size: full, c: [0.0; 4] };
+        let (pass, uniform) = self.filter_pass(&filter, full);
         // a motion or perspective blur drawn smaller: the last pass scales it back up
         let smaller = if divisor > 1 { self.smaller_streaks(gpu, encoder, uniforms, filter, divisor) } else { None };
         let (pass, uniform) = if smaller.is_some() { ("fs_up", values([0.0; 4], [0.0; 4])) } else { (pass, uniform) };
         let blurred = match filter {
-            Filter::Blur { sigma } | Filter::Bloom { sigma, .. } => self.blur_copy(gpu, encoder, uniforms, sigma),
+            Filter::Blur { sigma } | Filter::Bloom { sigma, .. } => self.blur_copy(gpu, encoder, uniforms, sigma, None),
             Filter::PyramidBlur { .. } => {
                 let made = t.pyramid.get_or_init(|| self.blur_pyramid(gpu, encoder, uniforms));
                 made.clone()
@@ -15352,9 +15363,13 @@ impl Canvas {
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
         sigma: f32,
+        from: Option<&wgpu::TextureView>,
     ) -> Option<wgpu::TextureView> {
         let device = &gpu.device;
-        let t = self.transforming.as_ref()?;
+        let (whole, last) = match from {
+            Some(view) => (self.adjustment_bind(device, view, false), self.filter_before(device, None)),
+            None => self.transforming.as_ref().map(|t| (t.bind.clone(), t.before_bind.clone()))?,
+        };
         let (w, h) = (self.width, self.height);
         let mut scale = 1u32;
         while sigma / scale as f32 > 8.0 && scale < 32 && w / (scale * 2) > 0 && h / (scale * 2) > 0 {
@@ -15372,7 +15387,7 @@ impl Canvas {
             p.set_pipeline(pipeline);
             p.set_bind_group(0, source, &[]);
             p.set_bind_group(1, &self.uniform_bind, &[offset]);
-            p.set_bind_group(2, &t.before_bind, &[]);
+            p.set_bind_group(2, &last, &[]);
             p.draw(0..3, 0..1);
         };
         let mut current: Option<wgpu::TextureView> = None;
@@ -15384,7 +15399,7 @@ impl Canvas {
             let uniform =
                 FilterUniform { a: [0.0; 4], b: [0.0; 4], size: [lw as f32, lh as f32, 0.0, 0.0], c: [0.0; 4] };
             let source = current.as_ref().map(|v| self.adjustment_bind(device, v, false));
-            pass(encoder, &next, "fs_down", source.as_ref().unwrap_or(&t.bind), uniform);
+            pass(encoder, &next, "fs_down", source.as_ref().unwrap_or(&whole), uniform);
             current = Some(next);
         }
         let s_sigma = sigma / scale as f32;
@@ -15407,7 +15422,7 @@ impl Canvas {
             encoder,
             &across,
             "fs_blur",
-            source.as_ref().unwrap_or(&t.bind),
+            source.as_ref().unwrap_or(&whole),
             FilterUniform { a: [1.0, 0.0, s_sigma, reach], b: [0.0; 4], size, c: [0.0; 4] },
         );
         let source = self.adjustment_bind(device, &across, false);
@@ -17026,7 +17041,7 @@ impl Canvas {
                 1 + self.transform_more.len() + added
             }
             Op::FilterSet(..) | Op::PluginFilter(_) => FILTER_SLOTS,
-            Op::BakeEffects { layer, before } => {
+            Op::BakeEffects { layer, before, .. } => {
                 2 + before.layer(*layer).map_or(0, |l| layer_effects::slots(&l.effects))
             }
             Op::Flatten { before, .. } | Op::MergeMany { before, .. } => {
@@ -17304,6 +17319,12 @@ impl Canvas {
         // the base at full, with the stroke being drawn on it (or its mask), written over what was
         // there
         self.composite_layer(gpu, doc, encoder, uniforms, rects, base, Look::PLAIN, CLIP_BASE, &inner, &mut at);
+        let effects = self.effects_of(base);
+        let aside = layer_effects::going(effects, EffectClip::Aside);
+        if !aside.is_empty() {
+            let view = if at == 0 { view } else { inner.second().1 };
+            self.keep_aside(gpu, encoder, uniforms, rects, base.id, &aside, view);
+        }
         for &id in clipped {
             let Some(layer) = doc.layer(id) else { continue };
             if doc.soloed_out(id) {
@@ -17324,8 +17345,9 @@ impl Canvas {
             self.composite_layer(gpu, doc, encoder, uniforms, rects, layer, look, CLIP_ATOP, &inner, &mut at);
         }
         let view = if at == 0 { view } else { inner.second().1 };
-        let about = layer_effects::parted(self.effects_of(base)).1;
-        let view = self.run_effects(gpu, encoder, uniforms, rects, base.id, about, view, None);
+        let view = if aside.is_empty() { view } else { self.with_aside(gpu, encoder, uniforms, rects, view) };
+        let over = layer_effects::going(effects, EffectClip::Over);
+        let view = self.run_effects(gpu, encoder, uniforms, rects, base.id, &over, view, None);
         let uniform = LayerUniform { opacity, blend: base.blend.id(), tint: look.tint, ..Default::default() };
         self.draw_onto(
             gpu,
@@ -17358,10 +17380,15 @@ impl Canvas {
         stack: &Stack<'_>,
         current: &mut usize,
     ) {
-        // (in a clipping group, those about the base's shape go about the group's: see
+        // (a clipping group's base goes through those before what is clipped to it alone: see
         // `composite_clip_group`)
-        let effects = self.effects_of(layer);
-        let effects = if role == CLIP_BASE { layer_effects::parted(effects).0 } else { effects };
+        let under;
+        let effects = if role == CLIP_BASE {
+            under = layer_effects::going(self.effects_of(layer), EffectClip::Under);
+            &under
+        } else {
+            self.effects_of(layer)
+        };
         if !self.effects_show(effects) || !self.layers.contains_key(&layer.id) {
             self.composite_plain_layer(gpu, doc, encoder, uniforms, rects, layer, look, role, stack, current);
             return;

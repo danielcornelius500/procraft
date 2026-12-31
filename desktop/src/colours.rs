@@ -510,15 +510,10 @@ impl Colours {
             );
             let value = coords.get(i).copied().unwrap_or(0.0);
             let shown = format!("{}%", (value * 100.0).round() as i32);
-            text(
-                ui.painter(),
-                pos2(row.right() - 10.0, row.center().y),
-                Align2::RIGHT_CENTER,
-                &shown,
-                15.0,
-                Weight::Regular,
-                ink,
-            );
+            let at = pos2(row.right() - 10.0, row.center().y);
+            if let Some(n) = crate::type_number::reading(ui, ("luma number", i), at, &shown, 15.0, ink).1 {
+                changed = Some((i, (n / 100.0).clamp(0.0, 1.0)));
+            }
             let gradient: Vec<Color32> = model.along(coords, i, 12).into_iter().map(|c| srgb(of_hex(c))).collect();
             let track = Rect::from_min_max(pos2(row.left() + 40.0, row.top()), pos2(row.right() - 56.0, row.bottom()));
             if let Some(to) = slider_row(ui, track, ("luma slider", i), value, &gradient) {
@@ -1684,15 +1679,9 @@ impl Colours {
                     Weight::Regular,
                     ink,
                 );
-                text(
-                    ui.painter(),
-                    pos2(row.left() + 304.0 + 22.5, row.center().y),
-                    Align2::CENTER_CENTER,
-                    &shown,
-                    15.0,
-                    Weight::Regular,
-                    ink,
-                );
+                let wide = crate::look::text_width(ui.painter(), &shown, 15.0, Weight::Regular);
+                let at = pos2(row.left() + 304.0 + 22.5 + wide / 2.0, row.center().y);
+                let typed = crate::type_number::reading(ui, ("value number", k, i), at, &shown, 15.0, ink).1;
                 let track =
                     Rect::from_center_size(pos2(row.left() + 32.0 + 132.0, row.center().y), vec2(264.0, SLIDER_ROW));
                 // a plugin's steps: a degree of hue, a percent, a level of red, green or blue
@@ -1701,9 +1690,23 @@ impl Colours {
                     (0, _) => 0.01,
                     _ => 1.0 / 255.0,
                 };
-                let Some(to) =
-                    slider_row_stepped(ui, track, ("value", k, i), value, &colours, self.steps.then_some(unit))
-                else {
+                let slid = slider_row_stepped(ui, track, ("value", k, i), value, &colours, self.steps.then_some(unit));
+                // what is typed, where it is along the slider
+                let typed = typed.map(|n| match (k, i) {
+                    (0, 0) if model == ColourModel::Oklab => n / 100.0,
+                    (0, j) if model == ColourModel::Oklab => {
+                        // (its place and how far a whole turn of the slider goes, from where it is now)
+                        let v = lab.get(j).copied().unwrap_or(0.0);
+                        value + (n - v) / (2.0 * procraft_core::OKLAB_AB)
+                    }
+                    (0, 0) => crate::type_number::along(n, |t| {
+                        let c = model.slid(coords, 0, t);
+                        if t >= 1.0 { 360.0 } else { c[0] * 360.0 }
+                    }),
+                    (0, _) => n / 100.0,
+                    _ => n / 255.0,
+                });
+                let Some(to) = typed.map(|t| t.clamp(0.0, 1.0)).or(slid) else {
                     continue;
                 };
                 let byte = (to * 255.0).round() as u32;

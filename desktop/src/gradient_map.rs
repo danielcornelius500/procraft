@@ -54,6 +54,8 @@ pub struct GradientMap {
     /// A stop's colour being picked: the gradient's, the stop's, and the top of the stop, which
     /// the picker's arrow points at.
     colouring: Option<(u32, u32, CompactColours, Pos2)>,
+    /// The library as it was before each change to it since the panel opened.
+    steps: crate::steps::Steps<Vec<GradientInfo>>,
 }
 
 /// A gradient's colour at `t` (0..1).
@@ -115,6 +117,7 @@ impl GradientMap {
             vec2(width, 159.0),
         );
         let list = gradients.list();
+        self.steps.watch(&list, crate::steps::settled(ctx) && !ctx.egui_wants_keyboard_input());
         if self.editing.is_some_and(|i| i as usize >= list.len()) {
             self.editing = None;
         }
@@ -174,6 +177,25 @@ impl GradientMap {
     /// The adjustment has closed: a stop's colour being picked closes with it.
     pub fn shut(&mut self) {
         self.colouring = None;
+        self.steps = crate::steps::Steps::default();
+    }
+
+    /// The last change to a gradient of the library taken back (`undo`), or made again; false with no more.
+    pub fn step(&mut self, session: &CanvasSession, gradients: &Gradients, undo: bool) -> bool {
+        let Some(to) = self.steps.step(undo, &gradients.list()) else { return false };
+        let last = (to.len() as u32).saturating_sub(1);
+        gradients.put_back(to);
+        self.colouring = None;
+        let shown = self.editing.unwrap_or(session.adjustment_shown().gradient).min(last);
+        if self.editing.is_some() {
+            self.edit(shown, gradients);
+        }
+        session.adjustment_gradient(shown);
+        true
+    }
+
+    pub fn steps_left(&self) -> (bool, bool) {
+        self.steps.left()
     }
 
     fn edit(&mut self, index: u32, gradients: &Gradients) {

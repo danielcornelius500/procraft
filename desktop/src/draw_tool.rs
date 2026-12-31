@@ -4,8 +4,9 @@
 //! a header and over the tool's own bar, as the drawing guide's editor has it.
 
 use egui::{Align2, Color32, CursorIcon, Id, Key, Order, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use procraft_core::layer_effects::GradientOn;
 use procraft_core::{CanvasSession, DrawnReach, GradientInfo, Gradients, tr};
-use procraft_engine::array::Kind;
+use procraft_engine::array::{Array, Kind};
 use procraft_engine::figure::{Figure, Kind as Shape, Paint};
 use procraft_engine::geom::Vec2 as Point;
 use procraft_engine::gradient_fill::{Ends, Gradient, Kind as Way, Stop};
@@ -15,6 +16,7 @@ use crate::colours::Colours;
 use crate::compact_colours::{CompactColours, Picked};
 use crate::icons::{self, Icon, Part};
 use crate::look::{Look, Themed, Weight, argb, pc, text};
+use crate::steps::{self, Steps};
 use crate::transform::{
     Button, MENU_ARROW, MENU_GROUP, MENU_LINE, MENU_TEXT, MENU_WIDTH, Tapped, button_tip, floating_toolbar,
     menu_slider, menu_slider_typed, menu_title, popover_frame, switch,
@@ -256,6 +258,28 @@ struct Seen {
     to: Point,
 }
 
+/// What is set out and how, as undo and redo step through it.
+#[derive(Clone, Debug, PartialEq)]
+struct Set {
+    kind: Shape,
+    figure: Option<Figure>,
+    paint: usize,
+    fill: u32,
+    outline: u32,
+    /// Its width, opacity and corners, a star's depth, and its points.
+    numbers: [f32; 4],
+    points: u32,
+    way: Way,
+    line: Option<(Point, Point)>,
+    colours: Vec<Colour>,
+    ends: Ends,
+    vivid: bool,
+    own_layer: bool,
+    inside: bool,
+    array: Array,
+    own_layers: bool,
+}
+
 pub struct DrawTool {
     pub open: bool,
     tool: Tool,
@@ -278,6 +302,14 @@ pub struct DrawTool {
     ends: Ends,
     vivid: bool,
     own_layer: bool,
+    /// The layer it goes on as an effect, to be changed later, and which effect it was already.
+    on: Option<(u64, Option<u32>)>,
+    /// It takes the paint's shape, rather than lying behind it.
+    inside: bool,
+    /// What the layer is shown with now.
+    shown: Option<(Gradient, bool)>,
+    /// Drawn into the layer, or onto one of its own, for good: a model's layers have no effects.
+    painted: bool,
     array: ArrayTool,
     /// What the array is of is to be transformed next.
     transforms: bool,
@@ -288,6 +320,10 @@ pub struct DrawTool {
     popup: Option<Popup>,
     picking: Option<(Picks, CompactColours)>,
     size: Point,
+    steps: Steps<Set>,
+    /// The shapes painted since it opened, and those of them undone since.
+    laid: usize,
+    relaid: usize,
     reach: Option<DrawnReach>,
     seen: Option<Seen>,
     changed: bool,
@@ -315,6 +351,10 @@ impl Default for DrawTool {
             ends: Ends::Hold,
             vivid: true,
             own_layer: false,
+            on: None,
+            inside: false,
+            shown: None,
+            painted: false,
             array: ArrayTool::default(),
             transforms: false,
             hold: None,
@@ -322,6 +362,9 @@ impl Default for DrawTool {
             popup: None,
             picking: None,
             size: Point::new(1.0, 1.0),
+            steps: Steps::default(),
+            laid: 0,
+            relaid: 0,
             reach: None,
             seen: None,
             changed: true,
@@ -414,6 +457,8 @@ impl DrawTool {
         effect: Option<u32>,
     ) -> bool {
         self.close(session);
+        self.steps = Steps::default();
+        (self.laid, self.relaid) = (0, 0);
         self.tool = tool;
         self.size = Point::new(size.0 as f32, size.1 as f32);
         if tool == Tool::Array {
@@ -427,19 +472,79 @@ impl DrawTool {
             self.outline = if rgb == 0 { 0xFF_FFFF } else { 0 };
         }
         if tool == Tool::Gradient {
-            self.colours =
-                vec![Colour { at: 0.0, rgb, opacity: 1.0 }, Colour { at: 1.0, rgb: 0xFF_FFFF, opacity: 1.0 }];
-            self.chosen = 0;
-            self.own_layer |= !session.paints_current();
+            self.begin_gradient(session, rgb, effect);
         }
         self.reach = session.drawn_reach(self.new_layer(), REACH_SIDE);
         true
+    }
+
+    /// A gradient as the current layer has it already (`effect`, or its last), to be changed; or a new
+    /// one, which goes on that layer where nothing is painted on it, in a text's letters, else on a
+    /// layer of its own.
+    fn begin_gradient(&mut self, session: &CanvasSession, rgb: u32, effect: Option<u32>) {
+        self.chosen = 0;
+        self.painted = session.model_info().is_some();
+        let current = session.gradients_current();
+        let had = current.and_then(|(layer, _)| session.gradient_on(layer, effect));
+        self.on = current.map(|(layer, _)| (layer, had.as_ref().map(|(id, ..)| *id)));
+        if let Some((_, g, inside)) = had {
+            let colour = |s: &Stop| {
+                let [r, g, b] = s.colour.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                Colour { at: s.position, rgb: u32::from_be_bytes([0, r, g, b]), opacity: s.opacity }
+            };
+            self.colours = g.stops.iter().map(colour).collect();
+            if g.reversed {
+                self.colours.iter_mut().for_each(|c| c.at = 1.0 - c.at);
+            }
+            (self.way, self.ends, self.vivid, self.opacity) = (g.kind, g.ends, g.vivid, g.opacity);
+            self.line = Some((g.from, g.to));
+            (self.inside, self.own_layer) = (inside, false);
+            return;
+        }
+        // (to white, or from white to black: nothing would be seen of it else)
+        let other = if rgb == 0xFF_FFFF { 0 } else { 0xFF_FFFF };
+        self.colours = vec![Colour { at: 0.0, rgb, opacity: 1.0 }, Colour { at: 1.0, rgb: other, opacity: 1.0 }];
+        self.opacity = 1.0;
+        let on = current.map(|(_, on)| on);
+        let within = on == Some(GradientOn::Text) || session.layers().iter().any(|l| l.current && l.alpha_lock);
+        self.inside = within || on == Some(GradientOn::Paint);
+        self.own_layer = match on {
+            Some(on) => on == GradientOn::Paint && !within,
+            None => !self.painted || !session.paints_current(),
+        };
+    }
+
+    /// Whether the gradient is an effect of the layer it is on.
+    fn is_effect(&self) -> bool {
+        self.tool == Tool::Gradient && self.on.is_some() && !self.own_layer
+    }
+
+    /// The layer shown with the gradient on it, or as it is where it is laid elsewhere.
+    fn show_on_layer(&mut self, ctx: &egui::Context, session: &CanvasSession) {
+        let Some((layer, effect)) = self.on else { return };
+        match self.gradient().filter(|_| self.is_effect()) {
+            Some(g) => {
+                if self.shown.as_ref().is_none_or(|(was, inside)| *was != g || *inside != self.inside) {
+                    session.show_gradient(layer, effect, &g, self.inside);
+                    self.shown = Some((g, self.inside));
+                    ctx.request_repaint();
+                }
+            }
+            None if self.shown.take().is_some() => {
+                session.keep_gradient(layer, effect, None);
+                ctx.request_repaint();
+            }
+            None => {}
+        }
     }
 
     /// Lets go of what is set out and closes.
     pub fn close(&mut self, session: &CanvasSession) {
         self.open = false;
         self.array.close(session);
+        if let Some((layer, effect)) = self.on.take().filter(|_| self.shown.take().is_some()) {
+            session.keep_gradient(layer, effect, None);
+        }
         self.figure = None;
         self.line = None;
         self.hold = None;
@@ -450,7 +555,67 @@ impl DrawTool {
         self.changed = true;
     }
 
-    /// Something is set out and not painted yet: undo lets go of it.
+    fn set(&self) -> Set {
+        Set {
+            kind: self.kind,
+            figure: self.figure,
+            paint: self.paint,
+            fill: self.fill,
+            outline: self.outline,
+            numbers: [self.width, self.opacity, self.corner, self.inner],
+            points: self.points,
+            way: self.way,
+            line: self.line,
+            colours: self.colours.clone(),
+            ends: self.ends,
+            vivid: self.vivid,
+            own_layer: self.own_layer,
+            inside: self.inside,
+            array: self.array.array,
+            own_layers: self.array.own_layers,
+        }
+    }
+
+    fn put(&mut self, session: &CanvasSession, to: Set) {
+        (self.kind, self.figure, self.paint) = (to.kind, to.figure, to.paint);
+        (self.fill, self.outline, self.points) = (to.fill, to.outline, to.points);
+        [self.width, self.opacity, self.corner, self.inner] = to.numbers;
+        (self.way, self.line, self.colours) = (to.way, to.line, to.colours);
+        (self.ends, self.vivid, self.inside) = (to.ends, to.vivid, to.inside);
+        (self.array.array, self.array.own_layers) = (to.array, to.own_layers);
+        if self.own_layer != to.own_layer {
+            self.own_layer = to.own_layer;
+            self.reach = session.drawn_reach(self.new_layer(), REACH_SIDE);
+        }
+        self.chosen = self.chosen.min(self.colours.len().saturating_sub(1));
+        self.array.point = None;
+        (self.hold, self.picking) = (None, None);
+        self.changed = true;
+    }
+
+    /// The last change made here taken back (`undo`), or made again: what is set out, then the shapes
+    /// painted before it since the tool opened.
+    pub fn step(&mut self, session: &CanvasSession, undo: bool) {
+        let now = self.set();
+        if !undo && self.relaid > 0 {
+            session.redo();
+            (self.laid, self.relaid) = (self.laid + 1, self.relaid - 1);
+        } else if let Some(to) = self.steps.step(undo, &now) {
+            self.put(session, to);
+        } else if undo && self.laid > 0 {
+            session.undo();
+            (self.laid, self.relaid) = (self.laid - 1, self.relaid + 1);
+        }
+    }
+
+    /// Whether there is a change to undo here, and one to redo.
+    pub fn steps_left(&self) -> (bool, bool) {
+        let (undo, redo) = self.steps.left();
+        (undo || self.laid > 0, redo || self.relaid > 0)
+    }
+
+    /// Something is set out and not painted yet.
+    #[cfg(test)]
     pub fn pending(&self) -> bool {
         self.set_out() || self.tool == Tool::Array
     }
@@ -516,6 +681,15 @@ impl DrawTool {
         }
         if let Some(gradient) = self.gradient() {
             self.line = None;
+            if self.is_effect()
+                && let Some((layer, effect)) = self.on.take()
+            {
+                self.shown = None;
+                return session.keep_gradient(layer, effect, Some((&gradient, self.inside))).is_some();
+            }
+            if self.own_layer && !self.painted {
+                return session.gradient_on_new_layer(&gradient, tr("Gradient"));
+            }
             let name = self.own_layer.then(|| tr("Gradient"));
             return session.draw_gradient(&gradient, name) || name.is_none();
         }
@@ -538,19 +712,21 @@ impl DrawTool {
         self.marks(ctx, &view);
         let mut done = self.header(ctx, look);
         if self.popup.is_none() && self.picking.is_none() {
-            let (enter, escape, delete, undo) = ctx.input_mut(|i| {
-                let command = egui::Modifiers::COMMAND;
+            let (enter, escape, delete) = ctx.input_mut(|i| {
                 (
                     i.key_pressed(Key::Enter),
                     i.consume_key(egui::Modifiers::NONE, Key::Escape),
                     i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
-                    (self.figure.is_some() || self.line.is_some()) && i.consume_key(command, Key::Z),
                 )
             });
             if enter {
                 done = Some(true);
             }
-            if undo || delete && self.tool == Tool::Shapes || escape && self.set_out() {
+            // (one the layer had already is let go of as it was)
+            let had = self.is_effect() && self.on.is_some_and(|(_, effect)| effect.is_some());
+            if had && escape {
+                done = Some(false);
+            } else if delete && self.tool == Tool::Shapes || escape && self.set_out() {
                 self.figure = None;
                 self.line = None;
                 self.changed = true;
@@ -568,6 +744,10 @@ impl DrawTool {
         if self.toolbar(ctx, look) {
             // kept as it is set out, what it is of then to be moved
             done = Some(true);
+        }
+        let quiet = self.hold.is_none() && steps::settled(ctx);
+        if self.steps.watch(&self.set(), quiet) {
+            self.relaid = 0;
         }
         let transforms = done == Some(true) && std::mem::take(&mut self.transforms);
         self.popover(ctx, look, session, gradients);
@@ -855,7 +1035,12 @@ impl DrawTool {
                         return hold;
                     }
                     // a press elsewhere is done with this one, and begins the next
+                    let before = session.layer_stats().used;
                     *kept &= self.keep(session);
+                    self.laid += usize::from(session.layer_stats().used > before);
+                    self.relaid = 0;
+                    self.steps = Steps::default();
+                    self.steps.landed(self.set());
                 }
                 Hold::New(p)
             }
@@ -1045,7 +1230,8 @@ impl DrawTool {
             self.array.see(ctx, session, |p| view.out(p));
             return;
         }
-        if !self.set_out() {
+        self.show_on_layer(ctx, session);
+        if !self.set_out() || self.is_effect() {
             self.seen = None;
             return;
         }
@@ -1325,7 +1511,7 @@ impl DrawTool {
                 44.0 + 59.0 * self.array.sliders().len() as f32 + 48.0 * self.array.switches().len() as f32 + 12.0
             }
             Popup::Options if shapes => 44.0 + 59.0 * self.sliders().len() as f32 + 16.0,
-            Popup::Options => 44.0 + 59.0 * 2.0 + 4.0 * 48.0 + 8.0,
+            Popup::Options => 44.0 + 59.0 * 2.0 + if self.is_effect() { 5.0 } else { 4.0 } * 48.0 + 8.0,
         } + 20.0;
         let roomy = if arrays { ROOMY * 1.7 } else { ROOMY };
         let (tip_x, tip_y) = button_tip(ctx, roomy, index, count);
@@ -1493,12 +1679,15 @@ impl DrawTool {
             self.changed = true;
         }
         let top = row(2).top() + 4.0;
-        let switches = [
+        let mut switches = vec![
             (tr("Vivid colors"), self.vivid),
             (tr("Repeat"), self.ends == Ends::Repeat),
             (tr("Mirror"), self.ends == Ends::Mirror),
             (tr("On a new layer"), self.own_layer),
         ];
+        if self.is_effect() {
+            switches.push((tr("Keep to the shape"), self.inside));
+        }
         for (i, (name, on)) in switches.into_iter().enumerate() {
             if !switch_row(ui, group, top, i, name, on) {
                 continue;
@@ -1507,9 +1696,10 @@ impl DrawTool {
                 0 => self.vivid = !on,
                 1 => self.ends = if on { Ends::Hold } else { Ends::Repeat },
                 2 => self.ends = if on { Ends::Hold } else { Ends::Mirror },
+                4 => self.inside = !on,
                 // (a layer that can't be painted on leaves only a new one)
                 _ => {
-                    self.own_layer = !on || !session.paints_current();
+                    self.own_layer = !on || (self.on.is_none() && !session.paints_current());
                     self.reach = session.drawn_reach(self.own_layer, REACH_SIDE);
                 }
             }

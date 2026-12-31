@@ -32273,9 +32273,21 @@ fn every_effect_can_be_added_and_draws() {
     }
     let plain = picture(&s);
     let kinds = crate::layer_effects::effect_kinds();
-    assert_eq!(kinds.len(), 45);
+    assert_eq!(kinds.len(), 36);
+    // (those offered as part of another now: artworks that have them show them as they did)
+    for kind in ["brightness", "contrast", "hue", "saturation", "sepia", "tint", "direction", "glow", "grain", "blur"] {
+        let new = s.add_layer_effect(id, &format!("effect.{kind}"), 0).unwrap();
+        s.set_layer_effect_value(id, new, if kind == "blur" { "size" } else { "value" }, 0.9, true);
+        if kind == "blur" {
+            s.set_layer_effect_value(id, new, "size", 9.0, true);
+        }
+        assert!(differ(&plain, &picture(&s)).1 > 0, "{kind} changes nothing");
+        assert!(s.remove_layer_effect(id, new));
+    }
     for kind in kinds {
         let new = s.add_layer_effect(id, kind.id, 0x12_80_F0).unwrap();
+        // (these have sliders to begin with, or lie over their paint as they are set out)
+        let of_its_panel = crate::layer_effects::effect_adjustment(kind.id).is_some();
         let shown = &s.layer_effects()[&id][0];
         assert_eq!((shown.label.as_str(), shown.controls.is_empty()), (kind.label, false), "{}", kind.id);
         if kind.id.starts_with("effect.") && procraft_gpu::OwnEffect::named(kind.id).is_none() {
@@ -32284,8 +32296,14 @@ fn every_effect_can_be_added_and_draws() {
         }
         for c in &shown.controls {
             match c {
-                crate::layer_effects::EffectControl::Slider { key: "value", most, .. } => {
-                    s.set_layer_effect_value(id, new, "value", *most, true);
+                crate::layer_effects::EffectControl::Slider { key, most, starts, .. }
+                    if key != &"angle" && kind.id != "effect.array" =>
+                {
+                    let v = starts + (most - starts) * 0.7;
+                    s.set_layer_effect_value(id, new, key, if of_its_panel { v.max(0.7) } else { *most }, true);
+                }
+                crate::layer_effects::EffectControl::InPanel if kind.id == "adjust.balance" => {
+                    s.set_layer_effect_value(id, new, "b0", 1.0, true);
                 }
                 crate::layer_effects::EffectControl::Curves { .. } => {
                     s.set_layer_effect_curve(id, new, 0, &[(0.0, 1.0), (1.0, 0.0)], true);
@@ -32301,6 +32319,208 @@ fn every_effect_can_be_added_and_draws() {
         assert!(s.remove_layer_effect(id, new));
         assert_eq!(picture(&s), plain, "{} gone", kind.id);
     }
+}
+
+/// The adjustments, each set to do plenty.
+fn set_adjustments() -> Vec<(crate::Adjustment, fn(&CanvasSession))> {
+    use crate::Adjustment as A;
+    let amount: fn(&CanvasSession) = |s| s.adjustment_amount(0.6);
+    vec![
+        (A::Hsb, |s| s.adjustment_hsb(0.7, 0.3, 0.6)),
+        (A::ColorBalance, |s| s.adjustment_balance(0, 0.9)),
+        (A::Curves, |s| _ = s.adjustment_curve_add(0.4, 0.8)),
+        (A::GradientMap, |s| {
+            s.adjustment_gradient(1);
+            s.adjustment_amount(0.6);
+        }),
+        (A::GaussianBlur, |s| s.adjustment_amount(0.2)),
+        (A::MotionBlur, |s| s.adjustment_motion(30.0, 18.0)),
+        (A::PerspectiveBlur, amount),
+        (A::Noise, amount),
+        (A::Sharpen, amount),
+        (A::Bloom, amount),
+        (A::Glitch, amount),
+        (A::Halftone, amount),
+        (A::ChromaticAberration, amount),
+    ]
+}
+
+/// A session of a few uneven blocks of colour, and their layer.
+fn blocks(gpu: Gpu) -> (std::sync::Arc<CanvasSession>, u64) {
+    use procraft_engine::geom::IRect;
+    let s = session_on(gpu, 160, 160);
+    let none = std::env::temp_dir().join("procraft-no-gradients.json");
+    s.use_gradients(crate::Gradients::open(none.to_string_lossy().into_owned()));
+    let id = painted_block(&s, IRect::new(30, 30, 120, 110), [200, 120, 40, 255]);
+    let mut st = s.shared.lock();
+    let layer = st.doc.current();
+    let uneven = (0..2400_u32).flat_map(|i| [20 + (i * 7 % 83) as u8, 60 + (i * 13 % 99) as u8, 180, 255]);
+    st.rewrite_layer(layer, IRect::new(50, 40, 90, 100), uneven.collect());
+    st.flush();
+    drop(st);
+    (s, id)
+}
+
+/// Each adjustment kept as an effect of its layer shows what it paints in where it is not; opened again
+/// it is as it was left; it is a step, taken off again by undo; and applied, it is part of the paint.
+#[test]
+fn an_adjustment_kept_as_an_effect_shows_what_it_paints_in_and_can_be_changed() {
+    let shown = |s: &CanvasSession, a, set: fn(&CanvasSession)| {
+        assert!(s.adjustment_start(a), "{a:?}");
+        set(s);
+        s.adjustment_end(true);
+        picture(s)
+    };
+    for (a, set) in set_adjustments() {
+        let (Ok(one), Ok(two)) = (Gpu::headless(), Gpu::headless()) else { return };
+        let (painted, _) = blocks(one);
+        let (s, id) = blocks(two);
+        s.set_adjust_as_effects(true);
+        let plain = picture(&s);
+        assert_eq!(picture(&painted), plain);
+        let (into, kept) = (shown(&painted, a, set), shown(&s, a, set));
+        let (most, many) = differ(&into, &kept);
+        // (a glitch is drawn from a pattern of its own each time)
+        assert!(a == crate::Adjustment::Glitch || most <= 3, "{a:?}: {most}, {many}");
+        assert!(differ(&plain, &kept).0 > 8, "{a:?} changes something");
+        let own = s.layer_effects()[&id].clone();
+        assert_eq!(own.len(), 1);
+        assert_eq!(s.take_effect_kept(), Some((id, own[0].id)));
+
+        // opened again: as it was, let go as it was, and changed from there
+        assert!(s.edit_adjust_effect(id, own[0].id), "{a:?}");
+        assert_eq!(s.adjusts_effect(), Some(Some(own[0].id)));
+        assert!(differ(&picture(&s), &kept).0 <= 1, "{a:?} opened again");
+        s.adjustment_end(true);
+        assert!(differ(&picture(&s), &kept).0 <= 1, "{a:?} kept again: {:?}", differ(&picture(&s), &kept));
+        assert_eq!(s.layer_effects()[&id].len(), 1);
+        assert!(s.edit_adjust_effect(id, own[0].id));
+        s.adjustment_reset();
+        s.adjustment_end(false);
+        assert!(differ(&picture(&s), &kept).0 <= 1, "{a:?} let go");
+
+        // applied: the same, no effect left; and undone, an effect again
+        assert!(s.apply_layer_effect(id, own[0].id));
+        assert!(s.layer_effects().is_empty());
+        assert!(differ(&picture(&s), &kept).0 <= 2, "{a:?} applied: {:?}", differ(&picture(&s), &kept));
+        s.undo();
+        assert_eq!((s.layer_effects()[&id].len(), differ(&picture(&s), &kept).0 <= 1), (1, true), "{a:?}");
+        while !s.layer_effects().is_empty() {
+            assert!(s.undo().is_some(), "{a:?}");
+        }
+        assert_eq!(picture(&s), plain, "{a:?} undone");
+    }
+}
+
+/// With something selected, an adjustment is painted in there alone, as ever; one never moved leaves
+/// nothing behind.
+#[test]
+fn an_adjustment_of_what_is_selected_is_painted_in_and_one_untouched_leaves_nothing() {
+    let Ok(gpu) = Gpu::headless() else { return };
+    let (s, _) = blocks(gpu);
+    s.set_adjust_as_effects(true);
+    let plain = picture(&s);
+    assert!(s.adjustment_start(crate::Adjustment::Hsb));
+    s.adjustment_end(true);
+    assert!(s.layer_effects().is_empty() && s.take_effect_kept().is_none());
+    s.select_shape(false, 60.0, 50.0, 110.0, 100.0, crate::SelectionJoin::Add);
+    assert!(s.adjustment_start(crate::Adjustment::Hsb));
+    assert_eq!(s.adjusts_effect(), None);
+    s.adjustment_hsb(0.7, 0.3, 0.6);
+    s.adjustment_end(true);
+    assert!(s.layer_effects().is_empty());
+    assert_ne!(picture(&s), plain);
+}
+
+/// What is clipped to a layer with effects lies over them, beside them or under them, as each says.
+#[test]
+fn a_clipped_layer_lies_over_beside_or_under_each_effect() {
+    use procraft_engine::document::EffectClip;
+    use procraft_engine::geom::IRect;
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 128, 128);
+    let base = painted_block(&s, IRect::new(40, 40, 80, 80), [255, 0, 0, 255]);
+    let line = s.add_layer_effect(base, "effect.outline", 0x00_00_FF).unwrap();
+    s.set_layer_effect_value(base, line, "size", 8.0, true);
+    s.add_layer();
+    let over = painted_block(&s, IRect::new(0, 50, 128, 70), [0, 255, 0, 255]);
+    assert!(s.clip_bases().is_empty());
+    assert!(s.set_layer_clipped(over, true));
+    assert_eq!(s.clip_bases().into_iter().collect::<Vec<_>>(), [base]);
+    let at = |x: u32, y: u32| pixel(&s, x, y)[..3].to_vec();
+    let (red, green, blue, white) = (vec![255, 0, 0], vec![0, 255, 0], vec![0, 0, 255], vec![255; 3]);
+    let seen = || [at(60, 60), at(36, 60), at(60, 45), at(20, 60)];
+    // as it begins: the outline stays about what is clipped too
+    assert_eq!(seen(), [green.clone(), blue.clone(), red.clone(), white.clone()]);
+    s.set_layer_effect_clip(base, line, EffectClip::Under);
+    assert_eq!(seen(), [green.clone(), green.clone(), red.clone(), white.clone()], "out to its edge");
+    s.set_layer_effect_clip(base, line, EffectClip::Aside);
+    assert_eq!(seen(), [green.clone(), blue.clone(), red.clone(), white.clone()]);
+    // a color over it all, or under what is clipped
+    let fill = s.add_layer_effect(base, "effect.color_fill", 0x00_00_FF).unwrap();
+    assert_eq!((at(60, 60), at(60, 45)), (green, blue.clone()), "covered");
+    s.set_layer_effect_clip(base, fill, EffectClip::Over);
+    assert_eq!((at(60, 60), at(60, 45)), (blue.clone(), blue), "colored too");
+}
+
+/// A gradient on a layer is the one it was laid as, to a step of a color, and laid again from there;
+/// behind the paint, or in its shape; undone, gone.
+#[test]
+fn a_gradient_stays_with_its_layer_to_be_laid_again() {
+    use crate::layer_effects::GradientOn;
+    use procraft_engine::geom::{IRect, Vec2};
+    use procraft_engine::gradient_fill::{Ends, Gradient, Kind, Stop};
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 128, 128);
+    let stop = |position, colour| Stop { position, colour, opacity: 1.0 };
+    let mut g = Gradient {
+        kind: Kind::Linear,
+        from: Vec2::new(10.0, 20.0),
+        to: Vec2::new(110.0, 90.0),
+        stops: vec![stop(0.0, [1.0, 0.2, 0.0]), stop(0.4, [0.1, 0.9, 0.3]), stop(1.0, [0.0, 0.1, 1.0])],
+        ends: Ends::Hold,
+        reversed: false,
+        vivid: true,
+        opacity: 1.0,
+    };
+    let plain = picture(&s);
+    let (layer, on) = s.gradients_current().unwrap();
+    assert_eq!(on, GradientOn::Empty);
+    let mut effect = None;
+    for (kind, ends) in [
+        (Kind::Linear, Ends::Hold),
+        (Kind::Radial, Ends::Mirror),
+        (Kind::Reflected, Ends::Hold),
+        (Kind::Angle, Ends::Hold),
+        (Kind::Diamond, Ends::Repeat),
+    ] {
+        (g.kind, g.ends) = (kind, ends);
+        s.show_gradient(layer, effect, &g, false);
+        effect = s.keep_gradient(layer, effect, Some((&g, false)));
+        let mut drawn = vec![[0u8; 4]; 128 * 128];
+        g.draw(Vec2::new(0.0, 0.0), 1.0, 128, &mut drawn);
+        let made = picture(&s);
+        let off = drawn.as_flattened().iter().zip(&made).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        assert!(off < 128 * 8, "{kind:?}: {off} channels off");
+        let (id, was, inside) = s.gradient_on(layer, None).unwrap();
+        assert_eq!((Some(id), was.kind, was.ends, inside), (effect, g.kind, g.ends, false));
+        assert!((was.from - g.from).length() < 0.01 && (was.to - g.to).length() < 0.01);
+    }
+    assert_eq!(s.layer_effects()[&layer].len(), 1, "one gradient, laid again");
+    let laid = picture(&s);
+    // let go of: as it was
+    g.kind = Kind::Radial;
+    s.show_gradient(layer, effect, &g, false);
+    assert_ne!(picture(&s), laid);
+    s.keep_gradient(layer, effect, None);
+    assert_eq!(picture(&s), laid);
+    // painted on: the paint over it, or the gradient in its shape
+    painted_block(&s, IRect::new(40, 40, 80, 80), [255, 255, 255, 255]);
+    assert_eq!((pixel(&s, 60, 60)[..3].to_vec(), pixel(&s, 5, 5)[..3] != [255; 3]), (vec![255; 3], true));
+    s.keep_gradient(layer, effect, Some((&g, true)));
+    assert_eq!((pixel(&s, 60, 60)[..3] != [255; 3], pixel(&s, 5, 5)[..3].to_vec()), (true, vec![255; 3]));
+    (0..12).for_each(|_| _ = s.undo());
+    assert_eq!(picture(&s), plain);
 }
 
 /// While a layer with effects is painted, only what the paint can reach is drawn again: the same

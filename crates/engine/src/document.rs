@@ -591,6 +591,29 @@ pub struct LayerEffect {
     pub on: bool,
     #[serde(default = "whole")]
     pub opacity: f32,
+    #[serde(default, skip_serializing_if = "EffectClip::is_usual")]
+    pub clip: EffectClip,
+}
+
+/// How an effect goes with the layers clipped to its layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectClip {
+    /// As is usual for its kind.
+    #[default]
+    Usual,
+    /// Before they go on: they show on what it makes too.
+    Under,
+    /// Beside them: they keep to the layer as it is without it.
+    Aside,
+    /// After they went on: it changes them too.
+    Over,
+}
+
+impl EffectClip {
+    fn is_usual(&self) -> bool {
+        *self == EffectClip::Usual
+    }
 }
 
 fn yes() -> bool {
@@ -602,6 +625,10 @@ fn whole() -> f32 {
 }
 
 impl LayerEffect {
+    pub fn new(id: u32, filter: LayerFilter) -> LayerEffect {
+        LayerEffect { id, filter, on: true, opacity: 1.0, clip: EffectClip::Usual }
+    }
+
     /// Whether it changes what its layer shows.
     pub fn shows(&self) -> bool {
         self.on && self.opacity > 0.0
@@ -657,15 +684,17 @@ impl LayerFilter {
             array.carried(m).keep(m.apply(middle), self);
             return;
         }
-        for key in ["size", "distance"] {
+        for key in ["size", "distance", "offset_x", "offset_y"] {
             if let Some(v) = self.values.get_mut(key) {
                 *v *= grown;
             }
         }
-        if let (Some(x), Some(y)) = (self.value("touch_x"), self.value("touch_y")) {
-            let at = m.apply(crate::geom::Vec2::new(x, y));
-            self.set("touch_x", at.x);
-            self.set("touch_y", at.y);
+        for (across, down) in [("touch_x", "touch_y"), ("from_x", "from_y"), ("to_x", "to_y")] {
+            if let (Some(x), Some(y)) = (self.value(across), self.value(down)) {
+                let at = m.apply(crate::geom::Vec2::new(x, y));
+                self.set(across, at.x);
+                self.set(down, at.y);
+            }
         }
     }
 
@@ -1894,7 +1923,7 @@ impl Document {
             return None;
         }
         let new = effects.iter().map(|e| e.id).max().unwrap_or(0).checked_add(1)?;
-        effects.push(LayerEffect { id: new, filter, on: true, opacity: 1.0 });
+        effects.push(LayerEffect::new(new, filter));
         Some(new)
     }
 

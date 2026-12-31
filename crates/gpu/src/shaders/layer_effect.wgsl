@@ -159,3 +159,66 @@ fn fs_colour(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let was = textureLoad(source, vec2<i32>(pos.xy), 0);
     return vec4<f32>(mix(was.rgb, u.colour.rgb * was.a, u.colour.a), was.a);
 }
+
+// Entry i of 2048 of a gradient's colours in `other`: eight rows of their upper bytes, eight of their
+// lower; 0..255.
+fn along_gradient(i: i32) -> vec4<f32> {
+    let at = vec2<i32>(i % 256, i / 256);
+    let upper = round(textureLoad(other, at, 0) * 255.0);
+    let lower = round(textureLoad(other, at + vec2<i32>(0, 8), 0) * 255.0);
+    return upper + lower / 256.0;
+}
+
+// A gradient from colour.xy to colour.zw (canvas pixels), of the kind shape.x and with the ends shape.y
+// (gradient_fill.rs has the same sums): behind the paint, or (shape.z) in its place, as covered as it is.
+@fragment
+fn fs_gradient_fill(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let was = textureLoad(source, vec2<i32>(pos.xy), 0);
+    let d = u.colour.zw - u.colour.xy;
+    let q = pos.xy - u.colour.xy;
+    let long = max(dot(d, d), 1e-6);
+    let on = dot(q, d) / long;
+    let off = (q.x * d.y - q.y * d.x) / long;
+    let kind = i32(u.shape.x + 0.5);
+    var t = on;
+    if (kind == 1) {
+        t = length(vec2<f32>(on, off));
+    } else if (kind == 2) {
+        t = abs(on);
+    } else if (kind == 3) {
+        t = 0.0;
+        if (abs(on) + abs(off) > 1e-9) {
+            t = fract(atan2(-off, on) / 6.2831853 + 1.0);
+        }
+    } else if (kind == 4) {
+        t = abs(on) + abs(off);
+    }
+    let ends = i32(u.shape.y + 0.5);
+    if (ends == 1) {
+        t = fract(t);
+    } else if (ends == 2) {
+        t = 1.0 - abs(t - 2.0 * floor(t / 2.0) - 1.0);
+    }
+    let at = clamp(t, 0.0, 1.0) * 2047.0;
+    let i = min(i32(at), 2046);
+    let made = mix(along_gradient(i), along_gradient(i + 1), at - f32(i));
+    // (a little noise before it is cut to 8 bits, the same for each channel: no bands)
+    let p = floor(pos.xy) % vec2<f32>(4096.0);
+    let noise = fract(52.982918 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715)))) * 0.998;
+    let fill = floor(made + noise) / 255.0;
+    if (u.shape.z > 0.5) {
+        return vec4<f32>(fill.rgb * was.a + was.rgb * (1.0 - fill.a), was.a);
+    }
+    return over(was, fill);
+}
+
+// What an effect beside the clipped layers made (`source`), with what those made of the layer without it
+// (`other`) over it: that where it is as covered, and what is about it only where it isn't.
+@fragment
+fn fs_aside(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let made = textureLoad(source, p, 0);
+    let clipped = textureLoad(other, p, 0);
+    let more = max(made.a - clipped.a, 0.0) / max(made.a, 1e-6);
+    return clipped + made * more;
+}

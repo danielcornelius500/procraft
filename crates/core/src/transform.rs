@@ -1278,6 +1278,24 @@ pub fn mesh_handle_at(mesh: Vec<f32>, view: Vec<f32>, x: f32, y: f32, density: f
     }
 }
 
+impl CanvasSession {
+    /// Makes the last change taken back inside the open transform again. Returns the box; none with no
+    /// transform open.
+    pub fn transform_redo(&self) -> Option<TransformBox> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.transform.as_mut()?.redo();
+        st.show_transform();
+        self.shared.frame(st);
+        st.transform_box()
+    }
+
+    /// Whether the open transform has a change to undo, and one to redo.
+    pub fn transform_steps(&self) -> (bool, bool) {
+        self.shared.lock().transform.as_ref().map_or((false, false), |t| (t.can_undo(), t.can_redo()))
+    }
+}
+
 #[cfg(test)]
 mod handles {
     use super::*;

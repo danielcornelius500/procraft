@@ -7,16 +7,19 @@
 
 use std::sync::Arc;
 
+use procraft_engine::document::{LayerEffect, LayerFilter, LayerId, MOST_EFFECTS};
 use procraft_engine::geom::Vec2;
 use procraft_engine::view::View;
+use procraft_gpu::Filter;
+use procraft_gpu::adjusted::{self, kinds};
 
-use crate::CanvasSession;
 use crate::adjust::{
     ChromaticKind, GlitchKind, HalftoneKind, LiquifyBrush, LiquifyKind, MOTION_DRAG_PT, NoiseKind, PerspectiveKind,
     SwipeAdjustment,
 };
 use crate::adjust_menu::{Adjustment, adjustment_paintable, adjustment_pencil_amount};
 use crate::gradients::Gradients;
+use crate::{CanvasSession, State};
 
 /// Painted on, bloom starts smaller and burns more.
 const PENCIL_BLOOM_SIZE: f32 = 0.335;
@@ -543,6 +546,33 @@ impl Adjusting {
         self.undone.clear();
     }
 
+    /// `adjustment` open, its values where they start, its arrow the way `up` is.
+    fn begin(&mut self, adjustment: Adjustment, up: f32) {
+        self.open = Some(adjustment);
+        self.amount = if adjustment == Adjustment::GradientMap { 1.0 } else { 0.0 };
+        self.pencil = adjustment == Adjustment::Clone;
+        self.preview = false;
+        self.hsb = [0.5; 3];
+        self.balance = [0.5; 9];
+        self.curves = std::array::from_fn(|_| straight());
+        self.curve_channels = 4;
+        self.chroma_offset = (0.0, 0.0);
+        self.motion = (0.0, 0.0);
+        self.liquified = false;
+        self.touched = false;
+        self.forget_steps();
+        self.liquify_amount = 1.0;
+        self.puck = None;
+        self.puck_offset = None;
+        self.puck_lock = None;
+        self.puck_before.clear();
+        self.puck_after.clear();
+        self.perspective_kind = PerspectiveKind::Positional;
+        self.perspective = Perspective { origin: None, arrow: up };
+        self.perspective_before.clear();
+        self.perspective_after.clear();
+    }
+
     fn changed(&self) -> bool {
         match self.open {
             Some(Adjustment::Hsb) => self.hsb.iter().any(|&v| v != 0.5),
@@ -694,7 +724,8 @@ impl CanvasSession {
         if own && self.step_values(open, undo) {
             return Some(Some(crate::adjust_menu::adjustment_label(open)));
         }
-        if touched {
+        let effect = self.adjusts_effect();
+        if touched && !effect.is_some() {
             if !undo {
                 return Some(None);
             }
@@ -703,10 +734,13 @@ impl CanvasSession {
             return Some(Some(crate::adjust_menu::adjustment_label(open)));
         }
         let kept = self.adjusting(|a, _| (a.perspective_kind, a.perspective));
-        self.adjustment_end(false);
+        self.adjustment_end(touched);
         let name = step(self);
-        self.adjustment_start(open);
-        self.adjusting(|a, _| (a.perspective_kind, a.perspective) = kept);
+        // (one opened again to be changed might be gone now)
+        if effect == Some(None) || effect.is_none() {
+            self.adjustment_start(open);
+            self.adjusting(|a, _| (a.perspective_kind, a.perspective) = kept);
+        }
         Some(name)
     }
 
@@ -727,7 +761,7 @@ impl CanvasSession {
             Some((values, a.steps.is_empty()))
         });
         let Some((values, first)) = stepped else { return false };
-        if undo && first {
+        if undo && first && self.adjusts_effect().is_none() {
             let undone = self.adjusting(|a, _| std::mem::take(&mut a.undone));
             self.adjustment_again(open, false);
             let redraw = self.adjusting(|a, _| {
@@ -739,7 +773,7 @@ impl CanvasSession {
         } else {
             let redraw = self.adjusting(|a, _| {
                 a.set_values(values);
-                a.touched = true;
+                a.touched = !(undo && first);
                 a.redraw()
             });
             self.redraw_adjustment(redraw);
@@ -865,7 +899,7 @@ impl CanvasSession {
             Adjustment::Liquify => self.liquify_begin(),
             Adjustment::Clone => self.clone_begin(),
             Adjustment::Plugin => return self.plugin_filter_again(),
-            _ => self.adjust_begin(),
+            _ => self.effect_begin(None) || self.adjust_begin(),
         };
         if !begun {
             return false;
@@ -878,29 +912,7 @@ impl CanvasSession {
         }
         let up = self.shared.lock().canvas_angle(ARROW_UP);
         let redraw = self.adjusting(|a, _| {
-            a.open = Some(adjustment);
-            a.amount = if adjustment == Adjustment::GradientMap { 1.0 } else { 0.0 };
-            a.pencil = adjustment == Adjustment::Clone;
-            a.preview = false;
-            a.hsb = [0.5; 3];
-            a.balance = [0.5; 9];
-            a.curves = std::array::from_fn(|_| straight());
-            a.curve_channels = 4;
-            a.chroma_offset = (0.0, 0.0);
-            a.motion = (0.0, 0.0);
-            a.liquified = false;
-            a.touched = false;
-            a.forget_steps();
-            a.liquify_amount = 1.0;
-            a.puck = None;
-            a.puck_offset = None;
-            a.puck_lock = None;
-            a.puck_before.clear();
-            a.puck_after.clear();
-            a.perspective_kind = PerspectiveKind::Positional;
-            a.perspective = Perspective { origin: None, arrow: up };
-            a.perspective_before.clear();
-            a.perspective_after.clear();
+            a.begin(adjustment, up);
             // a gradient map and a glitch show at once
             if shows_as_it_opens(adjustment) { a.redraw() } else { Redraw::None }
         });
@@ -1163,6 +1175,9 @@ impl CanvasSession {
 
     /// Every value back to where the adjustment started.
     pub fn adjustment_reset(&self) {
+        if self.effect_restart() {
+            return;
+        }
         if let Some(open) = self.adjusting(|a, _| a.open) {
             self.adjustment_end(false);
             self.adjustment_start(open);
@@ -1171,6 +1186,10 @@ impl CanvasSession {
 
     /// Keeps what the adjustment did as one undo step and starts it again from there.
     pub fn adjustment_apply(&self) {
+        if self.adjusts_effect().is_some() {
+            self.adjustment_end(true);
+            return;
+        }
         match self.adjusting(|a, _| a.open) {
             // it draws as it opens: opened again, it would go over what it did
             Some(Adjustment::Plugin) => {
@@ -1195,6 +1214,9 @@ impl CanvasSession {
         if own && self.step_values(open, true) {
             return;
         }
+        if self.adjusts_effect().is_some() {
+            return;
+        }
         if changed {
             self.adjustment_again(open, false);
             return;
@@ -1210,7 +1232,8 @@ impl CanvasSession {
     /// brush goes shows it; back to the layer starts it again.
     pub fn adjustment_pencil(&self, pencil: bool) {
         let Some((open, was)) = self.adjusting(|a, _| a.open.map(|o| (o, a.pencil))) else { return };
-        if pencil == was || !adjustment_paintable(open) {
+        // (an effect opened again is the whole layer's)
+        if pencil == was || !adjustment_paintable(open) || matches!(self.adjusts_effect(), Some(Some(_))) {
             return;
         }
         if !pencil {
@@ -1505,6 +1528,393 @@ impl crate::State {
             .map(|inv| inv.apply(way) - inv.apply(Vec2::new(0.0, 0.0)))
             .filter(|d| d.is_finite() && d.length() > 0.0)
             .map_or(angle, |d| d.y.atan2(d.x))
+    }
+}
+
+impl Adjusting {
+    /// The adjustment open as an effect of a layer keeps it: its sliders, and what `filter` (what they
+    /// come to) says in canvas pixels. None for one that isn't kept so.
+    fn as_effect(&self, filter: &Filter) -> Option<LayerFilter> {
+        let mut out = LayerFilter::new(effect_kind(self.open?)?, []);
+        let mut set = |values: &[(&str, f32)]| values.iter().for_each(|(k, v)| _ = out.set(k, *v));
+        let amount = ("amount", self.amount);
+        match (self.open?, *filter) {
+            (Adjustment::Hsb, _) => {
+                let [h, s, b] = self.hsb;
+                set(&[("hue", h), ("saturation", s), ("brightness", b)]);
+            }
+            (Adjustment::ColorBalance, _) => {
+                adjusted::BALANCE_KEYS.iter().zip(self.balance).for_each(|(k, v)| set(&[(k, v)]));
+            }
+            (Adjustment::Curves, _) => {
+                for (n, points) in self.curves.iter().take(4).enumerate() {
+                    let numbers: Vec<f32> = points.iter().flat_map(|&(x, y)| [x, y]).collect();
+                    out.set_table(&format!("curves.{n}"), &numbers);
+                }
+            }
+            (Adjustment::GradientMap, _) => {
+                set(&[amount]);
+                let list = self.gradient_list();
+                out.set_table("gradient", &Gradients::map_stops(list.get(self.gradient)?));
+            }
+            (Adjustment::MotionBlur, Filter::Motion { along: [x, y] }) => {
+                set(&[("amount", (x.hypot(y) / adjusted::MOTION_LENGTH).clamp(0.0, 1.0)), ("angle", y.atan2(x))]);
+            }
+            (Adjustment::PerspectiveBlur, Filter::Zoom { centre: [x, y], .. }) => {
+                let kind = self.perspective_kind as u32 as f32;
+                set(&[amount, ("kind", kind), ("touch_x", x), ("touch_y", y), ("arrow", self.perspective.arrow)]);
+            }
+            (Adjustment::Noise, _) => {
+                let [scale, octaves, turbulence] = self.noise;
+                let on = |v: bool| if v { 1.0 } else { 0.0 };
+                set(&[amount, ("kind", self.noise_kind as u32 as f32), ("scale", scale), ("octaves", octaves)]);
+                set(&[("turbulence", turbulence), ("multi", on(self.noise_multi)), ("added", on(self.noise_added))]);
+            }
+            (Adjustment::Bloom, _) => {
+                let [transition, size, burn] = self.bloom;
+                set(&[amount, ("transition", transition), ("spread", size), ("burn", burn)]);
+            }
+            (Adjustment::Halftone, _) => set(&[amount, ("kind", self.halftone_kind as u32 as f32)]),
+            (Adjustment::ChromaticAberration, Filter::Chromatic { offset: [x, y], .. }) => {
+                let [a, b] = self.chroma.get(self.chroma_kind as usize).copied().unwrap_or_default();
+                let kind = self.chroma_kind as u32 as f32;
+                set(&[amount, ("kind", kind), ("offset_x", x), ("offset_y", y), ("a", a), ("b", b)]);
+            }
+            (Adjustment::Glitch, Filter::Glitch { kind, values: [v0, v1, v2], zoom, seed, .. }) => {
+                set(&[
+                    amount,
+                    ("kind", kind as f32),
+                    ("v0", v0),
+                    ("v1", v1),
+                    ("v2", v2),
+                    ("zoom", zoom),
+                    ("seed", seed),
+                ]);
+            }
+            _ => set(&[amount]),
+        }
+        Some(out)
+    }
+
+    /// `kept` open to be changed, its sliders as they are kept; `window` turns a way across the canvas
+    /// into one across the window, and `drag` is how far a drag there goes for all of a motion blur.
+    fn as_kept(&mut self, kept: &LayerFilter, up: f32, window: impl Fn(Vec2) -> Vec2, drag: f32) -> bool {
+        let Some(open) = effect_adjustment(&kept.filter) else { return false };
+        self.begin(open, up);
+        let v = |key: &str, none: f32| kept.value(key).unwrap_or(none);
+        let kind = v("kind", 0.0).max(0.0) as usize;
+        self.amount = v("amount", 0.0).clamp(0.0, 1.0);
+        match open {
+            Adjustment::Hsb => self.hsb = ["hue", "saturation", "brightness"].map(|k| v(k, 0.5)),
+            Adjustment::ColorBalance => self.balance = adjusted::BALANCE_KEYS.map(|k| v(k, 0.5)),
+            Adjustment::Curves => {
+                for (n, curve) in self.curves.iter_mut().take(4).enumerate() {
+                    let numbers = kept.table(&format!("curves.{n}")).unwrap_or_default();
+                    let points: Vec<(f32, f32)> = numbers.as_chunks::<2>().0.iter().map(|&[x, y]| (x, y)).collect();
+                    *curve = if points.len() < 2 { straight() } else { points };
+                }
+            }
+            Adjustment::GradientMap => {
+                let numbers = kept.table("gradient").unwrap_or_default();
+                let same = |g: &crate::gradients::GradientInfo| {
+                    let stops = Gradients::map_stops(g);
+                    stops.len() == numbers.len() && stops.iter().zip(numbers).all(|(a, b)| (a - b).abs() < 1e-3)
+                };
+                self.gradient = self.gradient_list().iter().position(same).unwrap_or(self.gradient);
+            }
+            Adjustment::MotionBlur => {
+                let angle = v("angle", 0.0);
+                let way = window(Vec2::new(angle.cos(), angle.sin()));
+                let along = way * (self.amount * drag / way.length().max(1e-6));
+                self.motion = (along.x, along.y);
+            }
+            Adjustment::PerspectiveBlur => {
+                self.perspective_kind =
+                    if kind == 1 { PerspectiveKind::Directional } else { PerspectiveKind::Positional };
+                let origin = kept.value("touch_x").zip(kept.value("touch_y")).map(|(x, y)| Vec2::new(x, y));
+                self.perspective = Perspective { origin, arrow: v("arrow", up) };
+            }
+            Adjustment::Noise => {
+                self.noise_kind = [NoiseKind::Clouds, NoiseKind::Billows, NoiseKind::Ridges]
+                    .get(kind)
+                    .copied()
+                    .unwrap_or(self.noise_kind);
+                self.noise = [v("scale", 0.0), v("octaves", 0.0), v("turbulence", 0.7)];
+                (self.noise_multi, self.noise_added) = (v("multi", 0.0) >= 0.5, v("added", 1.0) >= 0.5);
+            }
+            Adjustment::Bloom => self.bloom = [v("transition", 1.0), v("spread", 0.3), v("burn", 0.35)],
+            Adjustment::Halftone => {
+                let ways = [HalftoneKind::FullColor, HalftoneKind::ScreenPrint, HalftoneKind::Newspaper];
+                self.halftone_kind = ways.get(kind).copied().unwrap_or(self.halftone_kind);
+            }
+            Adjustment::ChromaticAberration => {
+                self.chroma_kind = if kind == 1 { ChromaticKind::Displace } else { ChromaticKind::Perspective };
+                if let Some(sliders) = self.chroma.get_mut(self.chroma_kind as usize) {
+                    *sliders = [v("a", 0.0), v("b", 0.0)];
+                }
+                let offset = window(Vec2::new(v("offset_x", 0.0), v("offset_y", 0.0)));
+                self.chroma_offset = (offset.x, offset.y);
+            }
+            Adjustment::Glitch => {
+                let ways = [GlitchKind::Artifact, GlitchKind::Wave, GlitchKind::Signal, GlitchKind::Diverge];
+                self.glitch_kind = ways.get(kind).copied().unwrap_or(GlitchKind::Artifact);
+                let mut values = vec![v("v0", 0.0), v("v1", 0.0)];
+                if self.glitch_kind == GlitchKind::Diverge {
+                    values.push(v("v2", 0.0));
+                }
+                values.push(v("zoom", 1.0));
+                if let Some(sliders) = self.glitch.get_mut(self.glitch_kind as usize) {
+                    *sliders = values;
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+/// The name each adjustment is kept under as an effect.
+const EFFECT_KINDS: [(Adjustment, &str); 13] = [
+    (Adjustment::Hsb, kinds::HSB),
+    (Adjustment::ColorBalance, kinds::BALANCE),
+    (Adjustment::Curves, kinds::CURVES),
+    (Adjustment::GradientMap, kinds::GRADIENT),
+    (Adjustment::GaussianBlur, kinds::GAUSSIAN),
+    (Adjustment::MotionBlur, kinds::MOTION),
+    (Adjustment::PerspectiveBlur, kinds::PERSPECTIVE),
+    (Adjustment::Noise, kinds::NOISE),
+    (Adjustment::Sharpen, kinds::SHARPEN),
+    (Adjustment::Bloom, kinds::BLOOM),
+    (Adjustment::Glitch, kinds::GLITCH),
+    (Adjustment::Halftone, kinds::HALFTONE),
+    (Adjustment::ChromaticAberration, kinds::CHROMATIC),
+];
+
+pub(crate) fn effect_kind(adjustment: Adjustment) -> Option<&'static str> {
+    EFFECT_KINDS.iter().find(|(a, _)| *a == adjustment).map(|(_, kind)| *kind)
+}
+
+/// The adjustment effect `kind` is, if it is one.
+pub fn effect_adjustment(kind: &str) -> Option<Adjustment> {
+    EFFECT_KINDS.iter().find(|(_, k)| *k == kind).map(|(a, _)| *a)
+}
+
+/// An adjustment open as an effect of a layer, a new one or one it has: nothing of the document
+/// changes until it ends.
+pub(crate) struct EffectEdit {
+    layer: LayerId,
+    effect: Option<u32>,
+    /// As it is set now; none while it is as it was.
+    now: Option<LayerFilter>,
+}
+
+impl EffectEdit {
+    /// `effects`, the layer's, with this one as it is set now; or as if it weren't there.
+    fn among(&self, effects: &[LayerEffect], shown: bool) -> Vec<LayerEffect> {
+        let mut all = effects.to_vec();
+        match (self.effect.and_then(|id| all.iter_mut().find(|e| e.id == id)), &self.now) {
+            (Some(e), now) => {
+                if let Some(now) = now {
+                    e.filter = now.clone();
+                }
+                e.on = shown;
+            }
+            (None, Some(now)) if shown => {
+                all.push(LayerEffect::new(u32::MAX, now.clone()));
+            }
+            _ => {}
+        }
+        all
+    }
+}
+
+/// Whether `kept` leaves everything as it is.
+fn idle(kept: &LayerFilter) -> bool {
+    match effect_adjustment(&kept.filter) {
+        Some(Adjustment::Hsb | Adjustment::ColorBalance) => kept.values.values().all(|v| *v == 0.5),
+        Some(Adjustment::Curves) => kept.tables.values().all(|t| t.as_slice() == [0.0, 0.0, 1.0, 1.0]),
+        _ => kept.value("amount").is_none_or(|v| v <= 0.0),
+    }
+}
+
+impl State {
+    /// What the adjustment open as an effect comes to, shown; false where none is.
+    pub(crate) fn show_effect_edit(&mut self, filter: &Filter) -> bool {
+        let Some(edit) = self.effect_edit.as_mut() else { return false };
+        let Some(layer) = self.doc.layer(edit.layer) else { return true };
+        let Some(mut made) = self.adjust.as_effect(filter) else { return true };
+        if layer.alpha_lock {
+            made.set("within", 1.0);
+        }
+        // (a glitch goes on with the pattern it began with)
+        let was = layer.effects.iter().find(|e| Some(e.id) == edit.effect).map(|e| &e.filter);
+        if let Some(seed) = edit.now.as_ref().or(was).and_then(|f| f.value("seed")) {
+            made.set("seed", seed);
+        }
+        edit.now = Some(made);
+        let effects = edit.among(&layer.effects, !self.adjust.previewing());
+        if let Some(canvas) = self.canvas.as_mut() {
+            canvas.show_effects(edit.layer, Some(effects));
+        }
+        true
+    }
+
+    /// The layer shown without the adjustment open as an effect (`original`), or with it.
+    pub(crate) fn preview_effect_edit(&mut self, original: bool) -> bool {
+        let Some(edit) = self.effect_edit.as_ref() else { return false };
+        if let (Some(layer), Some(canvas)) = (self.doc.layer(edit.layer), self.canvas.as_mut()) {
+            canvas.show_effects(edit.layer, Some(edit.among(&layer.effects, !original)));
+        }
+        true
+    }
+
+    /// Ends the adjustment open as an effect: `commit` keeps it, a step, else the layer is as it was;
+    /// false where none is.
+    pub(crate) fn end_effect_edit(&mut self, commit: bool) -> bool {
+        let Some(edit) = self.effect_edit.take() else { return false };
+        self.adjusting = false;
+        self.effect_kept = edit.effect.map(|e| (edit.layer, e));
+        if let Some(now) = edit.now.filter(|now| commit && (edit.effect.is_some() || !idle(now))) {
+            let before = self.doc.clone();
+            let name = effect_adjustment(&now.filter).map(crate::adjust_menu::adjustment_label);
+            let kept = match edit.effect {
+                Some(id) => self.doc.effect_mut(edit.layer, id).filter(|e| e.filter != now || !e.on).map(|e| {
+                    (e.filter, e.on) = (now, true);
+                    id
+                }),
+                None => self.doc.add_effect(edit.layer, now),
+            };
+            if let (Some(id), Some(canvas)) = (kept, self.canvas.as_mut()) {
+                self.effect_kept = Some((edit.layer, id));
+                canvas.name_next_step(name.as_deref().unwrap_or("adjustment"));
+                canvas.record_document(before);
+            }
+        }
+        if let Some(canvas) = self.canvas.as_mut() {
+            canvas.show_effects(edit.layer, None);
+        }
+        true
+    }
+}
+
+impl CanvasSession {
+    /// Whether the adjustments are kept as effects of the layer they are made on, to be changed later
+    /// (off at first: the apps without a list of effects draw them into the layer). One painted on, or
+    /// made with something selected, is drawn into the layer all the same.
+    pub fn set_adjust_as_effects(&self, on: bool) {
+        self.shared.lock().adjust_as_effects = on;
+    }
+
+    /// The effect being changed where the adjustment open is one, inside: which, or none for a new one.
+    pub fn adjusts_effect(&self) -> Option<Option<u32>> {
+        self.shared.lock().effect_edit.as_ref().map(|e| e.effect)
+    }
+
+    /// The layer and effect the last adjustment to end as an effect was, once.
+    pub fn take_effect_kept(&self) -> Option<(u64, u32)> {
+        self.shared.lock().effect_kept.take().map(|(layer, id)| (layer.0, id))
+    }
+
+    /// Opens the current layer's effect `effect`, or a new one, to be set as an adjustment is; false
+    /// where the layer can't have one.
+    fn effect_begin(&self, effect: Option<u32>) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.finish_stroke();
+        st.settle();
+        let id = st.doc.current();
+        let Some(layer) = st.doc.layer(id) else { return false };
+        let room =
+            effect.is_some() || (st.adjust_as_effects && st.selection.is_none() && layer.effects.len() < MOST_EFFECTS);
+        if !room || !layer.visible || st.scene.is_some() || st.doc.is_locked(id) || !st.doc.takes_effects(id) {
+            return false;
+        }
+        st.adjusting = true;
+        st.last_filter = None;
+        st.adjust_dragged = false;
+        st.filter_smaller = false;
+        st.effect_edit = Some(EffectEdit { layer: id, effect, now: None });
+        true
+    }
+
+    /// Opens layer `layer`'s effect `effect`, one of the adjustments, in the adjustment's own panel, as
+    /// it is set.
+    pub fn edit_adjust_effect(&self, layer: u64, effect: u32) -> bool {
+        self.adjustment_end(true);
+        let current = self.shared.lock().doc.current();
+        if current != LayerId(layer) {
+            self.select_layer(layer);
+        }
+        let kept = {
+            let st = self.shared.lock();
+            let of = st.doc.layer(LayerId(layer)).filter(|_| st.doc.current() == LayerId(layer));
+            of.and_then(|l| l.effects.iter().find(|e| e.id == effect)).map(|e| e.filter.clone())
+        };
+        let Some(kept) = kept.filter(|f| effect_adjustment(&f.filter).is_some()) else { return false };
+        if !self.effect_begin(Some(effect)) {
+            return false;
+        }
+        let mut st = self.shared.lock();
+        let (up, view, drag) = (st.canvas_angle(ARROW_UP), st.view, MOTION_DRAG_PT * st.display_scale);
+        let window =
+            |way: Vec2| view.map_or(way, |v| v.to_screen().apply(way) - v.to_screen().apply(Vec2::new(0.0, 0.0)));
+        st.adjust.as_kept(&kept, up, window, drag)
+    }
+
+    /// The amount of the adjustment open set to `amount` (0..1): a motion blur along the way it goes, or across,
+    /// and fringes displaced the way they are, or across.
+    pub fn adjustment_amount(&self, amount: f32) {
+        let amount = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { return };
+        let whole = MOTION_DRAG_PT * self.shared.lock().display_scale;
+        let far = |(x, y): (f32, f32), to: f32| {
+            let now = x.hypot(y);
+            if now > 1e-3 { (x * to / now, y * to / now) } else { (to, 0.0) }
+        };
+        let (open, motion, displacing) = self.adjusting(|a, _| (a.open, a.motion, a.displacing()));
+        if open == Some(Adjustment::MotionBlur) {
+            let (x, y) = far(motion, amount * whole);
+            self.adjustment_motion(x, y);
+            return;
+        }
+        self.change_adjustment(|a, (w, h)| {
+            if displacing {
+                a.chroma_offset = far(a.chroma_offset, amount * w.min(h) as f32 / 4.0);
+            }
+            a.amount = amount;
+            // (a number typed is a step of its own)
+            a.last = None;
+            Control::Amount
+        });
+    }
+
+    /// The adjustment open as an effect with its sliders where they start; false where none is.
+    fn effect_restart(&self) -> bool {
+        if self.adjusts_effect().is_none() {
+            return false;
+        }
+        let up = self.shared.lock().canvas_angle(ARROW_UP);
+        let redraw = self.adjusting(|a, _| {
+            let Some(open) = a.open else { return Redraw::None };
+            a.begin(open, up);
+            a.redraw()
+        });
+        self.redraw_adjustment(redraw);
+        true
+    }
+
+    /// The adjustment open as an effect is painted on: from here it is drawn into the layer.
+    pub(crate) fn paint_effect_edit(&self) {
+        let new = {
+            let mut st = self.shared.lock();
+            let new = st.effect_edit.as_ref().is_some_and(|e| e.effect.is_none());
+            if new {
+                st.end_effect_edit(false);
+            }
+            new
+        };
+        if new && !self.adjust_begin() {
+            log::warn!("the layer can't be painted on with an adjustment");
+        }
     }
 }
 

@@ -9,9 +9,11 @@
 //! pixel counts into how far a change reaches (`Canvas::filter_reach`), as a filter layer's does.
 
 use procraft_engine::array;
-use procraft_engine::document::{Document, LayerEffect, LayerFilter, LayerId};
+use procraft_engine::document::{Document, EffectClip, LayerEffect, LayerFilter, LayerId};
 use procraft_engine::geom::IRect;
+use procraft_engine::gradient_fill::{self, Gradient};
 
+use super::adjust_effects::{is_adjustment, kinds};
 use super::filter_layers::{FilterTable, draw_in_pieces};
 use super::plugin_filter::PROBE_SIZE;
 use super::{
@@ -30,6 +32,8 @@ pub enum OwnEffect {
     InnerGlow,
     Outline,
     ColorFill,
+    /// A gradient behind the paint, or in its shape ([`Gradient::kept`]).
+    GradientFill,
     Blur,
     /// The paint repeated, as [`procraft_engine::array::Array`] sets the copies out.
     Array,
@@ -41,13 +45,14 @@ pub enum OwnEffect {
 pub const EFFECT_VALUES: [&str; 8] = ["red", "green", "blue", "strength", "distance", "angle", "size", "inside"];
 
 impl OwnEffect {
-    pub const ALL: [OwnEffect; 8] = [
+    pub const ALL: [OwnEffect; 9] = [
         OwnEffect::DropShadow,
         OwnEffect::InnerShadow,
         OwnEffect::OuterGlow,
         OwnEffect::InnerGlow,
         OwnEffect::Outline,
         OwnEffect::ColorFill,
+        OwnEffect::GradientFill,
         OwnEffect::Blur,
         OwnEffect::Array,
     ];
@@ -60,6 +65,7 @@ impl OwnEffect {
             OwnEffect::InnerGlow => "effect.inner_glow",
             OwnEffect::Outline => "effect.outline",
             OwnEffect::ColorFill => "effect.color_fill",
+            OwnEffect::GradientFill => gradient_fill::EFFECT,
             OwnEffect::Blur => "effect.blur",
             OwnEffect::Array => array::EFFECT,
         }
@@ -69,12 +75,6 @@ impl OwnEffect {
         OwnEffect::ALL.into_iter().find(|e| e.name() == name)
     }
 
-    /// Whether it goes about the layer's shape, with what is clipped to the layer, rather than
-    /// changing its paint.
-    fn about_shape(self) -> bool {
-        !matches!(self, OwnEffect::Blur)
-    }
-
     /// How far from a pixel it reads, with `v`'s values; none: anywhere.
     fn reach(self, v: &Values) -> Option<u32> {
         let r = match self {
@@ -82,7 +82,7 @@ impl OwnEffect {
             OwnEffect::DropShadow | OwnEffect::InnerShadow => v.size + v.offset[0].abs().max(v.offset[1].abs()) + 1.0,
             OwnEffect::OuterGlow | OwnEffect::InnerGlow | OwnEffect::Blur => v.size + 1.0,
             OwnEffect::Outline => v.size.max(3.0) + 2.0,
-            OwnEffect::ColorFill => 0.0,
+            OwnEffect::ColorFill | OwnEffect::GradientFill => 0.0,
         };
         Some(r.ceil() as u32)
     }
@@ -128,6 +128,8 @@ pub(super) struct EffectPipelines {
     outline: wgpu::RenderPipeline,
     cast: wgpu::RenderPipeline,
     colour: wgpu::RenderPipeline,
+    gradient: wgpu::RenderPipeline,
+    aside: wgpu::RenderPipeline,
     copy: wgpu::RenderPipeline,
 }
 
@@ -147,6 +149,8 @@ impl EffectPipelines {
             outline: make("fs_outline"),
             cast: make("fs_cast"),
             colour: make("fs_colour"),
+            gradient: make("fs_gradient_fill"),
+            aside: make("fs_aside"),
             copy: strip_pipeline(
                 gpu,
                 layout,
@@ -201,6 +205,8 @@ pub(super) struct Effects {
     pair: [OnDemand; 2],
     /// What an effect's own passes leave for its last.
     between: [OnDemand; 2],
+    /// What effects beside the clipped layers made, and it with those layers.
+    aside: [OnDemand; 2],
     passes: std::sync::OnceLock<EffectPipelines>,
     /// Layers shown with these effects in place of their own, while those are being set.
     pub(super) instead: std::collections::HashMap<LayerId, Vec<LayerEffect>>,
@@ -212,17 +218,18 @@ impl Effects {
         Effects {
             pair: [made("layer effect"), made("layer effect 2")],
             between: [made("layer effect pass"), made("layer effect pass 2")],
+            aside: [made("layer effect aside"), made("layer effect aside 2")],
             passes: std::sync::OnceLock::new(),
             instead: std::collections::HashMap::new(),
         }
     }
 
     pub(super) fn let_go(&mut self) {
-        self.pair.iter_mut().chain(&mut self.between).for_each(OnDemand::let_go);
+        self.pair.iter_mut().chain(&mut self.between).chain(&mut self.aside).for_each(OnDemand::let_go);
     }
 
     pub(super) fn made(&self) -> impl Iterator<Item = &wgpu::Texture> {
-        self.pair.iter().chain(&self.between).filter_map(OnDemand::made)
+        self.pair.iter().chain(&self.between).chain(&self.aside).filter_map(OnDemand::made)
     }
 
     /// The pair, for the layer to be drawn into as onto any stack.
@@ -234,15 +241,25 @@ impl Effects {
 
 /// The most uniform slots a composite of a layer with `effects` takes beyond those of one without.
 pub(super) fn slots(effects: &[LayerEffect]) -> usize {
-    // (three passes at most, and one that mixes what they make)
-    if effects.is_empty() { 0 } else { 2 + 4 * effects.len() }
+    // (three passes at most, a blurred adjustment's eight, and one that mixes what they make)
+    let of = |e: &LayerEffect| if is_adjustment(&e.filter.filter) { 10 } else { 4 };
+    if effects.is_empty() { 0 } else { 4 + effects.iter().map(of).sum::<usize>() }
 }
 
-/// Which of a layer's effects change its paint before what is clipped to it goes on, and which come
-/// after, about the shape the two make: from the first of those (a shadow, an outline) up.
-pub(super) fn parted(effects: &[LayerEffect]) -> (&[LayerEffect], &[LayerEffect]) {
-    let about = |e: &LayerEffect| e.shows() && OwnEffect::named(&e.filter.filter).is_some_and(OwnEffect::about_shape);
-    effects.split_at(effects.iter().position(about).unwrap_or(effects.len()))
+/// How effect `e` goes with the layers clipped to its layer: as it is set, or as is usual for its kind.
+/// What is about the paint goes over them; what changes it, under.
+pub fn clip_way(e: &LayerEffect) -> EffectClip {
+    use OwnEffect::{DropShadow, InnerGlow, InnerShadow, OuterGlow, Outline};
+    match (e.clip, OwnEffect::named(&e.filter.filter)) {
+        (EffectClip::Usual, Some(DropShadow | InnerShadow | OuterGlow | InnerGlow | Outline)) => EffectClip::Over,
+        (EffectClip::Usual, _) => EffectClip::Under,
+        (way, _) => way,
+    }
+}
+
+/// Those of `effects` that go `way` with the layers clipped to theirs, in their order.
+pub(super) fn going(effects: &[LayerEffect], way: EffectClip) -> Vec<LayerEffect> {
+    effects.iter().filter(|e| e.shows() && clip_way(e) == way).cloned().collect()
 }
 
 impl Canvas {
@@ -284,7 +301,8 @@ impl Canvas {
     }
 
     fn effect_shows(&self, e: &LayerEffect) -> bool {
-        e.shows() && (OwnEffect::named(&e.filter.filter).is_some() || self.layer_filters.contains_key(&e.filter.filter))
+        let kind = &e.filter.filter;
+        e.shows() && (OwnEffect::named(kind).is_some() || is_adjustment(kind) || self.layer_filters.contains_key(kind))
     }
 
     /// How far a change to a layer reaches through its effects, canvas pixels; none: anywhere.
@@ -293,6 +311,7 @@ impl Canvas {
         for e in effects.iter().filter(|e| e.shows()) {
             let reach = match OwnEffect::named(&e.filter.filter) {
                 Some(own) => own.reach(&Values::of(&e.filter))?,
+                None if is_adjustment(&e.filter.filter) => self.adjustment_reach(&e.filter)?,
                 None => match self.layer_filters.get(&e.filter.filter) {
                     Some(program) => program.reach_of(&e.filter)?,
                     None => 0,
@@ -333,7 +352,10 @@ impl Canvas {
             // (one that shows in part is drawn aside, then mixed with what it was made of)
             let drawn = if part < 1.0 { self.filter_out.get(gpu).1 } else { target };
             match OwnEffect::named(&effect.filter.filter) {
-                Some(own) => self.own_effect(gpu, encoder, uniforms, rects, own, &effect.filter, now, drawn),
+                Some(own) => self.own_effect(gpu, encoder, uniforms, rects, own, (layer, effect), now, drawn),
+                None if is_adjustment(&effect.filter.filter) => {
+                    self.adjust_effect(gpu, encoder, uniforms, rects, (layer, effect), now, drawn);
+                }
                 None => self.filter_effect(gpu, encoder, uniforms, rects, (layer, effect), now, drawn),
             }
             if part < 1.0 {
@@ -389,13 +411,24 @@ impl Canvas {
         uniforms: &mut UniformData,
         rects: &[IRect],
         own: OwnEffect,
-        filter: &LayerFilter,
+        (layer, effect): (LayerId, &LayerEffect),
         from: &wgpu::TextureView,
         target: &wgpu::TextureView,
     ) {
         let passes = self.effects.passes.get_or_init(|| EffectPipelines::new(gpu, &self.pipelines.filter_layout));
+        let filter = &effect.filter;
         if own == OwnEffect::Array {
             self.copies(gpu, encoder, uniforms, &passes.copy, filter, from, target);
+            return;
+        }
+        if own == OwnEffect::GradientFill {
+            let (Some((g, inside)), Some(table)) = (Gradient::kept(filter), self.effect_table((layer, effect.id)))
+            else {
+                return;
+            };
+            let shape = [g.kind as u8 as f32, g.ends as u8 as f32, if inside { 1.0 } else { 0.0 }, 0.0];
+            let values = ([g.from.x, g.from.y, g.to.x, g.to.y], shape);
+            self.effect_pass(gpu, encoder, uniforms, rects, &passes.gradient, [from, table], target, values);
             return;
         }
         let v = Values::of(filter);
@@ -445,8 +478,69 @@ impl Canvas {
                 pass(&passes.outline, from, one, target, [0.0, inside, 0.0, 0.0]);
             }
             OwnEffect::ColorFill => pass(&passes.colour, from, none, target, across),
-            OwnEffect::Array => {}
+            OwnEffect::Array | OwnEffect::GradientFill => {}
         }
+    }
+
+    /// One pass of an effect's over `views` into `target`, given `values`.
+    #[allow(clippy::too_many_arguments)]
+    fn effect_pass(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        rects: &[IRect],
+        pipeline: &wgpu::RenderPipeline,
+        [source, other]: [&wgpu::TextureView; 2],
+        target: &wgpu::TextureView,
+        (a, b): ([f32; 4], [f32; 4]),
+    ) {
+        let size = [self.width as f32, self.height as f32, 0.0, 0.0];
+        let offset = uniforms.push(&FilterUniform { a, b, size, c: [0.0; 4] });
+        let bind = self.filter_source_with(&gpu.device, source, other);
+        let nothing = self.filter_before(&gpu.device, None);
+        let mut pass = render_pass(encoder, "layer effect", target, wgpu::LoadOp::Load);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+        pass.set_bind_group(2, &nothing, &[]);
+        draw_within(&mut pass, rects);
+    }
+
+    /// Base `layer` of a clipping group, drawn into `view`, run through `effects`, those beside what is
+    /// clipped to it, and kept for [`Canvas::with_aside`]: what is clipped to it goes on `view` meanwhile.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn keep_aside<'a>(
+        &'a self,
+        gpu: &'a Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        rects: &[IRect],
+        layer: LayerId,
+        effects: &[LayerEffect],
+        view: &'a wgpu::TextureView,
+    ) {
+        let made = self.run_effects(gpu, encoder, uniforms, rects, layer, effects, view, None);
+        let passes = self.effects.passes.get_or_init(|| EffectPipelines::new(gpu, &self.pipelines.filter_layout));
+        let kept = self.effects.aside[0].get(gpu).1;
+        // (nothing clipped yet: as it is)
+        self.effect_pass(gpu, encoder, uniforms, rects, &passes.aside, [made, made], kept, ([0.0; 4], [0.0; 4]));
+    }
+
+    /// What [`Canvas::keep_aside`] kept, with `view`, the group without it, over it.
+    pub(super) fn with_aside<'a>(
+        &'a self,
+        gpu: &'a Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        rects: &[IRect],
+        view: &wgpu::TextureView,
+    ) -> &'a wgpu::TextureView {
+        let passes = self.effects.passes.get_or_init(|| EffectPipelines::new(gpu, &self.pipelines.filter_layout));
+        let [kept, with] = &self.effects.aside;
+        let (kept, with) = (kept.get(gpu).1, with.get(gpu).1);
+        self.effect_pass(gpu, encoder, uniforms, rects, &passes.aside, [kept, view], with, ([0.0; 4], [0.0; 4]));
+        with
     }
 
     /// The copies of `from` array `filter` sets out, each over those before it, the first where it is,
@@ -508,7 +602,7 @@ impl Canvas {
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
         doc: &Document,
-        layer: LayerId,
+        (layer, only): (LayerId, Option<u32>),
     ) -> Option<super::Snapshot> {
         let settings = doc.layer(layer)?;
         let target = self.layers.get(&layer)?;
@@ -518,7 +612,9 @@ impl Canvas {
             self.redraw_in_place(gpu, encoder, uniforms, layer, mask, 1.0)?;
         }
         let full = self.full();
-        let made = self.run_effects(gpu, encoder, uniforms, &[full], layer, &settings.effects, &target.view, None);
+        let effects: Vec<LayerEffect> =
+            settings.effects.iter().filter(|e| only.is_none_or(|id| id == e.id)).cloned().collect();
+        let made = self.run_effects(gpu, encoder, uniforms, &[full], layer, &effects, &target.view, None);
         // which texture that is
         let pair = self.effects.pair.iter().find(|t| t.made.get().is_some_and(|(_, view)| std::ptr::eq(view, made)));
         if let Some(texture) = pair.and_then(OnDemand::made) {
@@ -530,14 +626,16 @@ impl Canvas {
 
     /// The lists the editors of `doc`'s layers' effects set (curves, a gradient), each with the
     /// layer and the effect it is for.
-    pub(super) fn effect_tables<'d>(
-        &self,
-        doc: &'d Document,
-    ) -> Vec<((LayerId, u32), &'d LayerFilter, String, FilterTable)> {
-        let of = |id: LayerId, e: &'d LayerEffect| {
-            let (key, table) = self.layer_filters.get(&e.filter.filter)?.table.clone()?;
-            Some(((id, e.id), &e.filter, key, table))
+    pub(super) fn effect_tables(&self, doc: &Document) -> Vec<((LayerId, u32), LayerFilter, String, FilterTable)> {
+        let of = |id: LayerId, e: &LayerEffect| {
+            let (key, table) = match e.filter.filter.as_str() {
+                kinds::CURVES => ("curves".to_owned(), FilterTable::AllCurves),
+                gradient_fill::EFFECT => ("stops".to_owned(), FilterTable::Fill),
+                kinds::GRADIENT => ("gradient".to_owned(), FilterTable::Tones),
+                kind => self.layer_filters.get(kind)?.table.clone()?,
+            };
+            Some(((id, e.id), e.filter.clone(), key, table))
         };
-        doc.layers().iter().flat_map(|l| l.effects.iter().filter_map(move |e| of(l.id, e))).collect()
+        doc.layers().iter().flat_map(|l| self.effects_of(l).iter().filter_map(move |e| of(l.id, e))).collect()
     }
 }

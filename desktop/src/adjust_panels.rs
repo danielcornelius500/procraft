@@ -253,6 +253,15 @@ pub struct Toolbars {
 }
 
 impl Toolbars {
+    /// The library of gradients stepped back (`undo`) or on, while it shows; false with no more.
+    pub fn step(&mut self, session: &CanvasSession, gradients: &procraft_core::Gradients, undo: bool) -> bool {
+        self.gradient_map.step(session, gradients, undo)
+    }
+
+    pub fn steps_left(&self) -> (bool, bool) {
+        self.gradient_map.steps_left()
+    }
+
     /// The open adjustment's toolbar, if it has one.
     pub fn show(
         &mut self,

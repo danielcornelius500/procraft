@@ -242,6 +242,11 @@ impl Gradients {
 }
 
 impl Gradients {
+    /// The library as it was, `list`.
+    pub fn put_back(&self, list: Vec<GradientInfo>) {
+        self.change(|now| *now = list);
+    }
+
     fn kept(&self) -> std::sync::MutexGuard<'_, Vec<GradientInfo>> {
         self.library.list()
     }

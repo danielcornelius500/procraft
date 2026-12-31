@@ -641,15 +641,9 @@ impl AnimatedExport {
                 Weight::Regular,
                 argb(ROW_INK),
             );
-            text(
-                ui.painter(),
-                pos2(row.right() - 16.0, row.top() + 6.0),
-                Align2::RIGHT_TOP,
-                &value,
-                17.0,
-                Weight::Regular,
-                argb(ROW_INK),
-            );
+            let at = pos2(row.right() - 16.0, row.top() + 17.0);
+            let typed = crate::type_number::reading(ui, ("turntable number", k), at, &value, 17.0, argb(ROW_INK)).1;
+            let typed = typed.map(|n| if k == 0 { (n - 0.5) / 4.5 } else { n / 100.0 }.clamp(0.0, 1.0));
             let slider =
                 Rect::from_min_max(pos2(row.left(), row.bottom() - 8.0 - 28.0), pos2(row.right(), row.bottom() - 8.0));
             let (x0, x1, cy) = (slider.left() + 16.0, slider.right() - 16.0, slider.center().y);
@@ -663,8 +657,8 @@ impl AnimatedExport {
             ui.painter().rect_filled(Rect::from_center_size(pos2(x, cy), vec2(26.0, 16.0)), 8.0, Color32::WHITE);
             let response = ui.interact(slider, ui.scope_id().with(("turntable slider", k)), Sense::click_and_drag());
             let by = crate::look::dragged_by(&mut self.held, &response);
-            if by != 0.0 {
-                let v = (fraction + by / (x1 - x0)).clamp(0.0, 1.0);
+            if by != 0.0 || typed.is_some() {
+                let v = typed.unwrap_or((fraction + by / (x1 - x0)).clamp(0.0, 1.0));
                 match k {
                     0 => t.seconds = 0.5 + v * 4.5,
                     1 => t.zoom = v,

@@ -1284,6 +1284,24 @@ impl CanvasSession {
     }
 }
 
+impl CanvasSession {
+    /// The brush open in the studio as it is now, for its undo to go back to (without its sample stroke, or
+    /// the reset point, which stays as it is made).
+    pub fn studio_state(&self) -> Option<Box<Brush>> {
+        self.shared.studio_read(|b| Box::new(Brush { thumbnail: None, reset_point: None, ..b.whole.clone() }))
+    }
+
+    /// The brush open in the studio put back as `state` has it.
+    pub fn set_studio_state(&self, state: &Brush) {
+        let state = state.clone();
+        self.shared.studio_edit(move |b| {
+            let reset_point = b.whole.reset_point.take();
+            *b.whole = Brush { reset_point, ..state.clone() };
+            *b.second &= b.whole.secondary.is_some();
+        });
+    }
+}
+
 fn keep_studio_thumbnail(brush: &mut Brush, before: Brush) {
     if before.thumbnail.is_some() {
         let same = crate::drawn_previews::look_key(brush) == crate::drawn_previews::look_key(&before);

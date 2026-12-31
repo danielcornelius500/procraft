@@ -8,6 +8,7 @@ use procraft_core::tr;
 
 use crate::scroll::ScrollArea;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use egui::epaint::RectShape;
 use egui::{
@@ -68,12 +69,24 @@ struct Library {
     previews: HashMap<(bool, u32), Option<TextureHandle>>,
 }
 
+/// What the editor made of the image, as undo and redo step through it.
+#[derive(Clone, PartialEq)]
+struct Made {
+    image: Arc<Vec<u8>>,
+    shipped: Option<u32>,
+    repeating: bool,
+    numbers: [f32; 4],
+    mirror: bool,
+    pyramid: bool,
+}
+
 pub struct SourceEditor {
     kind: SourceKind,
     /// The image as edited here (empty: the round tip, or white all over), and the shipped image
     /// it is, if it is one.
-    image: Vec<u8>,
+    image: Arc<Vec<u8>>,
     shipped: Option<u32>,
+    steps: crate::steps::Steps<Made>,
     /// Import's menu (the frame it opened in), and the source library, while they show.
     importing: Option<u64>,
     library: Option<Library>,
@@ -98,7 +111,8 @@ impl SourceEditor {
     pub fn new(kind: SourceKind, session: &CanvasSession) -> SourceEditor {
         SourceEditor {
             kind,
-            image: session.studio_source_picture(kind),
+            image: Arc::new(session.studio_source_picture(kind)),
+            steps: crate::steps::Steps::default(),
             shipped: None,
             importing: None,
             library: None,
@@ -113,6 +127,26 @@ impl SourceEditor {
             stale: true,
             touches: HashSet::new(),
             most: 0,
+        }
+    }
+
+    fn made(&self) -> Made {
+        Made {
+            image: Arc::clone(&self.image),
+            shipped: self.shipped,
+            repeating: self.repeating,
+            numbers: [self.scale, self.rotate, self.overlap, self.hardness],
+            mirror: self.mirror,
+            pyramid: self.pyramid,
+        }
+    }
+
+    /// The last change taken back (`undo`), or made again.
+    fn step(&mut self, undo: bool) {
+        if let Some(to) = self.steps.step(undo, &self.made()) {
+            (self.image, self.shipped, self.repeating) = (to.image, to.shipped, to.repeating);
+            [self.scale, self.rotate, self.overlap, self.hardness] = to.numbers;
+            (self.mirror, self.pyramid, self.stale) = (to.mirror, to.pyramid, true);
         }
     }
 
@@ -136,22 +170,22 @@ impl SourceEditor {
 
     /// The image as it would be kept: made to repeat while Auto repeat is on.
     fn result(&self) -> Vec<u8> {
-        if self.repeating && !self.image.is_empty() { self.repeated(self.image.clone()) } else { self.image.clone() }
+        if self.repeating && !self.image.is_empty() { self.repeated(self.image.to_vec()) } else { self.image.to_vec() }
     }
 
     /// The image as it shows: Auto repeat's on the small image, quick enough to follow the sliders.
     fn preview(&self) -> Vec<u8> {
         if self.repeating && !self.image.is_empty() {
-            self.repeated(procraft_core::small_source(self.image.clone()))
+            self.repeated(procraft_core::small_source(self.image.to_vec()))
         } else {
-            self.image.clone()
+            self.image.to_vec()
         }
     }
 
     /// A new image to edit (from a picture or the clipboard): no longer a shipped one.
     fn take(&mut self, pixels: Option<Vec<u8>>) {
         if let Some(pixels) = pixels.filter(|p| !p.is_empty()) {
-            self.image = pixels;
+            self.image = Arc::new(pixels);
             self.shipped = None;
             self.stale = true;
         }
@@ -176,6 +210,7 @@ impl SourceEditor {
             self.stale = false;
             self.shown = picture(ctx, &self.preview(), self.kind == SourceKind::Shape, self.repeating);
         }
+        self.steps.watch(&self.made(), crate::steps::settled(ctx));
         // Escape closes what is open over the editor, else the editor (as Cancel)
         let escape = crate::ui::escape(ctx) && ctx.memory(|m| m.focused().is_none());
         if escape && self.importing.take().is_none() && self.library.take().is_none() {
@@ -223,6 +258,11 @@ impl SourceEditor {
             let capsule = Rect::from_min_size(pos2(done.left() - 13.0 - width, top + 1.0), vec2(width, 43.0));
             ui.painter().rect_filled(capsule, 21.5, argb(CAPSULE));
             ui.painter().rect_stroke(capsule, 21.5, Stroke::new(1.0, argb(CAPSULE_EDGE)), egui::StrokeKind::Inside);
+            let at = pos2(capsule.left() - 13.0 - crate::steps::WIDTH, capsule.top());
+            let tapped = crate::steps::buttons(ui, look, at, self.steps.left());
+            if let Some(undo) = tapped.or_else(|| crate::steps::keys(ctx)) {
+                self.step(undo);
+            }
             let import = Rect::from_min_size(capsule.min, vec2(71.0, 43.0));
             let mut x = capsule.left();
             for (label, w) in buttons {
@@ -314,7 +354,7 @@ impl SourceEditor {
     /// The image turned negative (not the round tip or a grain of none, which have no image).
     fn negative(&mut self) {
         if !self.image.is_empty() {
-            self.image.iter_mut().for_each(|v| *v = 255 - *v);
+            Arc::make_mut(&mut self.image).iter_mut().for_each(|v| *v = 255 - *v);
             self.shipped = None;
             self.stale = true;
         }
@@ -546,7 +586,7 @@ impl SourceEditor {
         if let Some(index) = picked {
             let pixels = procraft_core::studio_library_image(grain, index, true);
             if !pixels.is_empty() {
-                self.image = pixels;
+                self.image = Arc::new(pixels);
                 self.shipped = Some(index);
                 self.stale = true;
                 close = true;
