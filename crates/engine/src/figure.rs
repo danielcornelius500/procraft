@@ -1,11 +1,12 @@
 //! Shapes drawn as they are asked for (a rectangle, a star, an arrow), not from a stroke: each in a
 //! box that may be turned, filled, outlined or both. Drawn the same small, to be seen while it is
-//! changed, and whole, onto its layer.
+//! changed, and whole, onto its layer (`shape.rs`).
 
 use crate::geom::Vec2;
 use crate::selection::Mask;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     Rectangle,
     Ellipse,
@@ -34,28 +35,6 @@ pub struct Figure {
     pub inner: f32,
 }
 
-/// What it is painted with (0xRRGGBB): its fill, its outline and how wide that is (canvas pixels).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Paint {
-    pub fill: Option<u32>,
-    pub outline: Option<u32>,
-    pub width: f32,
-    pub opacity: f32,
-}
-
-impl Paint {
-    /// What of it a gradient takes, all in white: the fill, or an outline without one; and the outline that
-    /// lies over that as it is, if there is one.
-    pub fn apart(&self) -> (Paint, Option<Paint>) {
-        const WHITE: Option<u32> = Some(0xFF_FFFF);
-        match (self.fill, self.outline) {
-            (Some(_), Some(_)) => (Paint { fill: WHITE, outline: None, ..*self }, Some(Paint { fill: None, ..*self })),
-            (Some(_), None) => (Paint { fill: WHITE, ..*self }, None),
-            (None, _) => (Paint { outline: WHITE, ..*self }, None),
-        }
-    }
-}
-
 /// Points round an ellipse, along a rounded corner, and along a curve of the heart.
 const ROUND: usize = 180;
 const CORNER: usize = 14;
@@ -64,7 +43,7 @@ const CURVE: usize = 40;
 const MITRE: f32 = 6.0;
 
 impl Figure {
-    fn open(&self) -> bool {
+    pub fn open(&self) -> bool {
         matches!(self.kind, Kind::Line | Kind::Arrow)
     }
 
@@ -140,27 +119,9 @@ impl Figure {
         points.into_iter().map(|p| self.centre + Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos)).collect()
     }
 
-    /// What it reaches painted with `paint`: the least and most x and y.
-    pub fn bounds(&self, paint: &Paint) -> (Vec2, Vec2) {
-        let points = self.filled(paint).into_iter().chain(self.outlined(paint)).flatten();
-        let (mut lo, mut hi) = (self.centre, self.centre);
-        for p in points {
-            lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
-            hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
-        }
-        (lo, hi)
-    }
-
-    fn filled(&self, paint: &Paint) -> Vec<Vec<Vec2>> {
-        if self.open() || paint.fill.is_none() { Vec::new() } else { vec![self.placed(self.edge())] }
-    }
-
-    fn outlined(&self, paint: &Paint) -> Vec<Vec<Vec2>> {
-        match paint.outline {
-            _ if self.open() => vec![self.placed(self.along(paint.width))],
-            Some(_) if paint.width > 0.0 => band(&self.placed(self.edge()), paint.width / 2.0),
-            _ => Vec::new(),
-        }
+    /// All it takes up, closed back to its first point: a line or an arrow is `width` wide.
+    pub(crate) fn body(&self, width: f32) -> Vec<Vec2> {
+        self.placed(if self.open() { self.along(width) } else { self.edge() })
     }
 
     /// Where a gradient of `kind` that fits it goes from and to, `turn` round from upright (radians), the
@@ -181,63 +142,10 @@ impl Figure {
         let at = |i: usize| ends.get(i).copied().unwrap_or(self.centre);
         (at(0), at(1))
     }
-
-    /// [`Figure::draw`], filled with `gradient` as [`Paint::apart`] says.
-    pub fn draw_filled(
-        &self,
-        paint: &Paint,
-        gradient: &crate::gradient_fill::Gradient,
-        from: Vec2,
-        scale: f32,
-        (width, height): (u32, u32),
-    ) -> Vec<u8> {
-        let (filled, outline) = paint.apart();
-        let shape = self.draw(&filled, from, scale, width, height);
-        let mut out = vec![[0u8; 4]; width as usize * height as usize];
-        gradient.draw(from, scale, width, &mut out);
-        let part = |c: u8, k: u32| ((u32::from(c) * k + 127) / 255) as u8;
-        for (px, s) in out.iter_mut().zip(shape.as_chunks::<4>().0) {
-            *px = px.map(|c| part(c, u32::from(s[3])));
-        }
-        if let Some(outline) = outline {
-            let line = self.draw(&outline, from, scale, width, height);
-            for (px, l) in out.iter_mut().zip(line.as_chunks::<4>().0) {
-                let left = 255 - u32::from(l[3]);
-                for (c, l) in px.iter_mut().zip(l) {
-                    *c = part(*c, left).saturating_add(*l);
-                }
-            }
-        }
-        out.into_flattened()
-    }
-
-    /// The part of it from `from` (canvas pixels), `width` by `height` pixels at `scale` pixels a
-    /// canvas pixel, premultiplied RGBA8.
-    pub fn draw(&self, paint: &Paint, from: Vec2, scale: f32, width: u32, height: u32) -> Vec<u8> {
-        let mask = |mut paths: Vec<Vec<Vec2>>| -> Option<Mask> {
-            paths.iter_mut().flatten().for_each(|p| *p = (*p - from) * scale);
-            (!paths.is_empty()).then(|| Mask::paths(width, height, &paths))
-        };
-        let mut out = vec![0u8; width as usize * height as usize * 4];
-        // a line with no outline chosen is drawn in the fill's colour
-        let outline = paint.outline.or(paint.fill.filter(|_| self.open()));
-        let parts = [(paint.fill, mask(self.filled(paint))), (outline, mask(self.outlined(paint)))];
-        for (colour, mask) in parts {
-            let (Some(colour), Some(mask)) = (colour, mask) else { continue };
-            over(&mut out, &mask, colour);
-        }
-        let opacity = paint.opacity.clamp(0.0, 1.0);
-        if opacity < 1.0 {
-            for c in &mut out {
-                *c = (f32::from(*c) * opacity).round() as u8;
-            }
-        }
-        out
-    }
 }
 
 /// `colour` laid over `out` (premultiplied RGBA8) as far as `mask` takes it.
-fn over(out: &mut [u8], mask: &Mask, colour: u32) {
+pub(crate) fn over(out: &mut [u8], mask: &Mask, colour: u32) {
     let [_, r, g, b] = colour.to_be_bytes();
     for (px, &m) in out.as_chunks_mut::<4>().0.iter_mut().zip(&mask.data) {
         if m == 0 {
@@ -301,7 +209,7 @@ fn rounded(corners: &[Vec2], round: f32) -> Vec<Vec2> {
 
 /// What the band `half` either side of the closed `edge` is made of: a strip along each side and a
 /// piece in each corner, all going round the same way, to be filled together.
-fn band(edge: &[Vec2], half: f32) -> Vec<Vec<Vec2>> {
+pub(crate) fn band(edge: &[Vec2], half: f32) -> Vec<Vec<Vec2>> {
     let mut points: Vec<Vec2> = Vec::with_capacity(edge.len());
     for &p in edge {
         if points.last().is_none_or(|&q| (p - q).length() > 1e-3) {
@@ -364,6 +272,31 @@ mod tests {
         px.get((y * 200 + x) * 4 + 3).copied().unwrap()
     }
 
+    /// As a shape's layer draws a figure alone.
+    struct Paint {
+        fill: Option<u32>,
+        outline: Option<u32>,
+        width: f32,
+        opacity: f32,
+    }
+
+    impl Figure {
+        fn shape(&self, paint: &Paint) -> crate::shape::LayerShape {
+            crate::shape::LayerShape {
+                parts: vec![crate::shape::Part::new(self, crate::shape::Combine::Join)],
+                fill: paint.fill,
+                outline: paint.outline,
+                width: paint.width,
+                opacity: paint.opacity,
+                gradient: None,
+            }
+        }
+
+        fn draw(&self, paint: &Paint, from: Vec2, scale: f32, width: u32, height: u32) -> Vec<u8> {
+            self.shape(paint).draw(from, scale, width, height)
+        }
+    }
+
     #[test]
     fn a_gradient_fits_the_shape_turned_with_it_and_its_outline_lies_over_it() {
         use crate::gradient_fill::{Ends, Gradient, Kind as Way, Stop};
@@ -389,7 +322,9 @@ mod tests {
             opacity: 1.0,
         };
         let paint = Paint { fill: Some(0), outline: Some(0x00FF00), width: 4.0, opacity: 1.0 };
-        let px = f.draw_filled(&paint, &g, Vec2::ZERO, 1.0, (100, 100));
+        let mut shape = f.shape(&paint);
+        shape.fill_with(&g, None);
+        let px = shape.draw(Vec2::ZERO, 1.0, 100, 100);
         let at = |x: usize, y: usize| <[u8; 4]>::try_from(&px[(y * 100 + x) * 4..][..4]).unwrap();
         assert!(at(50, 34)[0] > 200 && at(50, 66)[2] > 200, "{:?} {:?}", at(50, 34), at(50, 66));
         assert_eq!((at(50, 30), at(5, 5)), ([0, 255, 0, 255], [0; 4]));
@@ -418,8 +353,9 @@ mod tests {
             for (angle, corner) in [(0.0, 0.0), (0.7, 0.6)] {
                 let f = Figure { angle, corner, ..figure(kind) };
                 let paint = Paint { fill: Some(0xFFFFFF), outline: Some(0), width: 6.0, opacity: 0.5 };
-                let (lo, hi) = f.bounds(&paint);
-                let reach = f.half.length() + 6.0 * MITRE;
+                let r = f.shape(&paint).reach();
+                let (lo, hi) = (Vec2::new(r.x0 as f32, r.y0 as f32), Vec2::new(r.x1 as f32, r.y1 as f32));
+                let reach = f.half.length() + 6.0 * MITRE + 3.0;
                 assert!((lo - f.centre).length() <= reach && (hi - f.centre).length() <= reach, "{kind:?}");
                 let whole = f.draw(&paint, Vec2::new(0.0, 0.0), 1.0, 200, 160);
                 let sum = |px: &[u8]| px.as_chunks::<4>().0.iter().map(|p| f32::from(p[3])).sum::<f32>();

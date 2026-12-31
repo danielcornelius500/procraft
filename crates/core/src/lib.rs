@@ -177,6 +177,7 @@ mod pickers;
 #[cfg(test)]
 mod psd_fit_tests;
 mod scroll;
+mod shape_layer;
 #[cfg(test)]
 mod vector_cut_speed_tests;
 /// A picker plugin's picture compiled: whose it is, its code, the keys it reads its controls by.
@@ -507,6 +508,7 @@ pub use scroll::{
     scroll_fling_velocity, scroll_motion, scroll_motion_at, scroll_pull_distance,
 };
 pub use selection::{SelectionDisplay, SelectionJoin};
+pub use shape_layer::{NotCombined, ShapeDraw};
 pub use side_bar::{
     SideBarDrag, SideBarDragState, SideBarFit, SideBarShown, side_bar_centre_key, side_bar_first_centre, side_bar_fit,
     side_bar_kept_centre,
@@ -957,6 +959,8 @@ pub(crate) struct State {
     /// The text layer being edited, the document as the edit began, and the width changes made
     /// inside it.
     text_edit: Option<text::TextEdit>,
+    /// A shape's layer being changed.
+    shape_edit: Option<shape_layer::ShapeEdit>,
     /// Where the edit last drew its text into the layer (none: not yet, on a layer already there,
     /// so the next draw takes the whole layer).
     text_drawn: Option<procraft_engine::geom::IRect>,
@@ -3886,6 +3890,7 @@ impl CanvasSession {
             tool: ToolKind::Paint,
             previous_tool: None,
             text_edit: None,
+            shape_edit: None,
             text_drawn: None,
             text_steps: Vec::new(),
             recording: None,

@@ -12,6 +12,7 @@ use procraft_engine::array;
 use procraft_engine::document::{Document, EffectClip, LayerEffect, LayerFilter, LayerId};
 use procraft_engine::geom::IRect;
 use procraft_engine::gradient_fill::{self, Gradient};
+use procraft_engine::mesh_warp::{self, MeshWarp};
 
 use super::adjust_effects::{is_adjustment, kinds};
 use super::filter_layers::{FilterTable, draw_in_pieces};
@@ -37,6 +38,8 @@ pub enum OwnEffect {
     Blur,
     /// The paint repeated, as [`procraft_engine::array::Array`] sets the copies out.
     Array,
+    /// The paint bent by a grid of points ([`MeshWarp`]).
+    Warp,
 }
 
 /// The keys of an own effect's values: its colour's red, green and blue, how strong it is, how far
@@ -45,7 +48,7 @@ pub enum OwnEffect {
 pub const EFFECT_VALUES: [&str; 8] = ["red", "green", "blue", "strength", "distance", "angle", "size", "inside"];
 
 impl OwnEffect {
-    pub const ALL: [OwnEffect; 9] = [
+    pub const ALL: [OwnEffect; 10] = [
         OwnEffect::DropShadow,
         OwnEffect::InnerShadow,
         OwnEffect::OuterGlow,
@@ -55,6 +58,7 @@ impl OwnEffect {
         OwnEffect::GradientFill,
         OwnEffect::Blur,
         OwnEffect::Array,
+        OwnEffect::Warp,
     ];
 
     pub fn name(self) -> &'static str {
@@ -68,6 +72,7 @@ impl OwnEffect {
             OwnEffect::GradientFill => gradient_fill::EFFECT,
             OwnEffect::Blur => "effect.blur",
             OwnEffect::Array => array::EFFECT,
+            OwnEffect::Warp => mesh_warp::EFFECT,
         }
     }
 
@@ -78,7 +83,7 @@ impl OwnEffect {
     /// How far from a pixel it reads, with `v`'s values; none: anywhere.
     fn reach(self, v: &Values) -> Option<u32> {
         let r = match self {
-            OwnEffect::Array => return None,
+            OwnEffect::Array | OwnEffect::Warp => return None,
             OwnEffect::DropShadow | OwnEffect::InnerShadow => v.size + v.offset[0].abs().max(v.offset[1].abs()) + 1.0,
             OwnEffect::OuterGlow | OwnEffect::InnerGlow | OwnEffect::Blur => v.size + 1.0,
             OwnEffect::Outline => v.rings.as_ref().map_or(v.size, |r| r.reach).max(3.0) + 2.0,
@@ -193,6 +198,8 @@ pub(super) struct EffectPipelines {
     gradient: wgpu::RenderPipeline,
     aside: wgpu::RenderPipeline,
     copy: wgpu::RenderPipeline,
+    beside_warp: wgpu::RenderPipeline,
+    warp: wgpu::RenderPipeline,
 }
 
 impl EffectPipelines {
@@ -205,6 +212,13 @@ impl EffectPipelines {
         let make = |entry: &str| {
             blended_pipeline(device, None, layout, &module, "layer effect", ("vs", entry), super::LAYER_FORMAT, None)
         };
+        let shader = |label, source: &'static str| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            })
+        };
+        let warp = shader("layer warp", include_str!("../shaders/layer_warp.wgsl"));
         EffectPipelines {
             blur: make("fs_blur"),
             near: make("fs_near"),
@@ -217,36 +231,62 @@ impl EffectPipelines {
             colour: make("fs_colour"),
             gradient: make("fs_gradient_fill"),
             aside: make("fs_aside"),
-            copy: strip_pipeline(
+            copy: laid_pipeline(
                 gpu,
                 layout,
-                &device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("layer array"),
-                    source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/layer_array.wgsl").into()),
-                }),
+                &shader("layer array", include_str!("../shaders/layer_array.wgsl")),
+                wgpu::PrimitiveTopology::TriangleStrip,
+                wgpu::VertexBufferLayout {
+                    array_stride: 32,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+                },
+            ),
+            beside_warp: blended_pipeline(
+                device,
+                None,
+                layout,
+                &warp,
+                "layer warp",
+                ("vs_rest", "fs_rest"),
+                super::LAYER_FORMAT,
+                None,
+            ),
+            warp: laid_pipeline(
+                gpu,
+                layout,
+                &warp,
+                wgpu::PrimitiveTopology::TriangleList,
+                wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+                },
             ),
         }
     }
 }
 
-/// The pass that lays one copy of an array over those before it, as a strip of two triangles.
-fn strip_pipeline(gpu: &Gpu, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule) -> wgpu::RenderPipeline {
+/// A pass that lays pieces of the paint over those before them: an array's copies, a warp's triangles.
+fn laid_pipeline(
+    gpu: &Gpu,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    topology: wgpu::PrimitiveTopology,
+    corners: wgpu::VertexBufferLayout,
+) -> wgpu::RenderPipeline {
     crate::render_pipeline(
         &gpu.device,
         &wgpu::RenderPipelineDescriptor {
-            label: Some("layer array"),
+            label: Some("layer pieces"),
             layout: Some(layout),
             vertex: wgpu::VertexState {
                 module,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 32,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-                })],
+                buffers: &[Some(corners)],
             },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            primitive: wgpu::PrimitiveState { topology, ..Default::default() },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
@@ -492,6 +532,10 @@ impl Canvas {
             self.copies(gpu, encoder, uniforms, &passes.copy, filter, from, target);
             return;
         }
+        if own == OwnEffect::Warp {
+            self.warped(gpu, encoder, uniforms, passes, filter, from, target);
+            return;
+        }
         if own == OwnEffect::GradientFill {
             let (Some((g, inside)), Some(table)) = (Gradient::kept(filter), self.effect_table((layer, effect.id)))
             else {
@@ -553,7 +597,7 @@ impl Canvas {
                 pass(&passes.outline, from, one, target, [0.0, inside, 0.0, 0.0]);
             }
             OwnEffect::ColorFill => pass(&passes.colour, from, none, target, across),
-            OwnEffect::Array | OwnEffect::GradientFill => {}
+            OwnEffect::Array | OwnEffect::Warp | OwnEffect::GradientFill => {}
         }
     }
 
@@ -715,6 +759,53 @@ impl Canvas {
         pass.set_bind_group(1, &self.uniform_bind, &[offset]);
         pass.set_vertex_buffer(0, places.slice(..));
         pass.draw(0..4, 0..count);
+    }
+
+    /// `from` bent as warp `filter` has it, into `target`; as it is where that is none.
+    #[allow(clippy::too_many_arguments)]
+    fn warped(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        passes: &EffectPipelines,
+        filter: &LayerFilter,
+        from: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+    ) {
+        let warp = MeshWarp::kept(filter);
+        let back = warp.as_ref().and_then(|w| w.over.inverse());
+        // (with none, all of it lies off the grid)
+        let b = back.unwrap_or(procraft_engine::geom::Affine { a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: -1.0 });
+        let bind = self.filter_source(&gpu.device, from);
+        let nothing = self.filter_before(&gpu.device, None);
+        let offset = uniforms.push(&FilterUniform {
+            a: [b.a, b.b, b.c, b.d],
+            b: [b.e, b.f, 0.0, 0.0],
+            size: [self.width as f32, self.height as f32, 0.0, 0.0],
+            c: [0.0; 4],
+        });
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        let mut pass = render_pass(encoder, "layer warp", target, clear);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+        pass.set_bind_group(2, &nothing, &[]);
+        pass.set_pipeline(&passes.beside_warp);
+        pass.draw(0..3, 0..1);
+        let corners = warp.filter(|_| back.is_some()).map(|w| w.triangles()).unwrap_or_default();
+        let whole = corners.iter().flatten().all(|v| v.is_finite());
+        let Some(count) = u32::try_from(corners.len()).ok().filter(|n| *n > 0 && whole) else { return };
+        let bytes: &[u8] = bytemuck::cast_slice(&corners);
+        let places = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("layer warp corners"),
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue.write_buffer(&places, 0, bytes);
+        pass.set_pipeline(&passes.warp);
+        pass.set_vertex_buffer(0, places.slice(..));
+        pass.draw(0..count, 0..1);
     }
 
     /// Layer `layer` of `doc` made what it shows: through its mask and its effects, its pixels

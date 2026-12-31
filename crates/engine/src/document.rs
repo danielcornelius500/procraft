@@ -506,6 +506,10 @@ pub struct Layer {
     /// A text layer's text, until its pixels are changed some other way.
     #[serde(default)]
     pub text: Option<LayerText>,
+    /// The shape its pixels were drawn from, if they were: it counts for as long as they are what it draws
+    /// (see [`crate::shape::LayerShape::drawn_as`]).
+    #[serde(default, deserialize_with = "or_default", skip_serializing_if = "Option::is_none")]
+    pub shape: Option<crate::shape::LayerShape>,
     /// Left out of the gallery's thumbnail, the file's preview and the time-lapse's frames (put
     /// in by a private insert or paste).
     #[serde(default)]
@@ -675,13 +679,17 @@ impl LayerFilter {
 
     /// Its values as the canvas they are on is cropped, resized or flipped by `m`: places go where
     /// `m` takes them, and what is measured in pixels grows with it.
-    fn carried(&mut self, m: crate::geom::Affine) {
+    pub fn carried(&mut self, m: crate::geom::Affine) {
         let grown = (m.a * m.d - m.b * m.c).abs().sqrt();
         if !grown.is_finite() || grown <= 0.0 {
             return;
         }
         if let Some((array, middle)) = crate::array::Array::kept(self) {
             array.carried(m).keep(m.apply(middle), self);
+            return;
+        }
+        if let Some(warp) = crate::mesh_warp::MeshWarp::kept(self) {
+            warp.carried(m).keep(self);
             return;
         }
         for key in ["size", "distance", "away", "offset_x", "offset_y"] {
@@ -765,6 +773,7 @@ impl Layer {
             marks: BTreeMap::new(),
             link: None,
             effects: Vec::new(),
+            shape: None,
             outside: None,
         }
     }
@@ -1128,6 +1137,7 @@ impl Document {
     pub fn move_texts(&mut self, m: crate::geom::Affine) {
         for layer in &mut self.layers {
             layer.text = layer.text.take().map(|text| text.transformed(m));
+            layer.shape = layer.shape.take().and_then(|shape| shape.transformed(m));
             layer.link = layer.link.map(|link| link.moved(m));
             layer.effects.iter_mut().for_each(|e| e.filter.carried(m));
         }
@@ -1161,6 +1171,7 @@ impl Document {
             for text in self.layers.iter_mut().filter_map(|l| l.text.as_mut()) {
                 text.color = from.convert(text.color, profile);
             }
+            self.turn_shapes(|c| from.convert(c, profile));
             self.profile = profile;
             return;
         }
@@ -1178,9 +1189,24 @@ impl Document {
             for text in self.layers.iter_mut().filter_map(|l| l.text.as_mut()) {
                 text.color = turn(text.color);
             }
+            self.turn_shapes(turn);
         }
         self.profile = next.profile;
         self.icc = next.icc;
+    }
+
+    /// The colours of the layers' shapes turned as their pixels are.
+    fn turn_shapes(&mut self, turn: impl Fn([f32; 3]) -> [f32; 3]) {
+        let turned = |rgb: u32| {
+            let [_, r, g, b] = rgb.to_be_bytes();
+            let [r, g, b] =
+                turn([r, g, b].map(|c| f32::from(c) / 255.0)).map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+            u32::from_be_bytes([0, r, g, b])
+        };
+        for shape in self.layers.iter_mut().filter_map(|l| l.shape.as_mut()) {
+            shape.fill = shape.fill.map(turned);
+            shape.outline = shape.outline.map(turned);
+        }
     }
 
     /// Just the profile settings, to ask what profile they make.
@@ -1849,6 +1875,12 @@ impl Document {
             l.text = Some(text);
         }
         id
+    }
+
+    /// What layer `id`'s pixels are drawn from; false if it isn't there or is locked.
+    pub fn set_shape(&mut self, id: LayerId, shape: Option<crate::shape::LayerShape>) -> bool {
+        let locked = self.is_locked(id);
+        self.layer_mut(id).filter(|_| !locked).map(|l| l.shape = shape.and_then(|s| s.sanitized())).is_some()
     }
 
     /// Changes a text layer's text (renaming it after the text); false if it isn't one.

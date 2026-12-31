@@ -68,6 +68,7 @@ mod live_link;
 mod locale;
 mod look;
 mod menu;
+mod mesh_tool;
 mod model_picture;
 mod overlays;
 mod panel;

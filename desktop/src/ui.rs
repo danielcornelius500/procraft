@@ -1750,7 +1750,11 @@ impl Interface {
         let info = session.info();
         let rgb = to_hex(self.colours.rgb());
         if !self.draw_tool.begin(ctx, session, tool, rgb, (info.width, info.height), effect) {
-            self.overlays.notice(tr("There is nothing on this layer to repeat"), true);
+            let said = match tool {
+                crate::draw_tool::Tool::Warp => tr("There is nothing on this layer to bend"),
+                _ => tr("There is nothing on this layer to repeat"),
+            };
+            self.overlays.notice(said, true);
         }
     }
 
@@ -2956,6 +2960,7 @@ impl Interface {
         let tool = match kind {
             procraft_engine::array::EFFECT => Some(crate::draw_tool::Tool::Array),
             procraft_engine::gradient_fill::EFFECT => Some(crate::draw_tool::Tool::Gradient),
+            procraft_engine::mesh_warp::EFFECT => Some(crate::draw_tool::Tool::Warp),
             _ => None,
         };
         if let Some(tool) = tool {
@@ -3926,13 +3931,26 @@ impl Interface {
             self.open = None;
             self.text.edit(session, id);
         }
+        if let Some(id) = self.layers.edit_shape.take() {
+            self.switch_modes(session, ModeButton::Panel { colour: false });
+            self.open = None;
+            session.set_pick_next(false);
+            if !self.draw_tool.begin_shape(ctx, session, id, to_hex(self.colours.rgb())) {
+                self.overlays.notice(tr("It has been painted on, so it is no longer a shape"), true);
+            }
+        }
         if std::mem::take(&mut self.layers.layer_opacity) {
             self.start_layer_opacity(session);
         }
         if let Some(effect) = self.layers.set_out.take() {
             let current = session.layers().into_iter().find(|l| l.current).map(|l| l.id);
             let gradient = current.is_some_and(|id| session.gradient_on(id, Some(effect)).is_some());
-            let tool = if gradient { crate::draw_tool::Tool::Gradient } else { crate::draw_tool::Tool::Array };
+            let warp = current.is_some_and(|id| session.warp_on(id, Some(effect)).is_some());
+            let tool = match () {
+                () if gradient => crate::draw_tool::Tool::Gradient,
+                () if warp => crate::draw_tool::Tool::Warp,
+                () => crate::draw_tool::Tool::Array,
+            };
             self.begin_drawing_on(ctx, session, tool, Some(effect));
         }
         if let Some((layer, effect)) = self.layers.effects.in_panel.take() {
@@ -6484,6 +6502,149 @@ mod tests {
             assert!(plugins.set_switch(format!("{EDIT}.{feature}"), true), "{feature}");
         }
         (plugins, dir)
+    }
+
+    /// A shape drawn before is tapped, changed, cut out of and taken apart; each undone in the tool, and it is
+    /// opened from its layer's menu.
+    #[test]
+    fn a_pen_changes_shapes_drawn_before_and_combines_them() {
+        use crate::draw_tool::{Tool, View};
+        use procraft_engine::shape::Combine;
+        let Some(mut w) = Window::open_canvas(vec2(1000.0, 750.0), (1000, 750), Default::default()) else { return };
+        let layers = |w: &Window| w.session.layers().len();
+        let start = layers(&w);
+        let (ctx, session) = (w.ctx.clone(), Arc::clone(&w.session));
+        w.ui.begin_drawing(&ctx, &session, Tool::Shapes);
+        w.frame();
+        let settle = |w: &mut Window| (0..4).for_each(|_| w.frame());
+        w.pen_stroke(pos2(300.0, 200.0), pos2(400.0, 300.0), 8);
+        w.pen_stroke(pos2(600.0, 200.0), pos2(700.0, 300.0), 8);
+        // tapped elsewhere, it is done with; the first tapped, that is in hand
+        w.pen_tap(pos2(500.0, 500.0));
+        settle(&mut w);
+        assert_eq!((layers(&w), w.ui.draw_tool.pending()), (start + 2, false));
+        w.pen_tap(pos2(350.0, 250.0));
+        settle(&mut w);
+        assert!(w.ui.draw_tool.pending());
+        let first = w.session.shape_editing().expect("the first in hand");
+        let centre = |w: &Window| {
+            let mut st = w.session.shape_on(first).expect("a shape").parts;
+            st.remove(0).centre[0]
+        };
+        let was = centre(&w);
+        // moved: it is drawn there at once, its layer the same
+        w.pen_stroke(pos2(350.0, 250.0), pos2(390.0, 250.0), 6);
+        settle(&mut w);
+        let scale = View::of(&w.ctx, &w.session).unwrap().scale() / w.ctx.pixels_per_point();
+        assert!((centre(&w) - was - 40.0 / scale).abs() < 1.0, "{} {was}", centre(&w));
+        w.ui.draw_tool.step(&session, true);
+        settle(&mut w);
+        assert!((centre(&w) - was).abs() < 0.1);
+        w.ui.draw_tool.step(&session, false);
+        settle(&mut w);
+        // the next cut out of it
+        let button = w.text_at("Combine").expect("its button");
+        w.pen_tap(button);
+        settle(&mut w);
+        let way = w.text_at("Cut out").expect("the ways shapes go together");
+        w.pen_tap(way - vec2(0.0, 20.0));
+        settle(&mut w);
+        w.pen_tap(pos2(500.0, 600.0));
+        settle(&mut w);
+        assert!(w.ui.draw_tool.pending(), "a tap closed the popover, no more");
+        w.pen_stroke(pos2(490.0, 350.0), pos2(420.0, 280.0), 6);
+        settle(&mut w);
+        assert_eq!(layers(&w), start + 2);
+        let shape = w.session.shape_on(first).unwrap();
+        assert_eq!((shape.parts.len(), shape.parts[1].combine), (2, Combine::CutOut));
+        // the figures of it taken up one or the other by a press on them
+        w.pen_stroke(pos2(370.0, 230.0), pos2(370.0, 210.0), 6);
+        settle(&mut w);
+        let now = w.session.shape_on(first).unwrap();
+        assert!(now.parts[0].centre[1] < shape.parts[0].centre[1] - 5.0 && now.parts[1] == shape.parts[1]);
+        let done = pos2(1000.0 - 42.0, 42.0);
+        w.pen_tap(done);
+        assert!(!w.ui.draw_tool.open && w.session.shape_editing().is_none());
+        assert_eq!(w.session.shape_on(first).map(|s| s.parts), Some(now.parts.clone()));
+        // from the layer's menu, and let go of as it was
+        w.ui.open = Some(Popover::Layers);
+        settle(&mut w);
+        w.ui.layers.edit_shape = Some(first);
+        settle(&mut w);
+        assert!(w.ui.draw_tool.open && w.session.shape_editing() == Some(first));
+        w.pen_stroke(pos2(370.0, 230.0), pos2(300.0, 210.0), 6);
+        w.ui.draw_tool.close(&session);
+        settle(&mut w);
+        assert_eq!(w.session.shape_on(first).map(|s| s.parts), Some(now.parts));
+        // two chosen in the Layers panel
+        let shapes = w.session.shape_layers();
+        assert_eq!(shapes.len(), 2);
+        w.session.select_layer(shapes[0]);
+        w.session.pick_layer(shapes[1]);
+        w.ui.open = Some(Popover::Layers);
+        settle(&mut w);
+        let title = w.text_at("Layers").expect("its title");
+        w.pen_tap(title);
+        settle(&mut w);
+        let join = w.text_at("Join Shapes").expect("what shapes chosen can be made");
+        w.pen_tap(join);
+        settle(&mut w);
+        assert_eq!((layers(&w), w.session.shape_on(first).unwrap().parts.len()), (start + 1, 3));
+    }
+
+    /// A grid laid over a layer from the Adjustments menu is bent by its points, more of them, and what is
+    /// between, and taken up again as it was left.
+    #[test]
+    fn a_pen_bends_a_layer_by_a_grid() {
+        use crate::draw_tool::{Tool, View};
+        let Some(mut w) = Window::open_canvas(vec2(1000.0, 750.0), (1000, 750), Default::default()) else { return };
+        let (ctx, session) = (w.ctx.clone(), Arc::clone(&w.session));
+        let settle = |w: &mut Window| (0..4).for_each(|_| w.frame());
+        w.ui.begin_drawing(&ctx, &session, Tool::Warp);
+        w.frame();
+        assert!(!w.ui.draw_tool.open, "nothing to bend");
+        w.pen_stroke(pos2(300.0, 300.0), pos2(600.0, 420.0), 8);
+        settle(&mut w);
+        w.ui.add_effect(&ctx, &session, procraft_engine::mesh_warp::EFFECT);
+        settle(&mut w);
+        assert!(w.ui.draw_tool.open);
+        let layer = w.session.layers().iter().find(|l| l.current).unwrap().id;
+        let (lo, hi) = w.session.painted_corners(Some(layer)).unwrap();
+        let at = |w: &Window, p| View::of(&w.ctx, &w.session).unwrap().out(p);
+        let painted = w.painted();
+        let corner = at(&w, hi + procraft_engine::geom::Vec2::new(2.0, 2.0));
+        w.pen_stroke(corner, corner + vec2(80.0, 60.0), 8);
+        settle(&mut w);
+        // and what is inside pulled along
+        let middle = at(&w, (lo + hi) * 0.5);
+        w.pen_stroke(middle, middle + vec2(0.0, 50.0), 8);
+        settle(&mut w);
+        assert_eq!(w.ui.draw_tool.steps_left(), (true, false));
+        w.ui.draw_tool.step(&session, true);
+        settle(&mut w);
+        let done = pos2(1000.0 - 42.0, 42.0);
+        w.pen_tap(done);
+        settle(&mut w);
+        let (effect, warp) = w.session.warp_on(layer, None).expect("kept with its layer");
+        assert_eq!((w.painted(), warp.points().len()), (painted, 16), "its paint as it was");
+        let still = {
+            let mut still = warp.clone();
+            still.reset();
+            still
+        };
+        let moved = warp.points().iter().zip(still.points()).filter(|(a, b)| a.distance(**b) > 1.0).count();
+        assert_eq!(moved, 1, "its corner alone");
+        // again, from its settings; let go of, as it was
+        w.ui.open = Some(Popover::Layers);
+        settle(&mut w);
+        w.ui.layers.set_out = Some(effect);
+        settle(&mut w);
+        assert!(w.ui.draw_tool.open);
+        w.pen_stroke(middle, middle + vec2(0.0, 50.0), 8);
+        settle(&mut w);
+        w.ui.draw_tool.close(&session);
+        settle(&mut w);
+        assert_eq!(w.session.warp_on(layer, None), Some((effect, warp)));
     }
 
     /// A pen lifted (its pointer gone with it in the same frame) lets go of what it held: shapes,

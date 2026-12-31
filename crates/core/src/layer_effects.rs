@@ -15,6 +15,7 @@ use procraft_engine::array::{self, Array};
 use procraft_engine::document::{EffectClip, LayerEffect, LayerFilter, LayerId};
 use procraft_engine::geom::{IRect, Vec2};
 use procraft_engine::gradient_fill::{self, Gradient};
+use procraft_engine::mesh_warp::{self, MeshWarp};
 use procraft_gpu::adjusted::{BALANCE_KEYS, kinds};
 use procraft_gpu::{FilterReach, OwnEffect, clip_way};
 
@@ -22,6 +23,7 @@ pub use crate::adjusting::effect_adjustment;
 
 use crate::filter_layers::{FilterEditor, FilterTouch, LayerFilterDef};
 use crate::plugins::{PluginControl, PluginSlider};
+use crate::shape_layer::SHAPE_GRADIENT;
 use crate::{CanvasSession, State};
 
 const ADD: &str = crate::message!("Add Effect");
@@ -32,6 +34,7 @@ const SHOW: &str = crate::message!("Toggle Effect");
 const APPLY: &str = crate::message!("Apply Effect");
 const FLATTEN: &str = crate::message!("Flatten Effects");
 const ARRAY: &str = crate::message!("array");
+const WARP: &str = crate::message!("mesh warp");
 const GRADIENT: &str = crate::message!("gradient fill");
 const PASTE: &str = crate::message!("Paste Effects");
 
@@ -231,7 +234,7 @@ static FILTERS: [BuiltIn; 40] = [
 const HALF_EVEN: Option<(f32, f32, f32)> = Some((-1.0, 1.0, 0.5));
 
 /// The canvas's own effects, first of those listed.
-const OWN: [(OwnEffect, &str); 9] = [
+const OWN: [(OwnEffect, &str); 10] = [
     (OwnEffect::DropShadow, crate::message!("Drop Shadow")),
     (OwnEffect::InnerShadow, crate::message!("Inner Shadow")),
     (OwnEffect::OuterGlow, crate::message!("Outer Glow")),
@@ -241,11 +244,12 @@ const OWN: [(OwnEffect, &str); 9] = [
     (OwnEffect::GradientFill, crate::message!("Gradient Fill")),
     (OwnEffect::Blur, crate::message!("Blur")),
     (OwnEffect::Array, crate::message!("Array")),
+    (OwnEffect::Warp, crate::message!("Mesh Warp")),
 ];
 
 /// What the Adjustments menu offers, a heading's together, in the order they are listed there: one of
 /// each kind, those alike as one. The rest still draw where an artwork has them.
-static LISTED: [(&str, &str, &str); 36] = [
+static LISTED: [(&str, &str, &str); 37] = [
     (kinds::HSB, crate::message!("Hue, Saturation, Brightness"), COLOR),
     ("effect.light", crate::message!("Exposure, Contrast, Gamma"), COLOR),
     ("effect.warmth", crate::message!("Temperature, Tint, Vibrance"), COLOR),
@@ -278,6 +282,7 @@ static LISTED: [(&str, &str, &str); 36] = [
     ("effect.edges", crate::message!("Edges"), STYLE),
     ("effect.emboss", crate::message!("Emboss"), STYLE),
     ("effect.lens_flare", crate::message!("Lens Flare"), STYLE),
+    (mesh_warp::EFFECT, crate::message!("Mesh Warp"), DISTORT),
     ("effect.dilate", crate::message!("Grow, Shrink"), DISTORT),
     ("effect.scatter", crate::message!("Scatter"), DISTORT),
     ("effect.fisheye", crate::message!("Fisheye"), DISTORT),
@@ -388,6 +393,10 @@ fn starting(kind: &str, rgb: u32, width: u32, height: u32) -> Option<(LayerFilte
         array.keep(Vec2::new(width as f32 / 2.0, height as f32 / 2.0), &mut filter);
         return Some((filter, 1.0));
     }
+    if kind == mesh_warp::EFFECT {
+        let whole = Vec2::new(width as f32, height as f32);
+        return Some((MeshWarp::over_box(Vec2::ZERO, whole, 3, 3).filter(), 1.0));
+    }
     if effect_adjustment(kind).is_some() {
         return Some((adjusted_at_first(kind), 1.0));
     }
@@ -422,7 +431,7 @@ fn starting(kind: &str, rgb: u32, width: u32, height: u32) -> Option<(LayerFilte
                 (rgb, 1.0, [("size", round(8.0)), ("inside", 0.0)].into_iter().chain(more).collect())
             }
             OwnEffect::ColorFill | OwnEffect::GradientFill => (rgb, 1.0, Vec::new()),
-            OwnEffect::Blur | OwnEffect::Array => (0, 1.0, vec![("size", round(12.0))]),
+            OwnEffect::Blur | OwnEffect::Array | OwnEffect::Warp => (0, 1.0, vec![("size", round(12.0))]),
         };
         let sizes = sizes.into_iter().map(|(k, v)| (k.to_owned(), v));
         let colored = (own != OwnEffect::Blur).then(|| color_values(color)).into_iter().flatten();
@@ -464,6 +473,10 @@ fn own_controls(own: OwnEffect, filter: &LayerFilter, width: u32, height: u32) -
         OwnEffect::GradientFill => vec![EffectControl::OnCanvas],
         OwnEffect::Blur => vec![size(crate::message!("Amount"), 0.0)],
         OwnEffect::Array => array_controls(filter, width, height),
+        OwnEffect::Warp => vec![
+            EffectControl::OnCanvas,
+            EffectControl::Switch { key: "smooth", label: crate::message!("Smooth bends"), on: value("smooth") >= 0.5 },
+        ],
     }
 }
 
@@ -1099,10 +1112,15 @@ impl CanvasSession {
     /// The gradient layer `layer` has as an effect (`effect`, or its topmost): which effect it is, how it is
     /// laid, and whether it is in the paint's shape alone.
     pub fn gradient_on(&self, layer: u64, effect: Option<u32>) -> Option<(u32, Gradient, bool)> {
-        let st = self.shared.lock();
-        let effects = &st.doc.layer(LayerId(layer))?.effects;
-        let mut asked = effects.iter().rev().filter(|e| effect.is_none_or(|id| id == e.id));
-        asked.find_map(|e| Gradient::kept(&e.filter).map(|(g, inside)| (e.id, g, inside)))
+        let own = {
+            let st = self.shared.lock();
+            let effects = &st.doc.layer(LayerId(layer))?.effects;
+            let mut asked = effects.iter().rev().filter(|e| effect.is_none_or(|id| id == e.id));
+            asked.find_map(|e| Gradient::kept(&e.filter).map(|(g, inside)| (e.id, g, inside)))
+        };
+        // (else the one it is filled with as a shape)
+        let shape = || effect.is_none_or(|id| id == SHAPE_GRADIENT).then(|| self.shape_gradient(layer)).flatten();
+        own.or_else(|| shape().map(|g| (SHAPE_GRADIENT, g, true)))
     }
 
     /// The current layer where a gradient can be an effect of it (nothing selected, not a group or
@@ -1129,12 +1147,23 @@ impl CanvasSession {
     /// Layer `layer` shown with its gradient `effect` (none: one more) laid as `gradient`, the artwork
     /// itself not changed.
     pub fn show_gradient(&self, layer: u64, effect: Option<u32>, gradient: &Gradient, inside: bool) {
+        if effect == Some(SHAPE_GRADIENT) {
+            self.show_shape_gradient(layer, gradient);
+            return;
+        }
         self.show_effect_as(layer, effect, gradient_filter(gradient, inside));
     }
 
     /// Ends [`Self::show_gradient`]: layer `layer` has `gradient` as its effect `effect`, or as one more, in
     /// one step; with none, it is as it was. The effect's id.
     pub fn keep_gradient(&self, layer: u64, effect: Option<u32>, gradient: Option<(&Gradient, bool)>) -> Option<u32> {
+        if effect == Some(SHAPE_GRADIENT) {
+            if let Some((g, _)) = gradient {
+                self.show_shape_gradient(layer, g);
+            }
+            self.shape_end(gradient.is_some());
+            return effect;
+        }
         self.keep_effect_as(GRADIENT, layer, effect, gradient.map(|(g, inside)| gradient_filter(g, inside)))
     }
 
@@ -1189,6 +1218,25 @@ impl CanvasSession {
             .rev()
             .filter(|e| effect.is_none_or(|id| id == e.id))
             .find_map(|e| Array::kept(&e.filter).map(|(a, middle)| (e.id, a, middle)))
+    }
+
+    /// The warp layer `layer` has (`effect`, or its topmost): which effect it is, and its grid.
+    pub fn warp_on(&self, layer: u64, effect: Option<u32>) -> Option<(u32, MeshWarp)> {
+        let st = self.shared.lock();
+        let effects = &st.doc.layer(LayerId(layer))?.effects;
+        let mut asked = effects.iter().rev().filter(|e| effect.is_none_or(|id| id == e.id));
+        asked.find_map(|e| MeshWarp::kept(&e.filter).map(|w| (e.id, w)))
+    }
+
+    /// Layer `layer` shown with its warp `effect` (none: one more) as `warp` has it, the artwork itself not
+    /// changed.
+    pub fn show_warp(&self, layer: u64, effect: Option<u32>, warp: &MeshWarp) {
+        self.show_effect_as(layer, effect, warp.filter());
+    }
+
+    /// Ends [`Self::show_warp`], as [`Self::keep_array`] ends an array's.
+    pub fn keep_warp(&self, layer: u64, effect: Option<u32>, warp: Option<&MeshWarp>) -> Option<u32> {
+        self.keep_effect_as(WARP, layer, effect, warp.map(MeshWarp::filter))
     }
 
     /// Layer `layer` shown with its array `effect` (none: one more) set out as `array`, the artwork

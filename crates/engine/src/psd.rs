@@ -1314,6 +1314,7 @@ fn paint_layer(id: LayerId, name: String, parent: Option<LayerId>) -> Layer {
         marks: Default::default(),
         link: None,
         effects: Vec::new(),
+        shape: None,
         outside: None,
     }
 }

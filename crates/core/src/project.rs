@@ -691,6 +691,7 @@ impl crate::State {
         self.transform.is_none()
             && !self.adjusting
             && self.text_edit.is_none()
+            && self.shape_edit.is_none()
             && self.pending_doc.is_none()
             && self.feather_base.is_none()
             && self.selection_before.is_none()
@@ -704,7 +705,8 @@ impl crate::State {
         if self.scene.is_some() || self.stroke.is_some() {
             return None;
         }
-        let edited = self.text_edit.as_ref().map(|t| &t.before);
+        let shape = self.shape_edit.as_ref().map(|s| &s.before);
+        let edited = self.text_edit.as_ref().map(|t| &t.before).or(shape);
         Some(edited.or(self.pending_doc.as_ref()).unwrap_or(&self.doc).clone())
     }
 
@@ -4291,6 +4293,7 @@ pub fn import_pages(
             marks: Default::default(),
             link: None,
             effects: Vec::new(),
+            shape: None,
             outside: None,
         });
     }

@@ -5,17 +5,20 @@
 
 use egui::{Align2, Color32, CursorIcon, Id, Key, Order, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use procraft_core::layer_effects::GradientOn;
-use procraft_core::{CanvasSession, DrawnReach, GradientInfo, Gradients, tr};
+use procraft_core::{CanvasSession, DrawnReach, GradientInfo, Gradients, ShapeDraw, tr};
 use procraft_engine::array::{Array, Kind};
-use procraft_engine::figure::{Figure, Kind as Shape, Paint};
-use procraft_engine::geom::Vec2 as Point;
+use procraft_engine::figure::{Figure, Kind as Shape};
+use procraft_engine::geom::{Affine, Vec2 as Point};
 use procraft_engine::gradient_fill::{Ends, Gradient, Kind as Way, Stop};
+use procraft_engine::mesh_warp::MeshWarp;
+use procraft_engine::shape::{Combine, LayerShape, MOST_PARTS, Part as Piece};
 
 use crate::array_tool::{ArrayTool, KINDS};
 use crate::colours::Colours;
 use crate::compact_colours::{CompactColours, Picked};
 use crate::icons::{self, Icon, Part};
 use crate::look::{Look, Themed, Weight, argb, pc, text};
+use crate::mesh_tool::{self, MeshTool};
 use crate::steps::{self, Steps};
 use crate::transform::{
     Button, MENU_ARROW, MENU_GROUP, MENU_LINE, MENU_TEXT, MENU_WIDTH, Tapped, button_tip, floating_toolbar,
@@ -116,6 +119,33 @@ const PAINTS: [(&str, Icon); 3] = [
         ),
     ),
 ];
+/// How the next shape goes with the one set out: on a layer of its own, or as part of it.
+const JOINS: [(Option<Combine>, &str, Icon); 5] = [
+    (None, "New layer", line_icon!("join none", "M3.5 9L12.5 9L12.5 18L3.5 18ZM15 5L20.5 5L20.5 10.5L15 10.5Z")),
+    (Some(Combine::Join), "Join", JOIN),
+    (Some(Combine::CutOut), "Cut out", CUT_OUT),
+    (Some(Combine::Overlap), "Overlap", OVERLAP),
+    (Some(Combine::Exclude), "Exclude", EXCLUDE),
+];
+pub(crate) const JOIN: Icon = line_icon!("join", "M4 4L15 4L15 9L20 9L20 20L9 20L9 15L4 15Z", solid);
+pub(crate) const CUT_OUT: Icon = line_icon!(
+    "cut out",
+    "M4 4L15 4L15 9L9 9L9 15L4 15ZM10.5 10.5L20 10.5L20 20L10.5 20ZM11.9 11.9L11.9 18.6L18.6 18.6L18.6 11.9Z",
+    solid
+);
+pub(crate) const OVERLAP: Icon = line_icon!(
+    "overlap",
+    "M9 9L15 9L15 15L9 15ZM4 4L15 4L15 7.6L13.6 7.6L13.6 5.4L5.4 5.4L5.4 13.6L7.6 13.6L7.6 15L4 15ZM20 20L9 20L9 16.4L10.4 16.4L10.4 18.6L18.6 18.6L18.6 10.4L16.4 10.4L16.4 9L20 9Z",
+    solid
+);
+pub(crate) const EXCLUDE: Icon =
+    line_icon!("exclude", "M4 4L15 4L15 9L20 9L20 20L9 20L9 15L4 15ZM9 9L9 15L15 15L15 9Z", solid);
+const COMBINE: Icon = line_icon!("combine shapes", "M4 4L15 4L15 15L4 15ZM9 15L9 20L20 20L20 9L15 9");
+/// How many buttons the shapes' bar has.
+const SHAPE_BUTTONS: usize = 6;
+/// A shape no bigger than this is drawn anew as it is dragged; a bigger one beside, the last of it as soon
+/// as that is done (canvas pixels).
+const DRAWN_AT_ONCE: u64 = 300_000;
 const WAYS: [(Way, &str, Icon); 5] = [
     (Way::Linear, "Linear", line_icon!("way linear", "M5 5L5 19M9 5L9 19M14 5L14 19M20 5L20 19")),
     (
@@ -211,6 +241,7 @@ pub enum Tool {
     Shapes,
     Gradient,
     Array,
+    Warp,
 }
 
 /// One of a gradient's colours, as it is set here.
@@ -239,6 +270,8 @@ enum Hold {
     Array(Point, Point),
     /// A point of an array's curve.
     CurvePoint(usize),
+    /// What a warp's grid says is held.
+    Mesh,
     /// Nothing until it is let go (it closed a popover).
     Nothing,
 }
@@ -248,6 +281,8 @@ enum Popup {
     Shapes,
     /// A shape's gradient.
     Blend,
+    /// How shapes go together.
+    Combine,
     Library,
     Options,
 }
@@ -289,6 +324,11 @@ struct Set {
     /// A shape is filled with the gradient, turned so (radians).
     blends: bool,
     turn: f32,
+    pieces: Vec<Piece>,
+    piece: usize,
+    rest_wide: f32,
+    follows: Option<(Figure, Point, Point)>,
+    warp: Option<MeshWarp>,
 }
 
 pub struct DrawTool {
@@ -308,6 +348,21 @@ pub struct DrawTool {
     /// It is filled with the gradient, which fits it, turned so far (radians).
     blends: bool,
     turn: f32,
+    /// Or lies as it was laid when the shape was so.
+    follows: Option<(Figure, Point, Point)>,
+    /// All the figures of the shape set out, `figure` standing for one of them; none for one alone.
+    pieces: Vec<Piece>,
+    piece: usize,
+    /// How wide the shape's outline is, while a line of it has its own width.
+    rest_wide: f32,
+    /// The layer whose shape it is, as that was; and how the next was to look before it was taken up.
+    edits: Option<(u64, LayerShape)>,
+    aside: Option<Box<Set>>,
+    /// How the next goes with it.
+    joins: Option<Combine>,
+    /// What that is to be, where it isn't the kind in hand.
+    next: Option<Shape>,
+    drawing: Option<std::sync::mpsc::Receiver<(ShapeDraw, Vec<u8>)>>,
     // a gradient
     way: Way,
     line: Option<(Point, Point)>,
@@ -327,10 +382,13 @@ pub struct DrawTool {
     /// Drawn into the layer, or onto one of its own, for good: a model's layers have no effects.
     painted: bool,
     array: ArrayTool,
+    mesh: MeshTool,
     /// What the array is of is to be transformed next.
     transforms: bool,
     // the interface
     hold: Option<Hold>,
+    /// A new shape has been dragged out.
+    begun: bool,
     /// Where the pointer was last.
     last: Option<Pos2>,
     popup: Option<Popup>,
@@ -362,6 +420,15 @@ impl Default for DrawTool {
             inner: 0.45,
             blends: false,
             turn: 0.0,
+            follows: None,
+            pieces: Vec::new(),
+            piece: 0,
+            rest_wide: 0.0,
+            edits: None,
+            aside: None,
+            joins: None,
+            next: None,
+            drawing: None,
             way: Way::Linear,
             line: None,
             colours: Vec::new(),
@@ -375,8 +442,10 @@ impl Default for DrawTool {
             fits: None,
             painted: false,
             array: ArrayTool::default(),
+            mesh: MeshTool::default(),
             transforms: false,
             hold: None,
+            begun: false,
             last: None,
             popup: None,
             picking: None,
@@ -422,6 +491,13 @@ impl View {
         let (x, y) = (p.x * self.ppp - e, p.y * self.ppp - f);
         let det = a * d - b * c;
         Point::new((d * x - c * y) / det, (a * y - b * x) / det)
+    }
+
+    /// The same of what lies on the canvas as `m` has it.
+    fn on(&self, m: Affine) -> View {
+        let [a, b, c, d, e, f] = self.m;
+        let to = m.then(Affine { a, b, c, d, e, f });
+        View { m: [to.a, to.b, to.c, to.d, to.e, to.f], ppp: self.ppp }
     }
 
     pub(crate) fn pixels_per_point(&self) -> f32 {
@@ -556,6 +632,11 @@ impl DrawTool {
             self.open = self.array.begin(ctx, session, self.size, effect);
             return self.open;
         }
+        if tool == Tool::Warp {
+            self.open = self.mesh.begin(session, effect);
+            self.steps.landed(self.set());
+            return self.open;
+        }
         self.open = true;
         self.fill = rgb;
         if self.width <= 0.0 {
@@ -585,15 +666,8 @@ impl DrawTool {
         let had = current.and_then(|(layer, _)| session.gradient_on(layer, effect));
         self.on = current.map(|(layer, _)| (layer, had.as_ref().map(|(id, ..)| *id)));
         if let Some((_, g, inside)) = had {
-            let colour = |s: &Stop| {
-                let [r, g, b] = s.colour.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                Colour { at: s.position, rgb: u32::from_be_bytes([0, r, g, b]), opacity: s.opacity }
-            };
-            self.colours = g.stops.iter().map(colour).collect();
-            if g.reversed {
-                self.colours.iter_mut().for_each(|c| c.at = 1.0 - c.at);
-            }
-            (self.way, self.ends, self.vivid, self.opacity) = (g.kind, g.ends, g.vivid, g.opacity);
+            self.take_colours(&g);
+            self.opacity = g.opacity;
             self.line = Some((g.from, g.to));
             (self.inside, self.own_layer) = (inside, false);
             return;
@@ -607,6 +681,20 @@ impl DrawTool {
             Some(on) => on == GradientOn::Paint && !within,
             None => !self.painted || !session.paints_current(),
         };
+    }
+
+    /// Its kind and colours as `g` has them.
+    fn take_colours(&mut self, g: &Gradient) {
+        let colour = |s: &Stop| {
+            let [r, g, b] = s.colour.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            Colour { at: s.position, rgb: u32::from_be_bytes([0, r, g, b]), opacity: s.opacity }
+        };
+        self.colours = g.stops.iter().map(colour).collect();
+        if g.reversed {
+            self.colours.iter_mut().for_each(|c| c.at = 1.0 - c.at);
+        }
+        (self.way, self.ends, self.vivid) = (g.kind, g.ends, g.vivid);
+        self.chosen = 0;
     }
 
     /// Whether the gradient is an effect of the layer it is on.
@@ -636,7 +724,10 @@ impl DrawTool {
     /// Lets go of what is set out and closes.
     pub fn close(&mut self, session: &CanvasSession) {
         self.open = false;
+        self.let_shape_go(session, false);
+        (self.joins, self.next, self.drawing) = (None, None, None);
         self.array.close(session);
+        self.mesh.close(session);
         if let Some((layer, effect)) = self.on.take().filter(|_| self.shown.take().is_some()) {
             session.keep_gradient(layer, effect, None);
         }
@@ -670,6 +761,11 @@ impl DrawTool {
             own_layers: self.array.own_layers,
             blends: self.blends,
             turn: self.turn,
+            pieces: self.pieces.clone(),
+            piece: self.piece,
+            rest_wide: self.rest_wide,
+            follows: self.follows,
+            warp: self.mesh.warp.clone(),
         }
     }
 
@@ -680,7 +776,9 @@ impl DrawTool {
         (self.way, self.line, self.colours) = (to.way, to.line, to.colours);
         (self.ends, self.vivid, self.inside) = (to.ends, to.vivid, to.inside);
         (self.array.array, self.array.own_layers) = (to.array, to.own_layers);
-        (self.blends, self.turn) = (to.blends, to.turn);
+        (self.blends, self.turn, self.follows) = (to.blends, to.turn, to.follows);
+        (self.pieces, self.piece, self.rest_wide) = (to.pieces, to.piece, to.rest_wide);
+        self.mesh.put(to.warp);
         if self.own_layer != to.own_layer {
             self.own_layer = to.own_layer;
             self.reach = session.drawn_reach(self.new_layer(), REACH_SIDE);
@@ -696,11 +794,13 @@ impl DrawTool {
     pub fn step(&mut self, session: &CanvasSession, undo: bool) {
         let now = self.set();
         if !undo && self.relaid > 0 {
+            self.let_shape_go(session, true);
             session.redo();
             (self.laid, self.relaid) = (self.laid + 1, self.relaid - 1);
         } else if let Some(to) = self.steps.step(undo, &now) {
             self.put(session, to);
         } else if undo && self.laid > 0 {
+            self.let_shape_go(session, true);
             session.undo();
             (self.laid, self.relaid) = (self.laid - 1, self.relaid + 1);
         }
@@ -733,14 +833,242 @@ impl DrawTool {
         self.tool == Tool::Shapes || self.own_layer
     }
 
-    fn paint(&self) -> Paint {
-        let (fill, line) = match self.paint {
-            _ if is_line(self.kind) => (None, Some(self.outline_shown())),
+    /// The shape set out: its figures, and what it is painted with.
+    fn whole(&self) -> Option<LayerShape> {
+        let f = self.figure?;
+        let mut parts = self.pieces.clone();
+        match parts.get_mut(self.piece) {
+            Some(p) => *p = p.with_figure(&f),
+            None => parts = vec![Piece::new(&f, Combine::Join)],
+        }
+        let mut width = self.width;
+        if self.own_width() {
+            width = self.rest_wide;
+            parts.iter_mut().skip(self.piece).take(1).for_each(|p| p.width = Some(self.width));
+        }
+        let lines = parts.iter().all(|p| is_line(p.kind));
+        let (fill, outline) = match self.paint {
+            _ if lines => (None, Some(self.outline_shown())),
             0 => (Some(self.fill), None),
             1 => (None, Some(self.outline)),
             _ => (Some(self.fill), Some(self.outline)),
         };
-        Paint { fill, outline: line, width: self.width, opacity: self.opacity }
+        let mut shape = LayerShape { parts, fill, outline, width, opacity: self.opacity, gradient: None };
+        if self.blends {
+            match self.follows {
+                // (laid by hand: carried as the shape is)
+                Some((was, from, to)) => {
+                    let to_now = |p: Point| {
+                        let q = turned(p - was.centre, -was.angle);
+                        let k = |now: f32, was: f32| now / was.max(0.01);
+                        let q = Point::new(q.x * k(f.half.x, was.half.x), q.y * k(f.half.y, was.half.y));
+                        f.centre + turned(q, f.angle)
+                    };
+                    shape.fill_with(&self.gradient_along(to_now(from), to_now(to), 1.0), None);
+                }
+                None => {
+                    let (from, to) = f.gradient_line(self.way, self.turn);
+                    shape.fill_with(&self.gradient_along(from, to, 1.0), Some(self.turn));
+                }
+            }
+        }
+        Some(shape)
+    }
+
+    /// Whether the figure in hand is a line among others, as wide as it is itself.
+    fn own_width(&self) -> bool {
+        self.pieces.len() > 1 && is_line(self.kind)
+    }
+
+    /// The window as the figure in hand lies on it.
+    fn figure_view(&self, view: &View) -> View {
+        let lean = self.pieces.get(self.piece).map_or(Affine::IDENTITY, |p| {
+            let [a, b, c, d, e, f] = p.lean;
+            Affine { a, b, c, d, e, f }
+        });
+        view.on(lean)
+    }
+
+    /// Opens on layer `id`'s shape; false if it is none any more.
+    pub fn begin_shape(&mut self, ctx: &egui::Context, session: &CanvasSession, id: u64, rgb: u32) -> bool {
+        let info = session.info();
+        self.begin(ctx, session, Tool::Shapes, rgb, (info.width, info.height), None);
+        let taken = self.edit_shape(session, id, None);
+        self.open = taken;
+        taken
+    }
+
+    /// Takes up the shape layer `id` is, the figure of it at `at` in hand; false if it is none.
+    pub fn edit_shape(&mut self, session: &CanvasSession, id: u64, at: Option<Point>) -> bool {
+        self.let_shape_go(session, true);
+        let Some(shape) = session.shape_begin(id) else { return false };
+        self.aside.get_or_insert(Box::new(self.set()));
+        self.edits = Some((id, shape.clone()));
+        let lines = shape.lines();
+        self.paint = match (shape.fill, shape.outline) {
+            _ if lines => 1,
+            (Some(_), None) => 0,
+            (None, _) => 1,
+            _ => 2,
+        };
+        self.fill = shape.fill.unwrap_or(self.fill);
+        self.outline = shape.outline.or(shape.fill.filter(|_| lines)).unwrap_or(self.outline);
+        (self.width, self.rest_wide, self.opacity) = (shape.width, shape.width, shape.opacity);
+        let gradient = shape.gradient();
+        (self.blends, self.follows) = (gradient.is_some(), None);
+        self.pieces = if shape.parts.len() > 1 || !shape.parts.iter().all(|p| p.lean == Piece::lean_none()) {
+            shape.parts.clone()
+        } else {
+            Vec::new()
+        };
+        // (the last under the pointer: it was drawn over the others)
+        let under = |p: &Piece| {
+            let one = LayerShape { parts: vec![*p], fill: Some(0), outline: None, gradient: None, ..shape.clone() };
+            at.is_some_and(|at| one.takes(at, 2.0))
+        };
+        let piece = shape.parts.iter().rposition(under).unwrap_or(shape.parts.len().saturating_sub(1));
+        let Some(first) = shape.parts.get(piece) else { return false };
+        self.take_piece(piece, first);
+        if let Some(g) = gradient {
+            self.take_colours(&g);
+            match shape.gradient.as_ref().and_then(|g| g.fits) {
+                Some(turn) => self.turn = turn,
+                None => self.follows = self.figure.map(|f| (f, g.from, g.to)),
+            }
+        }
+        self.steps = Steps::default();
+        self.steps.landed(self.set());
+        self.changed = true;
+        true
+    }
+
+    /// Figure `i` of the shape, `p`, in hand.
+    fn take_piece(&mut self, i: usize, p: &Piece) {
+        let f = p.figure();
+        if self.own_width() {
+            self.width = self.rest_wide;
+        }
+        (self.piece, self.kind, self.figure) = (i, f.kind, Some(f));
+        (self.corner, self.points, self.inner) = (f.corner, f.points, f.inner);
+        if self.own_width() {
+            self.rest_wide = self.width;
+            self.width = p.width.unwrap_or(self.width);
+        }
+    }
+
+    /// Another figure of the shape in hand, that under `at`, if there is one.
+    fn turn_to(&mut self, at: Point) -> bool {
+        let Some(shape) = self.whole().filter(|s| s.parts.len() > 1) else { return false };
+        let under = |p: &Piece| {
+            LayerShape { parts: vec![*p], fill: Some(0), outline: None, gradient: None, ..shape.clone() }.takes(at, 2.0)
+        };
+        let Some((i, p)) = shape.parts.iter().enumerate().rev().find(|(i, p)| *i != self.piece && under(p)) else {
+            return false;
+        };
+        self.pieces.clone_from(&shape.parts);
+        self.take_piece(i, p);
+        self.changed = true;
+        true
+    }
+
+    /// Ends what is being done to a layer's shape, kept (`keep`) or not; true if there was one, and it changed.
+    fn let_shape_go(&mut self, session: &CanvasSession, keep: bool) -> bool {
+        let Some((_, was)) = self.edits.take() else { return false };
+        let now = self.whole().filter(|now| keep && *now != was);
+        if let Some(now) = &now {
+            session.set_shape(now);
+        }
+        session.shape_end(now.is_some());
+        self.pieces.clear();
+        self.piece = 0;
+        if let Some(aside) = self.aside.take() {
+            self.put(session, *aside);
+        }
+        (self.figure, self.follows) = (None, None);
+        self.steps = Steps::default();
+        self.steps.landed(self.set());
+        now.is_some()
+    }
+
+    /// What is set out ends here, and the next begins: what was painted can be undone from here on.
+    fn next_shape(&mut self, session: &CanvasSession) -> bool {
+        let before = session.layer_stats().used;
+        let changed = self.edits.is_some();
+        let kept = if changed {
+            self.laid += usize::from(self.let_shape_go(session, true));
+            true
+        } else {
+            self.keep(session)
+        };
+        self.laid += usize::from(!changed && session.layer_stats().used > before);
+        self.relaid = 0;
+        self.steps = Steps::default();
+        self.steps.landed(self.set());
+        kept
+    }
+
+    /// The figure in hand taken away: out of its shape, or with its layer.
+    fn remove_figure(&mut self, session: &CanvasSession) {
+        let several = self.whole().filter(|s| s.parts.len() > 1);
+        if let Some(mut shape) = several {
+            shape.remove(self.piece);
+            let i = self.piece.min(shape.parts.len().saturating_sub(1));
+            if self.own_width() {
+                self.width = self.rest_wide;
+            }
+            self.pieces.clone_from(&shape.parts);
+            self.kind = Shape::Rectangle;
+            if let Some(p) = shape.parts.get(i) {
+                self.take_piece(i, p);
+            }
+        } else if let Some((id, _)) = &self.edits {
+            let id = *id;
+            self.let_shape_go(session, false);
+            if session.delete_layer(id) {
+                self.laid += 1;
+                self.relaid = 0;
+            }
+        } else {
+            self.figure = None;
+        }
+        self.changed = true;
+    }
+
+    /// The shape's layer drawn as the shape is now.
+    fn show_shape(&mut self, ctx: &egui::Context, session: &CanvasSession) {
+        if self.edits.is_some()
+            && self.changed
+            && let Some(shape) = self.whole()
+        {
+            self.changed = false;
+            session.set_shape(&shape);
+        }
+        if let Some(drawn) = self.drawing.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+            match drawn {
+                Ok(drawn) => {
+                    session.shape_draw_put(drawn);
+                    self.drawing = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.drawing = None,
+            }
+        }
+        let Some(job) = session.shape_draw_start() else { return };
+        ctx.request_repaint();
+        if job.area() <= DRAWN_AT_ONCE {
+            session.shape_draw_put(job.draw());
+            return;
+        }
+        let (done, drawing) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            _ = done.send(job.draw());
+            ctx.request_repaint();
+        });
+        self.drawing = Some(drawing);
     }
 
     /// A line is all outline: in the fill's colour where only a fill is chosen.
@@ -751,12 +1079,6 @@ impl DrawTool {
     fn gradient(&self) -> Option<Gradient> {
         let (from, to) = self.line?;
         Some(self.gradient_along(from, to, self.opacity))
-    }
-
-    /// The gradient `figure` is filled with, if it is.
-    fn figure_gradient(&self, figure: &Figure) -> Option<Gradient> {
-        let (from, to) = figure.gradient_line(self.way, self.turn);
-        self.blends.then(|| self.gradient_along(from, to, 1.0))
     }
 
     fn gradient_along(&self, from: Point, to: Point, opacity: f32) -> Gradient {
@@ -780,12 +1102,18 @@ impl DrawTool {
         if self.tool == Tool::Array {
             return self.array.keep(session);
         }
-        if let Some(figure) = self.figure.take() {
+        if self.tool == Tool::Warp {
+            return self.mesh.keep(session);
+        }
+        if self.edits.is_some() {
+            self.let_shape_go(session, true);
+            return true;
+        }
+        if let Some(shape) = self.whole() {
+            self.figure = None;
             let name = SHAPES.iter().find(|s| s.0 == self.kind).map_or("Shape", |s| s.1);
             let stats = session.layer_stats();
-            let gradient = self.figure_gradient(&figure);
-            let gradient = gradient.as_ref().map(|g| (g, tr("Outline")));
-            let id = session.draw_figure(&figure, &self.paint(), tr(name), gradient);
+            let id = session.draw_shape(&shape, tr(name), tr("Outline"));
             // (all of it off the canvas, or of what is selected: nothing to paint, but no failure)
             return id.is_some() || stats.used < stats.maximum;
         }
@@ -836,7 +1164,11 @@ impl DrawTool {
             let had = self.is_effect() && self.on.is_some_and(|(_, effect)| effect.is_some());
             if had && escape {
                 done = Some(false);
-            } else if delete && self.tool == Tool::Shapes || escape && self.set_out() {
+            } else if delete && self.tool == Tool::Shapes {
+                self.remove_figure(session);
+            } else if escape && self.edits.is_some() {
+                self.let_shape_go(session, false);
+            } else if escape && self.set_out() {
                 self.figure = None;
                 self.line = None;
                 self.changed = true;
@@ -844,7 +1176,7 @@ impl DrawTool {
                 done = Some(false);
             } else if delete && self.tool == Tool::Array {
                 self.array.remove_point();
-            } else if delete {
+            } else if delete && self.tool == Tool::Gradient {
                 self.remove_colour(self.chosen);
             }
         } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
@@ -882,15 +1214,18 @@ impl DrawTool {
             Tool::Shapes => tr("Shapes"),
             Tool::Gradient => tr("Gradient fill"),
             Tool::Array => tr("Array"),
+            Tool::Warp => tr("Mesh Warp"),
         };
         let said = match self.tool {
+            Tool::Shapes if self.set_out() && self.joins.is_some() => tr("Drag to add to this shape."),
             _ if self.set_out() => "",
-            Tool::Shapes => tr("Drag on the canvas to draw. Hold Shift to keep it even."),
+            Tool::Shapes => tr("Drag on the canvas to draw. Tap a shape to change it."),
             Tool::Gradient => tr("Drag across the canvas to lay the gradient."),
             Tool::Array if self.array.array.kind == Kind::Curve => {
                 tr("Drag the points. Tap the line, or past its end, to add one.")
             }
             Tool::Array => tr("Drag anywhere to spread the copies."),
+            Tool::Warp => tr("Drag the points, or anywhere inside the grid."),
         };
         header(ctx, look, title, said)
     }
@@ -928,7 +1263,7 @@ impl DrawTool {
                         Hold::Pan
                     } else {
                         let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
-                        self.pressed(session, view, from, kept)
+                        self.pressed(session, view, from, kept, shift)
                     });
                 }
                 return;
@@ -937,7 +1272,7 @@ impl DrawTool {
                 self.dragged(session, view, p, at, ui.input(|i| i.pointer.delta()), (shift, alt));
                 ui.ctx().request_repaint();
             } else {
-                self.let_go(view, at);
+                self.let_go(session, view, at);
             }
         });
     }
@@ -1037,6 +1372,9 @@ impl DrawTool {
     }
 
     fn cursor(&self, view: &View, at: Pos2) -> CursorIcon {
+        if self.tool == Tool::Warp {
+            return self.mesh.cursor(at, view.back(at), |p| view.out(p));
+        }
         if self.tool == Tool::Array {
             return match self.takes_curve(view, at) {
                 _ if self.array.array.kind != Kind::Curve => CursorIcon::Move,
@@ -1045,6 +1383,7 @@ impl DrawTool {
             };
         }
         if let Some(f) = &self.figure {
+            let view = &self.figure_view(view);
             return match DrawTool::takes_figure(view, f, at) {
                 Some(Hold::Size(x, y, _)) => {
                     let to = view.out(f.centre + turned(Point::new(f.half.x * x, f.half.y * y), f.angle));
@@ -1069,7 +1408,7 @@ impl DrawTool {
         }
     }
 
-    fn pressed(&mut self, session: &CanvasSession, view: &View, at: Pos2, kept: &mut bool) -> Hold {
+    fn pressed(&mut self, session: &CanvasSession, view: &View, at: Pos2, kept: &mut bool, shift: bool) -> Hold {
         let p = view.back(at);
         match self.tool {
             Tool::Array if self.array.array.kind == Kind::Curve => {
@@ -1083,19 +1422,28 @@ impl DrawTool {
                 };
                 held.map_or(Hold::Nothing, Hold::CurvePoint)
             }
+            Tool::Warp => {
+                self.mesh.pressed(at, p, shift, |p| view.out(p));
+                Hold::Mesh
+            }
             Tool::Array => self.array.handle().map_or(Hold::Nothing, |(_, at)| Hold::Array(p, at)),
             Tool::Shapes => {
                 if let Some(f) = &self.figure {
-                    if let Some(hold) = DrawTool::takes_figure(view, f, at) {
+                    if let Some(hold) = DrawTool::takes_figure(&self.figure_view(view), f, at) {
                         return hold;
                     }
+                    // another of its figures is taken up, and moved with the same press
+                    if self.turn_to(p)
+                        && let Some(f) = &self.figure
+                    {
+                        let own = self.figure_view(view).back(at);
+                        return Hold::Move(own, f.centre);
+                    }
+                    if self.joins.is_some() {
+                        return Hold::New(p);
+                    }
                     // a press elsewhere is done with this one, and begins the next
-                    let before = session.layer_stats().used;
-                    *kept &= self.keep(session);
-                    self.laid += usize::from(session.layer_stats().used > before);
-                    self.relaid = 0;
-                    self.steps = Steps::default();
-                    self.steps.landed(self.set());
+                    *kept &= self.next_shape(session);
                 }
                 Hold::New(p)
             }
@@ -1127,6 +1475,8 @@ impl DrawTool {
         if delta == Vec2::ZERO && !matches!(self.hold, Some(Hold::New(_) | Hold::Size(..))) {
             return;
         }
+        // (what is in hand may lie on the canvas leaning)
+        let own = self.figure_view(view).back(at);
         match self.hold {
             Some(Hold::Pan) => {
                 let (x, y) = (at.x * view.ppp, at.y * view.ppp);
@@ -1134,7 +1484,7 @@ impl DrawTool {
                 return;
             }
             Some(Hold::New(from)) => {
-                if (view.out(from) - at).length() < 4.0 && self.figure.is_none() && self.line.is_none() {
+                if (view.out(from) - at).length() < 4.0 && !self.begun && self.line.is_none() {
                     return;
                 }
                 if self.tool == Tool::Gradient {
@@ -1142,6 +1492,10 @@ impl DrawTool {
                         self.line = Some((from, stepped(from, p, shift)));
                     }
                 } else {
+                    if !std::mem::replace(&mut self.begun, true) && self.figure.is_some() && !self.add_piece(session) {
+                        self.hold = Some(Hold::Nothing);
+                        return;
+                    }
                     self.figure = Some(self.new_figure(from, p, shift, alt));
                 }
             }
@@ -1151,21 +1505,22 @@ impl DrawTool {
                 self.array.bring(if self.array.array.kind == Kind::Line { stepped(begins, to, shift) } else { to });
             }
             Some(Hold::CurvePoint(i)) => self.array.bring_point(i, p),
+            Some(Hold::Mesh) => self.mesh.dragged(p),
             Some(Hold::Move(from, centre)) => {
                 if let Some(f) = &mut self.figure {
-                    f.centre = centre + (p - from);
+                    f.centre = centre + (own - from);
                 }
             }
             Some(Hold::Turn(angle, from)) => {
                 if let Some(f) = &mut self.figure {
-                    let d = p - f.centre;
+                    let d = own - f.centre;
                     let to = angle + d.y.atan2(d.x) - from;
                     f.angle = if shift { (to / STEP).round() * STEP } else { to };
                 }
             }
             Some(Hold::Size(x, y, was)) => {
                 if let Some(f) = &mut self.figure {
-                    *f = sized(&was, (x, y), p, shift, alt);
+                    *f = sized(&was, (x, y), own, shift, alt);
                 }
             }
             Some(Hold::End(i)) => {
@@ -1173,9 +1528,9 @@ impl DrawTool {
                     let out = turned(Point::new(f.half.x, 0.0), f.angle);
                     let (mut a, mut b) = (f.centre - out, f.centre + out);
                     if i == 0 {
-                        a = stepped(b, p, shift)
+                        a = stepped(b, own, shift)
                     } else {
-                        b = stepped(a, p, shift)
+                        b = stepped(a, own, shift)
                     }
                     lay_line(f, a, b);
                 } else if let Some((a, b)) = &mut self.line {
@@ -1196,9 +1551,57 @@ impl DrawTool {
         self.changed = true;
     }
 
-    fn let_go(&mut self, view: &View, at: Pos2) {
+    /// A figure more in the shape set out, going with it as is chosen, to be drawn next: false with no room.
+    fn add_piece(&mut self, session: &CanvasSession) -> bool {
+        // (one not on its layer yet goes there first)
+        if self.edits.is_none() {
+            let id = self.whole().and_then(|shape| {
+                let name = SHAPES.iter().find(|s| s.0 == self.kind).map_or("Shape", |s| s.1);
+                session.draw_shape(&shape, tr(name), tr("Outline"))
+            });
+            let Some(id) = id else { return false };
+            let joins = self.joins;
+            (self.laid, self.relaid) = (self.laid + 1, 0);
+            if !self.edit_shape(session, id, None) {
+                self.figure = None;
+                return true;
+            }
+            self.joins = joins;
+        }
+        let Some(shape) = self.whole().filter(|s| s.parts.len() < MOST_PARTS) else { return false };
+        if self.own_width() {
+            self.width = self.rest_wide;
+        }
+        self.pieces = shape.parts;
+        self.piece = self.pieces.len();
+        let Some(f) = self.figure else { return false };
+        self.kind = self.next.take().unwrap_or(self.kind);
+        self.pieces.push(Piece::new(&f, self.joins.unwrap_or_default()));
+        self.rest_wide = self.width;
+        true
+    }
+
+    fn let_go(&mut self, session: &CanvasSession, view: &View, at: Pos2) {
         let hold = self.hold.take();
         self.changed = true;
+        if hold == Some(Hold::Mesh) {
+            self.mesh.let_go();
+            return;
+        }
+        if let Some(Hold::New(from)) = hold
+            && self.tool == Tool::Shapes
+            && !std::mem::take(&mut self.begun)
+        {
+            // tapped: the shape there is taken up
+            let slack = NEAR * view.ppp / view.scale();
+            if self.figure.is_some() {
+                self.next_shape(session);
+            }
+            if let Some(id) = session.shape_at(from, slack) {
+                self.edit_shape(session, id, Some(from));
+            }
+            return;
+        }
         let Some(Hold::Colour(i, moved)) = hold else { return };
         if !moved {
             // tapped: its colour is picked
@@ -1285,8 +1688,13 @@ impl DrawTool {
             self.array.see(ctx, session, |p| view.out(p));
             return;
         }
+        if self.tool == Tool::Warp {
+            self.mesh.show(ctx, session);
+            return;
+        }
         self.show_on_layer(ctx, session);
-        if !self.set_out() || self.is_effect() {
+        self.show_shape(ctx, session);
+        if !self.set_out() || self.is_effect() || self.edits.is_some() {
             self.seen = None;
             return;
         }
@@ -1310,11 +1718,10 @@ impl DrawTool {
         let (from, to, scale);
         let mut pixels;
         let size: [usize; 2];
-        if let Some(f) = &self.figure {
-            let paint = self.paint();
-            let (lo, hi) = f.bounds(&paint);
-            from = Point::new((lo.x - 1.0).max(0.0).floor(), (lo.y - 1.0).max(0.0).floor());
-            to = Point::new((hi.x + 1.0).min(self.size.x).ceil(), (hi.y + 1.0).min(self.size.y).ceil());
+        if let Some(shape) = self.whole() {
+            let reach = shape.reach();
+            from = Point::new(reach.x0.max(0) as f32, reach.y0.max(0) as f32);
+            to = Point::new((reach.x1 as f32).min(self.size.x), (reach.y1 as f32).min(self.size.y));
             let (w, h) = (to.x - from.x, to.y - from.y);
             if w < 1.0 || h < 1.0 {
                 return None;
@@ -1322,10 +1729,7 @@ impl DrawTool {
             scale = view.scale().min(1.0).min((SEEN / (w * h)).sqrt());
             size = [(w * scale).ceil().max(1.0) as usize, (h * scale).ceil().max(1.0) as usize];
             let [w, h] = size.map(|n| n as u32);
-            pixels = match self.figure_gradient(f) {
-                Some(g) => f.draw_filled(&paint, &g, from, scale, (w, h)),
-                None => f.draw(&paint, from, scale, w, h),
-            };
+            pixels = shape.draw(from, scale, w, h);
         } else {
             let gradient = self.gradient()?;
             (from, to) = (Point::new(0.0, 0.0), self.size);
@@ -1365,6 +1769,10 @@ impl DrawTool {
             painter.circle_filled(at, 6.5, Color32::WHITE);
             painter.circle_filled(at, 4.5, blue);
         };
+        if self.tool == Tool::Warp {
+            self.mesh.marks(&painter, |p| view.out(p));
+            return;
+        }
         if self.tool == Tool::Array {
             let out: Vec<Pos2> = self.array.line().iter().map(|(p, _)| view.out(*p)).collect();
             if out.len() > 1 {
@@ -1383,8 +1791,25 @@ impl DrawTool {
             dot(view.out(b));
             return;
         }
+        // the shape's other figures, faintly
+        let others = self.pieces.iter().enumerate().filter(|(i, _)| *i != self.piece && self.pieces.len() > 1);
+        for piece in others.map(|(_, p)| p) {
+            let one = LayerShape {
+                parts: vec![Piece { width: piece.width.or(Some(self.rest_wide)), ..*piece }],
+                fill: Some(0),
+                outline: None,
+                width: 1.0,
+                opacity: 1.0,
+                gradient: None,
+            };
+            for edge in one.edges() {
+                let out: Vec<Pos2> = edge.iter().map(|p| view.out(*p)).collect();
+                painter.add(egui::Shape::closed_line(out.clone(), Stroke::new(2.5, shade)));
+                painter.add(egui::Shape::closed_line(out, Stroke::new(1.0, blue)));
+            }
+        }
         if let Some(f) = &self.figure {
-            let handles = DrawTool::handles(view, f);
+            let handles = DrawTool::handles(&self.figure_view(view), f);
             if !is_line(f.kind) {
                 let corners: Vec<Pos2> = handles.iter().filter(|h| h.0 != 0.0 && h.1 != 0.0).map(|h| h.2).collect();
                 for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
@@ -1448,10 +1873,32 @@ impl DrawTool {
             }
             return false;
         }
+        if self.tool == Tool::Warp {
+            let smooth = self.mesh.warp.as_ref().is_some_and(|w| w.smooth);
+            let segments =
+                [(&mesh_tool::SMOOTH, tr("Smooth"), smooth), (&mesh_tool::STRAIGHT, tr("Straight"), !smooth)];
+            let buttons = [
+                Button::new(&REMOVE, tr("Fewer"), 34.0),
+                Button::new(&ADD_ONE, tr("More"), 34.0),
+                Button::new(&mesh_tool::CHOOSE, tr("Select points"), 34.0).active(self.mesh.choosing),
+                Button::new(&mesh_tool::RESET, tr("Reset"), 34.0),
+                Button::new(&OPTIONS, tr("Options"), 34.0).active(open(Popup::Options)),
+            ];
+            match floating_toolbar(ctx, look, "draw toolbar", ROOMY, &segments, &buttons, 24.0) {
+                Some(Tapped::Segment(i)) => self.mesh.warp.iter_mut().for_each(|w| w.smooth = i == 0),
+                Some(Tapped::Button(0)) => self.mesh.more(-1),
+                Some(Tapped::Button(1)) => self.mesh.more(1),
+                Some(Tapped::Button(2)) => self.mesh.choosing = !self.mesh.choosing,
+                Some(Tapped::Button(3)) => self.mesh.reset(),
+                Some(Tapped::Button(4)) => self.toggle(Popup::Options),
+                _ => {}
+            }
+            return false;
+        }
         if self.tool == Tool::Shapes {
             let segments: Vec<(&Icon, &str, bool)> =
                 PAINTS.iter().enumerate().map(|(i, (name, icon))| (icon, tr(name), self.paint == i)).collect();
-            let shape = SHAPES.iter().find(|s| s.0 == self.kind);
+            let shape = SHAPES.iter().find(|s| s.0 == self.next.unwrap_or(self.kind));
             let Some(shape) = shape else { return false };
             let fills = self.paint != 1;
             let outlines = self.paint != 0;
@@ -1465,6 +1912,7 @@ impl DrawTool {
                     .enabled(outlines),
                 Button::new(&GRADIENT_ICON, tr("Gradient"), 34.0)
                     .active(open(Popup::Blend) || picking(&|p| matches!(p, Picks::Stop(_)))),
+                Button::new(&COMBINE, tr("Combine"), 34.0).active(open(Popup::Combine) || self.joins.is_some()),
                 Button::new(&OPTIONS, tr("Options"), 34.0).active(open(Popup::Options)),
             ];
             match floating_toolbar(ctx, look, "draw toolbar", ROOMY, &segments, &buttons, 24.0) {
@@ -1480,7 +1928,8 @@ impl DrawTool {
                     self.changed |= !std::mem::replace(&mut self.blends, true);
                     self.toggle(Popup::Blend);
                 }
-                Some(Tapped::Button(4)) => self.toggle(Popup::Options),
+                Some(Tapped::Button(4)) => self.toggle(Popup::Combine),
+                Some(Tapped::Button(5)) => self.toggle(Popup::Options),
                 _ => {}
             }
             return false;
@@ -1545,9 +1994,9 @@ impl DrawTool {
     fn pick(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession, colours: &Colours) {
         let Some((what, picker)) = &mut self.picking else { return };
         let (index, count) = match what {
-            Picks::Fill => (1, 5),
-            Picks::Outline => (2, 5),
-            Picks::Stop(_) if self.tool == Tool::Shapes => (3, 5),
+            Picks::Fill => (1, SHAPE_BUTTONS),
+            Picks::Outline => (2, SHAPE_BUTTONS),
+            Picks::Stop(_) if self.tool == Tool::Shapes => (3, SHAPE_BUTTONS),
             Picks::Stop(_) => (1, GRADIENT_BUTTONS),
         };
         let (tip_x, tip_y) = button_tip(ctx, ROOMY, index, count);
@@ -1579,16 +2028,21 @@ impl DrawTool {
         let Some(popup) = self.popup else { return };
         let shapes = self.tool == Tool::Shapes;
         let arrays = self.tool == Tool::Array;
+        let warp = self.tool == Tool::Warp;
         let (index, count) = match popup {
+            _ if warp => (4, 5),
             _ if arrays => (2, if self.array.array.kind == Kind::Curve { 5 } else { 4 }),
-            Popup::Shapes | Popup::Library => (0, if shapes { 5 } else { GRADIENT_BUTTONS }),
-            Popup::Blend => (3, 5),
-            Popup::Options => (if shapes { 4 } else { 5 }, if shapes { 5 } else { GRADIENT_BUTTONS }),
+            Popup::Shapes | Popup::Library => (0, if shapes { SHAPE_BUTTONS } else { GRADIENT_BUTTONS }),
+            Popup::Blend => (3, SHAPE_BUTTONS),
+            Popup::Combine => (4, SHAPE_BUTTONS),
+            Popup::Options => (5, if shapes { SHAPE_BUTTONS } else { GRADIENT_BUTTONS }),
         };
         let height = match popup {
             Popup::Shapes => 40.0 + 3.0 * 84.0,
             Popup::Library => 40.0 + 300.0,
+            Popup::Combine => 44.0 + 2.0 * 84.0 + 2.0 * 48.0 + 4.0,
             Popup::Blend => 44.0 + 48.0 + 52.0 + 52.0 + 59.0 + 8.0 + 170.0,
+            Popup::Options if warp => 44.0 + 59.0 * 2.0 + 16.0,
             Popup::Options if arrays => {
                 44.0 + 59.0 * self.array.sliders().len() as f32 + 48.0 * self.array.switches().len() as f32 + 12.0
             }
@@ -1607,6 +2061,7 @@ impl DrawTool {
                 Popup::Shapes => self.shape_tiles(ui, look, inner),
                 Popup::Library => self.library(ui, look, inner, gradients),
                 Popup::Blend => self.blend(ui, look, inner, gradients),
+                Popup::Combine => self.combining(ui, look, session, inner),
                 Popup::Options => self.options(ui, session, inner, shapes),
             }
         });
@@ -1618,21 +2073,7 @@ impl DrawTool {
         for (i, (kind, name, icon)) in SHAPES.iter().enumerate() {
             let at = inner.min + vec2(wide * (i % 3) as f32, 44.0 + 84.0 * (i / 3) as f32);
             let tile = Rect::from_min_size(at, vec2(wide, 80.0)).shrink2(vec2(3.0, 1.0));
-            let on = self.kind == *kind;
-            ui.painter().rect_filled(tile, 12, if on { argb(pc::ACCENT) } else { argb(TILE) });
-            let ink = if on { Color32::WHITE } else { argb(MENU_TEXT) };
-            look.icon(ui, icon, tile.center_top() + vec2(0.0, 30.0), 34.0, ink);
-            let under = tile.center_bottom() - vec2(0.0, 15.0);
-            crate::look::text_in(
-                ui.painter(),
-                under,
-                Align2::CENTER_CENTER,
-                tr(name),
-                12.0,
-                Weight::Regular,
-                ink,
-                tile.width() - 6.0,
-            );
+            draw_tile(ui, look, tile, icon, tr(name), self.next.unwrap_or(self.kind) == *kind);
             if ui.interact(tile, ui.scope_id().with(("shape", i)), Sense::click()).clicked() {
                 self.choose(*kind);
                 self.popup = None;
@@ -1640,8 +2081,62 @@ impl DrawTool {
         }
     }
 
+    /// How the figure in hand goes with those before it, or how the next will; and the shape taken apart.
+    fn combining(&mut self, ui: &mut Ui, look: &mut Look, session: &CanvasSession, inner: Rect) {
+        menu_title(ui, inner, tr("Combine"));
+        let within = self.pieces.get(self.piece).filter(|_| self.piece > 0).map(|p| p.combine);
+        let wide = inner.width() / 3.0;
+        for (i, (way, name, icon)) in JOINS.iter().enumerate() {
+            let at = inner.min + vec2(wide * (i % 3) as f32, 44.0 + 84.0 * (i / 3) as f32);
+            let tile = Rect::from_min_size(at, vec2(wide, 80.0)).shrink2(vec2(3.0, 1.0));
+            let on = if within.is_some() && self.joins.is_some() { within == *way } else { self.joins == *way };
+            draw_tile(ui, look, tile, icon, tr(name), on);
+            if ui.interact(tile, ui.scope_id().with(("join", i)), Sense::click()).clicked() {
+                self.joins = *way;
+                self.next = self.next.filter(|_| way.is_some());
+                // (the one in hand goes so too, and those after it)
+                if let (Some(way), Some(_)) = (way, within)
+                    && let Some(p) = self.pieces.get_mut(self.piece)
+                {
+                    p.combine = *way;
+                }
+                self.changed = true;
+            }
+        }
+        let group = Rect::from_min_max(inner.min + vec2(0.0, 44.0 + 2.0 * 84.0), inner.max);
+        ui.painter().rect_filled(group, 13, argb(MENU_GROUP));
+        let several = self.pieces.len() > 1;
+        for (i, name) in [tr("Remove this part"), tr("Separate into layers")].into_iter().enumerate() {
+            let row = Rect::from_min_size(group.min + vec2(0.0, 48.0 * i as f32 + 2.0), vec2(group.width(), 48.0));
+            let ink = if several { argb(pc::ACCENT) } else { argb(MENU_TEXT).gamma_multiply(0.35) };
+            text(ui.painter(), row.center(), Align2::CENTER_CENTER, name, 16.0, Weight::Regular, ink);
+            let tapped = ui.interact(row, ui.scope_id().with(("shape does", i)), Sense::click()).clicked();
+            if !tapped || !several {
+                continue;
+            }
+            if i == 0 {
+                self.remove_figure(session);
+                continue;
+            }
+            let Some((id, _)) = &self.edits else { continue };
+            let id = *id;
+            self.next_shape(session);
+            if session.separate_shapes(id).is_some() {
+                self.laid += 1;
+            } else {
+                crate::files::no_room(session);
+            }
+            self.popup = None;
+        }
+    }
+
     /// The next shape is `kind`, and the one set out too, in the same box (a line goes across it).
+    /// With one going to be added to it, that alone is.
     fn choose(&mut self, kind: Shape) {
+        if self.joins.is_some() && self.figure.is_some() {
+            self.next = Some(kind);
+            return;
+        }
         let was = self.kind;
         self.kind = kind;
         self.changed = true;
@@ -1711,6 +2206,16 @@ impl DrawTool {
         ui.painter().rect_filled(group, 13, argb(MENU_GROUP));
         let row =
             |i: usize| Rect::from_min_size(group.min + vec2(0.0, 6.0 + 59.0 * i as f32), vec2(group.width(), 59.0));
+        if self.tool == Tool::Warp {
+            for (i, (name, at, said)) in self.mesh.sliders().into_iter().enumerate() {
+                let slid = menu_slider_typed(ui, row(i), name, at, &said);
+                let most = (procraft_engine::mesh_warp::MOST_CELLS - 1) as f32;
+                if let Some(v) = slid.typed.map(|n| ((n - 1.0) / most).clamp(0.0, 1.0)).or(slid.at) {
+                    self.mesh.slid(i, v);
+                }
+            }
+            return;
+        }
         if self.tool == Tool::Array {
             let sliders = self.array.sliders();
             let foot = row(sliders.len()).top() + 4.0;
@@ -1820,7 +2325,7 @@ impl DrawTool {
             look.icon(ui, icon, at.center(), 24.0, if on { Color32::WHITE } else { argb(MENU_TEXT) });
             let touch = ui.interact(at, ui.scope_id().with(("way", i)), Sense::click());
             if touch.on_hover_text(tr(name)).clicked() {
-                self.way = *way;
+                (self.way, self.follows) = (*way, None);
                 self.changed = true;
             }
         }
@@ -1860,7 +2365,7 @@ impl DrawTool {
         let to = slid.at.map(|v| ((v - 0.5) * std::f32::consts::TAU / STEP).round() * STEP);
         if let Some(turn) = slid.typed.map(f32::to_radians).or(to) {
             let half = std::f32::consts::PI;
-            self.turn = turn.clamp(-half, half);
+            (self.turn, self.follows) = (turn.clamp(-half, half), None);
             self.changed = true;
         }
         if self.cards(ui, Rect::from_min_max(group.left_bottom() + vec2(0.0, 8.0), inner.max), gradients) {
@@ -1909,6 +2414,16 @@ impl DrawTool {
         self.changed = true;
         true
     }
+}
+
+/// One of a popover's tiles: its icon over its name, lit where it is chosen.
+fn draw_tile(ui: &Ui, look: &mut Look, tile: Rect, icon: &'static Icon, name: &str, on: bool) {
+    ui.painter().rect_filled(tile, 12, if on { argb(pc::ACCENT) } else { argb(TILE) });
+    let ink = if on { Color32::WHITE } else { argb(MENU_TEXT) };
+    look.icon(ui, icon, tile.center_top() + vec2(0.0, 30.0), 34.0, ink);
+    let under = tile.center_bottom() - vec2(0.0, 15.0);
+    let room = tile.width() - 6.0;
+    crate::look::text_in(ui.painter(), under, Align2::CENTER_CENTER, name, 12.0, Weight::Regular, ink, room);
 }
 
 fn of_library(g: &GradientInfo) -> Vec<Colour> {

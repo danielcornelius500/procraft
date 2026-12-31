@@ -31964,10 +31964,11 @@ fn tapping_the_modify_button_set_to_assist_turns_the_layers_drawing_assist_over(
 #[test]
 fn shapes_and_gradients_are_drawn_on_as_one_step_each() {
     use procraft_engine::document::LayerId;
-    use procraft_engine::figure::{Figure, Kind, Paint};
+    use procraft_engine::figure::{Figure, Kind};
     use procraft_engine::geom::IRect;
     use procraft_engine::geom::Vec2;
     use procraft_engine::gradient_fill::{Ends, Gradient, Kind as Way, Stop};
+    use procraft_engine::shape::{Combine, LayerShape, Part};
     let Ok(gpu) = Gpu::headless() else { return };
     let s = session_on(gpu, 64, 64);
     let figure = Figure {
@@ -31979,9 +31980,10 @@ fn shapes_and_gradients_are_drawn_on_as_one_step_each() {
         points: 5,
         inner: 0.5,
     };
-    let paint = Paint { fill: Some(0xFF0000), outline: None, width: 0.0, opacity: 1.0 };
+    let parts = vec![Part::new(&figure, Combine::Join)];
+    let mut shape = LayerShape { parts, fill: Some(0xFF0000), outline: None, width: 0.0, opacity: 1.0, gradient: None };
     let layers = s.layers().len();
-    let id = s.draw_figure(&figure, &paint, "Rectangle", None).unwrap();
+    let id = s.draw_shape(&shape, "Rectangle", "Outline").unwrap();
     assert_eq!(s.layers().len(), layers + 1);
     let full = IRect::from_size(64, 64);
     let part = |id: u64| s.shared.lock().layer_part(LayerId(id), full).unwrap();
@@ -32019,22 +32021,128 @@ fn shapes_and_gradients_are_drawn_on_as_one_step_each() {
     assert_eq!(s.layers().len(), layers + 2);
     s.undo();
     assert_eq!(s.layers().len(), layers + 1);
-    // a shape filled with one keeps it as its layer's effect, its outline on a layer over it: one step
-    let paint = Paint { fill: Some(0xFF0000), outline: Some(0x00FF00), width: 2.0, opacity: 1.0 };
+    // a shape filled with one keeps it to be changed as the layer's gradient, its outline over it
+    (shape.outline, shape.width) = (Some(0x00FF00), 2.0);
     g.opacity = 1.0;
-    let id = s.draw_figure(&figure, &paint, "Rectangle", Some((&g, "Outline"))).unwrap();
-    let now = s.layers();
-    assert_eq!((now.len(), now.iter().find(|l| l.current).map(|l| l.id)), (layers + 3, Some(id)));
-    assert!(now.iter().any(|l| l.name == "Outline"));
-    let effects = s.layer_effects();
-    assert_eq!(
-        effects.get(&id).map(|e| e.iter().map(|e| e.kind.clone()).collect::<Vec<_>>()).unwrap(),
-        [procraft_engine::gradient_fill::EFFECT]
-    );
-    assert_eq!(at(&part(id), 30, 20), [255; 4]);
-    assert_eq!(s.painted_corners(Some(id)), Some((Vec2::new(20.0, 15.0), Vec2::new(40.0, 25.0))));
+    g.stops = vec![stop(0.0, 0.0), stop(1.0, 1.0)];
+    shape.fill_with(&g, None);
+    let id = s.draw_shape(&shape, "Rectangle", "Outline").unwrap();
+    assert_eq!(s.layers().len(), layers + 2);
+    let px = part(id);
+    assert!(at(&px, 30, 20)[0].abs_diff(121) <= 2 && at(&px, 20, 20) == [0, 255, 0, 255], "{:?}", at(&px, 30, 20));
+    let (effect, had, _) = s.gradient_on(id, None).unwrap();
+    assert_eq!(had, g);
+    g.stops = vec![stop(0.0, 1.0), stop(1.0, 1.0)];
+    s.show_gradient(id, Some(effect), &g, true);
+    assert_eq!(s.keep_gradient(id, Some(effect), Some((&g, true))), Some(effect));
+    assert_eq!((at(&part(id), 30, 20), at(&part(id), 20, 20)), ([255; 4], [0, 255, 0, 255]));
+    s.undo();
+    assert!(at(&part(id), 30, 20)[0].abs_diff(121) <= 2, "one step");
     s.undo();
     assert_eq!(s.layers().len(), layers + 1);
+    // where something is selected it is painted there alone: the gradient its layer's effect, the outline
+    // on a layer over it
+    s.select_layer_contents(id);
+    let new = s.draw_shape(&shape, "Rectangle", "Outline").unwrap();
+    assert_eq!(s.layers().len(), layers + 3);
+    let kinds = s.layer_effects()[&new].iter().map(|e| e.kind.clone()).collect::<Vec<_>>();
+    assert_eq!(kinds, [procraft_engine::gradient_fill::EFFECT]);
+    assert!(s.shape_layers().iter().all(|l| *l != new));
+}
+
+/// A shape is changed after it was drawn, combined with others and taken apart, each in one step; it goes
+/// where its layer is moved, stays through a save, and is paint once it has been painted on.
+#[test]
+fn a_shape_stays_a_shape_until_it_is_painted_on() {
+    use procraft_engine::document::LayerId;
+    use procraft_engine::figure::{Figure, Kind};
+    use procraft_engine::geom::{IRect, Vec2};
+    use procraft_engine::shape::{Combine, LayerShape, Part};
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 160, 160);
+    let shape = |x: f32, y: f32, half: f32, fill: u32| {
+        let (centre, half) = (Vec2::new(x, y), Vec2::new(half, half));
+        let f = Figure { kind: Kind::Rectangle, centre, half, angle: 0.0, corner: 0.0, points: 5, inner: 0.5 };
+        let parts = vec![Part::new(&f, Combine::Join)];
+        LayerShape { parts, fill: Some(fill), outline: None, width: 4.0, opacity: 1.0, gradient: None }
+    };
+    let full = IRect::from_size(160, 160);
+    let part = |id: u64| s.shared.lock().layer_part(LayerId(id), full).unwrap();
+    let at = |id: u64, x: usize, y: usize| <[u8; 4]>::try_from(&part(id)[(y * 160 + x) * 4..][..4]).unwrap();
+    let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+    let one = s.draw_shape(&shape(40.0, 40.0, 20.0, 0xFF_0000), "One", "").unwrap();
+    let was = s.shape_on(one).unwrap();
+    // changed as it is dragged, in one step
+    let mut now = s.shape_begin(one).unwrap();
+    for x in [50.0, 60.0, 70.0] {
+        now.parts[0].centre[0] = x;
+        assert!(s.set_shape(&now));
+        let job = s.shape_draw_start().unwrap();
+        assert!(s.shape_draw_put(job.draw()));
+        assert!(s.shape_draw_start().is_none());
+    }
+    s.shape_end(true);
+    assert_eq!((at(one, 25, 40), at(one, 85, 40)), ([0; 4], red));
+    assert_eq!(s.undo().as_deref(), Some("edit shape"));
+    assert_eq!((at(one, 25, 40), at(one, 85, 40), s.shape_on(one)), (red, [0; 4], Some(was.clone())));
+    s.redo();
+    assert_eq!(s.shape_on(one), Some(now.clone()));
+    // let go of, it is as it was
+    s.shape_begin(one).unwrap();
+    s.set_shape(&was);
+    s.shape_end(false);
+    assert_eq!((s.shape_on(one), at(one, 85, 40)), (Some(now), red));
+    s.undo();
+    // cut out of by another
+    let two = s.draw_shape(&shape(60.0, 60.0, 20.0, 0x00_00FF), "Two", "").unwrap();
+    assert_eq!(
+        (s.shape_at(Vec2::new(50.0, 50.0), 1.0), s.shape_at(Vec2::new(25.0, 25.0), 1.0)),
+        (Some(two), Some(one))
+    );
+    let layers = s.layers().len();
+    assert_eq!(s.combine_shapes(&[one], Combine::Join), Err(crate::NotCombined::Few));
+    assert_eq!(s.combine_shapes(&[two, one], Combine::CutOut), Ok(one));
+    assert_eq!((at(one, 30, 30), at(one, 55, 55), at(one, 70, 70)), (red, [0; 4], [0; 4]));
+    assert_eq!(s.layers().len(), layers - 1);
+    s.undo();
+    assert_eq!((s.layers().len(), at(one, 55, 55), at(two, 70, 70)), (layers, red, blue));
+    s.redo();
+    assert_eq!((s.layers().len(), at(one, 55, 55)), (layers - 1, [0; 4]));
+    // its layer moved, sized and turned over: the shape is drawn there again
+    s.select_layer(one);
+    s.transform_begin();
+    s.transform_apply(crate::TransformAction::FlipHorizontal).unwrap();
+    s.transform_end(true);
+    let turned = s.shape_on(one).expect("still a shape");
+    assert_eq!(turned.parts.len(), 2);
+    let red_now = part(one).as_chunks::<4>().0.iter().filter(|p| **p == red).count();
+    assert_eq!(red_now, 1600 - 400);
+    // taken apart, each is there whole
+    assert_eq!(s.separate_shapes(one), Some(2));
+    assert_eq!(s.layers().len(), layers);
+    s.undo();
+    assert_eq!((s.layers().len(), s.shape_on(one)), (layers - 1, Some(turned)));
+    // saved and opened again, a shape still
+    let dir = std::env::temp_dir().join(format!("procraft-shape-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    s.save(dir.to_string_lossy().into_owned()).unwrap();
+    let again = CanvasSession::open(dir.to_string_lossy().into_owned()).unwrap();
+    let kept = again.shared.lock().doc.layer(LayerId(one)).unwrap().shape.clone();
+    assert_eq!(kept, s.shape_on(one));
+    let _ = std::fs::remove_dir_all(&dir);
+    // painted on, it is paint; undone, a shape
+    no_streamline(&s);
+    s.set_color(0.0, 1.0, 0.0);
+    let (x, y) = {
+        let c = s.shape_on(one).unwrap().parts[0].centre;
+        (c[0], c[1])
+    };
+    s.stroke_begin(PointerKind::Stylus, vec![sample(x - 10.0, y - 10.0, 0.0)]);
+    s.stroke_end(vec![sample(x + 10.0, y - 10.0, 50.0)]);
+    assert_eq!(s.shape_on(one), None);
+    assert!(s.shape_begin(one).is_none());
+    s.undo();
+    assert!(s.shape_on(one).is_some());
 }
 
 /// Painted as a seamless tile, a stroke over one side comes in at the other, as it does over a
@@ -32272,6 +32380,48 @@ fn a_layer_s_effects_show_about_its_paint_and_leave_it_as_it_was() {
     assert_eq!((part[(60 * 128 + 60) * 4..][..4].to_vec(), part[(60 * 128 + 35) * 4 + 3]), (vec![255, 0, 0, 255], 0));
 }
 
+/// A layer bent by a grid shows what is in each cell where its corners are dragged to; the grid goes where
+/// the layer is moved to, and is dragged on after.
+#[test]
+fn a_mesh_warp_bends_a_layer_and_goes_with_it() {
+    use procraft_engine::geom::{IRect, Vec2};
+    use procraft_engine::mesh_warp::MeshWarp;
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 200, 200);
+    let id = painted_block(&s, IRect::new(80, 80, 120, 120), [200, 0, 0, 255]);
+    let red = |x: u32, y: u32| pixel(&s, x, y)[1] < 100;
+    let mut warp = MeshWarp::over_box(Vec2::new(78.0, 78.0), Vec2::new(122.0, 122.0), 2, 2);
+    warp.smooth = false;
+    let plain = picture(&s);
+    s.show_warp(id, None, &warp);
+    assert_eq!(picture(&s), plain);
+    // its lower right corner dragged out
+    warp.bring(8, Vec2::new(170.0, 170.0));
+    s.show_warp(id, None, &warp);
+    assert!(red(145, 145) && red(90, 90) && !red(160, 90));
+    let effect = s.keep_warp(id, None, Some(&warp)).unwrap();
+    assert!(red(145, 145));
+    // painted on outside the grid, that shows as it is
+    {
+        let mut st = s.shared.lock();
+        st.rewrite_layer(procraft_engine::document::LayerId(id), IRect::new(5, 5, 15, 15), [0, 0, 0, 255].repeat(100));
+        st.flush();
+    }
+    assert!(red(10, 10) && red(145, 145));
+    s.undo();
+    s.select_layer(id);
+    s.transform_begin().unwrap();
+    s.transform_apply(crate::TransformAction::FlipHorizontal).unwrap();
+    s.transform_end(true);
+    assert!(red(55, 145) && !red(145, 145), "turned over, bent as it was");
+    let (_, moved) = s.warp_on(id, Some(effect)).unwrap();
+    assert!(moved.points()[8].distance(Vec2::new(30.0, 170.0)) < 0.5, "{:?}", moved.points()[8]);
+    s.undo();
+    assert_eq!(s.warp_on(id, Some(effect)).map(|w| w.1), Some(warp));
+    s.undo();
+    assert_eq!(picture(&s), plain);
+}
+
 /// Outlines one round another lie where their widths and distances put them, near the paint and far from
 /// it, blend to the last one's colour and fade; one outline alone is as it always was.
 #[test]
@@ -32346,7 +32496,7 @@ fn every_effect_can_be_added_and_draws() {
     }
     let plain = picture(&s);
     let kinds = crate::layer_effects::effect_kinds();
-    assert_eq!(kinds.len(), 36);
+    assert_eq!(kinds.len(), 37);
     // (those offered as part of another now: artworks that have them show them as they did)
     for kind in ["brightness", "contrast", "hue", "saturation", "sepia", "tint", "direction", "glow", "grain", "blur"] {
         let new = s.add_layer_effect(id, &format!("effect.{kind}"), 0).unwrap();
@@ -32387,6 +32537,11 @@ fn every_effect_can_be_added_and_draws() {
                 }
                 _ => {}
             }
+        }
+        if let Some((_, mut warp)) = s.warp_on(id, Some(new)) {
+            assert_eq!(picture(&s), plain, "a grid nothing is dragged in");
+            warp.bring(5, procraft_engine::geom::Vec2::new(60.0, 50.0));
+            assert_eq!(s.keep_warp(id, Some(new), Some(&warp)), Some(new));
         }
         let made = picture(&s);
         assert!(differ(&plain, &made).1 > 0, "{} changes nothing", kind.id);

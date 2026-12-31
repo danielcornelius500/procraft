@@ -11,6 +11,7 @@
 
 use procraft_core::tr;
 use procraft_engine::geom::Vec2 as Point;
+use procraft_engine::shape::Combine;
 
 use procraft_core::layers::Shown;
 
@@ -236,6 +237,15 @@ impl Blend {
     }
 }
 
+const EDIT_SHAPE: &str = procraft_core::message!("Edit Shape");
+/// What several shapes chosen can be made into, each its icon and name.
+const COMBINES: [(Combine, &str, crate::icons::Icon); 4] = [
+    (Combine::Join, procraft_core::message!("Join Shapes"), crate::draw_tool::JOIN),
+    (Combine::CutOut, procraft_core::message!("Cut Out Top Shapes"), crate::draw_tool::CUT_OUT),
+    (Combine::Overlap, procraft_core::message!("Keep Overlap"), crate::draw_tool::OVERLAP),
+    (Combine::Exclude, procraft_core::message!("Exclude Overlap"), crate::draw_tool::EXCLUDE),
+];
+
 #[derive(Default)]
 pub struct Layers {
     /// Floating in a window of its own: what its strips had done to them this frame.
@@ -314,6 +324,8 @@ pub struct Layers {
     pub copied: Option<ThumbnailImage>,
     pub share: bool,
     pub edit_text: Option<u64>,
+    /// A layer's shape to be changed on the canvas.
+    pub edit_shape: Option<u64>,
     /// The plugins' actions for the current layer's options, and the one tapped there, to run.
     pub plugin_actions: Vec<procraft_core::PluginAction>,
     /// The plugins' actions for the panel itself: a row each under the background's (interface 12).
@@ -878,6 +890,11 @@ impl Layers {
             entries.push(Entry::Item(&icons::MENU_GROUP, procraft_core::message!("Group"), ink));
             entries.push(Entry::Item(&icons::MENU_MERGE, procraft_core::message!("Merge"), ink));
             entries.push(menu::DIVIDER);
+            let (chosen, shapes) = (session.chosen_layers(), session.shape_layers());
+            if chosen.len() > 1 && chosen.iter().all(|id| shapes.contains(id)) {
+                entries.extend(COMBINES.iter().map(|(_, label, icon)| Entry::Item(icon, label, ink)));
+                entries.push(menu::DIVIDER);
+            }
         }
         entries.push(Entry::Item(&icons::MENU_SHARE, procraft_core::message!("Share"), ink));
         entries.push(Entry::Item(&icons::MENU_DUPLICATE, procraft_core::message!("Duplicate"), ink));
@@ -907,6 +924,17 @@ impl Layers {
         );
         let Some(Entry::Item(_, label, _)) = tapped.and_then(|i| entries.get(i)) else { return };
         self.title_menu.close();
+        if let Some((way, ..)) = COMBINES.iter().find(|c| c.1 == *label) {
+            use procraft_core::NotCombined;
+            let why = session.combine_shapes(&session.chosen_layers(), *way).err().map(|why| match why {
+                NotCombined::Few => tr("Select two shapes or more"),
+                NotCombined::Painted => tr("One of them has been painted on, so it is no longer a shape"),
+                NotCombined::Locked => tr("One of them is locked"),
+                NotCombined::Many => tr("That is too many shapes for one"),
+            });
+            self.said = why.or(self.said);
+            return;
+        }
         match *label {
             "Select All" => _ = session.pick_all_layers(),
             "Group" => _ = session.group_picked(),
@@ -1706,6 +1734,9 @@ impl Layers {
         if session.takes_effects(l.id) && (self.effects.can_paste() || session.layer_effects().contains_key(&l.id)) {
             more.push(procraft_core::message!("Effects"));
         }
+        if !l.locked && session.shape_layers().contains(&l.id) {
+            more.push(EDIT_SHAPE);
+        }
         let count = rows.len() + more.len() + actions.len();
         // as measured, an empty one (a locked group's or mask's) is a pill 64 tall
         let height = (7.0 * 2.0 + menu::OPTION_HEIGHT * count as f32).max(64.0);
@@ -1715,7 +1746,7 @@ impl Layers {
         let rect = Rect::from_min_size(pos2(panel.left() + OPTIONS_LEFT, top), vec2(OPTIONS_WIDTH, height));
         let mut chosen = None;
         let mut action = None;
-        let mut asked = false;
+        let mut asked = None;
         self.options_menu.show(
             ctx,
             "layer options",
@@ -1737,7 +1768,7 @@ impl Layers {
                 }
                 for (&row, &label) in places.iter().skip(rows.len()).zip(&more) {
                     if menu::option(ui, look, row, tr(label), false, true, false) {
-                        asked = true;
+                        asked = Some(label);
                     }
                 }
                 for (&row, a) in places.iter().skip(rows.len() + more.len()).zip(&actions) {
@@ -1752,7 +1783,12 @@ impl Layers {
             self.run_action = Some(key);
             return;
         }
-        if asked {
+        if asked == Some(EDIT_SHAPE) {
+            self.options_menu.close();
+            self.edit_shape = Some(l.id);
+            return;
+        }
+        if asked.is_some() {
             self.options_menu.close();
             self.effects.open_menu(l.id, Rect::from_center_size(rect.center(), vec2(menu::LIBRARY_WIDTH, 0.0)));
             return;
