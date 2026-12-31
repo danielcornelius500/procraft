@@ -70,7 +70,7 @@ const MOST_DROP_SIDE: u32 = 2048;
 /// What an item's dual brush's randomness is seeded with, beside its own (as a stroke's is).
 const SECOND_SEED: u32 = 0x5eed_0002;
 /// The bit of a batch's count saying the pen lifted after it.
-const LIFTED: u32 = 1 << 31;
+pub(crate) const LIFTED: u32 = 1 << 31;
 /// The most of a layer laid again in part, as a share of it: more is laid again whole.
 const MOST_IN_PART: f64 = 0.6;
 
@@ -151,6 +151,9 @@ pub(crate) mod field {
     /// 32-bit float: how far the pen's pressure reached (see
     /// [`procraft_engine::stroke::InputSettings::pressure_scale`]); none, 1.
     pub(crate) const PRESSURE_SCALE: u16 = 28;
+    /// u8: 1 if its points were edited (see `line_edit.rs`): laid along its samples exactly as a shape is,
+    /// but with all its brush, a dual one's second too.
+    pub(crate) const EDITED: u16 = 29;
     /// The first id of a plugin's own fields.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const OWN: u16 = 0x8000;
@@ -179,7 +182,7 @@ impl Record {
         self
     }
 
-    fn floats(&mut self, id: u16, values: &[f32]) -> &mut Self {
+    pub(crate) fn floats(&mut self, id: u16, values: &[f32]) -> &mut Self {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.field(id, &bytes)
     }
@@ -339,6 +342,8 @@ pub(crate) struct Item {
     /// Its pressure as plugins gave it: given though its pointer reports none, and how far it grew
     /// from nothing and fell to nothing (canvas pixels; see [`StrokeBuilder::pressing`]).
     pub(crate) pressing: (bool, [f32; 2]),
+    /// Its points were edited: a dual brush's second goes along them too.
+    pub(crate) edited: bool,
 }
 
 /// A region an item fills: its outlines (canvas pixels, before the item's transform), filled
@@ -532,6 +537,9 @@ impl Item {
             }
             r.field(field::PRESSURE, &bytes);
         }
+        if self.edited {
+            r.field(field::EDITED, &[1]);
+        }
         let batches: Vec<u8> = self.batches.iter().flat_map(|b| b.to_le_bytes()).collect();
         r.field(field::BATCHES, &batches);
         r.field(field::STARTED, &self.started.to_le_bytes());
@@ -570,6 +578,7 @@ impl Item {
             region: None,
             shape: None,
             pressing: (false, [0.0; 2]),
+            edited: false,
         };
         let mut brush = None;
         for (id, bytes) in fields(record) {
@@ -650,6 +659,7 @@ impl Item {
                     item.input.pressure_scale =
                         floats::<1>(bytes).filter(|[v]| v.is_finite()).map_or(1.0, |[v]| v.clamp(1.0, 16.0));
                 }
+                field::EDITED => item.edited = bytes.first() == Some(&1),
                 field::SYMMETRY => item.symmetry = Symmetry::read(bytes),
                 field::STARTED => {
                     item.started = bytes
@@ -1291,6 +1301,7 @@ impl State {
                 let per_point = self.canvas_per_point();
                 (self.pressing.given, self.pressing.tapers.map(|t| t * per_point))
             },
+            edited: false,
         };
         let laid = self.laid_current(layer);
         let opened = !laid && self.as_opened(layer);
@@ -1673,8 +1684,10 @@ impl State {
         let paint = crate::StrokePaint { colour: item.colour, secondary: item.secondary, alpha_lock: item.alpha_lock };
         let (brush, style, diameter) = self.stroke_brush_from(raw, sliders, item.tool, paint, false, scale);
         // a shape: along its samples exactly, its first alone
+        // (one whose points were edited keeps both)
         let exact = item.shape.is_some();
-        let second = self.second_brush_from(item.tool, &brush, &style, sliders, paint, scale).filter(|_| !exact);
+        let alone = exact && !item.edited;
+        let second = self.second_brush_from(item.tool, &brush, &style, sliders, paint, scale).filter(|_| !alone);
         let make = |brush: Brush, diameter: f32, seed: u32| {
             let builder = StrokeBuilder::with_seed(brush, diameter, item.pointer.into(), seed)
                 .scaled(scale)
@@ -1734,7 +1747,7 @@ impl State {
             Some(o) => {
                 builder = builder.with_engine(Box::new(o.first));
                 // (a shape is its first alone)
-                let o_second = o.second.filter(|_| !exact);
+                let o_second = o.second.filter(|_| !alone);
                 second_builder = o_second.map(|_| {
                     make(brush.clone(), diameter * scale, item.seed ^ SECOND_SEED).with_engine(Box::new(o.second_half))
                 });
@@ -1835,7 +1848,7 @@ impl State {
 
     /// The changes that give `items` the paint tool's colour (`colour`), brush (`brush`), size and
     /// opacity as they are now; masks keep theirs.
-    fn restyled(&self, items: &[Item], colour: bool, brush: bool, size: bool, opacity: bool) -> Vec<Change> {
+    pub(crate) fn restyled(&self, items: &[Item], colour: bool, brush: bool, size: bool, opacity: bool) -> Vec<Change> {
         let tool = ToolKind::Paint;
         let sliders = self.sliders(tool);
         let current = self.brush(tool).clone();
@@ -2116,9 +2129,22 @@ impl State {
         self.items_changed_by(layer, name, |running| running.layer_edit(&record))
     }
 
+    /// `changes` made to `layer`'s items and `more` (records) added after them, as one step called `name`.
+    pub(crate) fn items_added(&mut self, layer: LayerId, changes: &[Change], more: &[Vec<u8>], name: &str) -> bool {
+        let record = changes_record(changes);
+        self.items_changed_by(layer, name, |running| {
+            let mut changed = !changes.is_empty() && running.layer_edit(&record)?;
+            for item in more {
+                running.layer_add(item)?;
+                changed = true;
+            }
+            Ok(changed)
+        })
+    }
+
     /// `layer`'s items changed by its plugin doing `work` (true if it changed any), and the layer
     /// laid again, as one step called `name`: false if nothing changed or it couldn't.
-    fn items_changed_by(
+    pub(crate) fn items_changed_by(
         &mut self,
         layer: LayerId,
         name: &str,
@@ -2482,7 +2508,7 @@ fn moved_change(item: &Item, t: Affine) -> Option<Change> {
 
 /// Where `item` is laid, as paths of canvas points (its transform applied): the stroke and each
 /// copy its symmetry makes, or the outlines of the region it fills; and whether it fills them.
-fn laid_paths(item: &Item) -> (Vec<Vec<Vec2>>, bool) {
+pub(crate) fn laid_paths(item: &Item) -> (Vec<Vec<Vec2>>, bool) {
     let to = item.transform.unwrap_or(Affine::IDENTITY);
     if let Some(region) = &item.region {
         let outlines = region.outlines.iter().map(|o| o.iter().map(|p| to.apply(*p)).collect()).collect();
@@ -2881,6 +2907,7 @@ mod tests {
             region: None,
             shape: Some(Arc::new((4, vec![Vec2::new(1.0, 2.0), Vec2::new(3.0, 4.0)]))),
             pressing: (true, [12.0, 30.5]),
+            edited: true,
         }
     }
 

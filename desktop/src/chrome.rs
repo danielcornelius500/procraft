@@ -27,6 +27,7 @@ pub enum BarButton {
     Adjustments,
     Selection,
     Transform,
+    Lines,
     Shapes,
     Gradient,
     Text,
@@ -76,7 +77,8 @@ impl Bar {
 
 /// The buttons past Transform's, where the bar has room: what they open, and their glyphs (each in a
 /// frame of 24).
-const DRAWING: [(BarButton, icons::Icon); 6] = [
+const DRAWING: [(BarButton, icons::Icon); 7] = [
+    (BarButton::Lines, crate::line_tool::LINES_ICON),
     (BarButton::Shapes, crate::draw_tool::SHAPES_ICON),
     (BarButton::Gradient, crate::draw_tool::GRADIENT_ICON),
     (BarButton::Text, crate::draw_tool::TEXT_ICON),

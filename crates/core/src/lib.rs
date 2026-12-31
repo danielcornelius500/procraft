@@ -141,6 +141,7 @@ mod layout;
 mod library_preview_tests;
 #[cfg(test)]
 mod limited_gpu_tests;
+pub mod line_edit;
 mod links;
 mod liquify;
 mod liquify_steps;

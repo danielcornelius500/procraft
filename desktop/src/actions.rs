@@ -107,6 +107,8 @@ pub enum Act {
     LightingStudio,
     AddText,
     Draw(crate::draw_tool::Tool),
+    /// The line tool.
+    Lines,
     /// The canvas painted as a seamless tile, or not.
     Tile,
     /// The artwork kept as a picture another app shows, or no longer.
@@ -472,6 +474,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                 ),
                 Private(tr("Take a photo"), tr("Take a private photo"), None, None),
                 Button(tr("Add text"), None, Some(Act::AddText)),
+                Button(tr("Edit Lines"), None, Some(Act::Lines)),
                 Button(tr("Add shapes"), None, Some(Act::Draw(crate::draw_tool::Tool::Shapes))),
                 Button(tr("Gradient fill"), None, Some(Act::Draw(crate::draw_tool::Tool::Gradient))),
                 Button(tr("Array"), None, Some(Act::Draw(crate::draw_tool::Tool::Array))),
