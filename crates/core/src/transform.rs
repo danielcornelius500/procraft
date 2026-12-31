@@ -164,7 +164,14 @@ const FLAT_WITHIN: f32 = 0.01;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TextMoved {
     layers: Vec<LayerId>,
+    /// Those that are shapes, as they were.
+    shapes: Vec<(LayerId, procraft_engine::shape::LayerShape)>,
     cut: bool,
+}
+
+/// Whether an effect lies where its layer's paint does, and goes with it.
+fn carries(filter: &procraft_engine::document::LayerFilter) -> bool {
+    Array::kept(filter).is_some() || procraft_engine::mesh_warp::MeshWarp::kept(filter).is_some()
 }
 
 /// What a transform's end tells when it rasterized text layers (one or more alike).
@@ -466,18 +473,21 @@ impl State {
         // (linked layers moved whole stay linked, from where they are)
         self.links.moved = text_moved.as_ref().and_then(|m| m.0).filter(|_| commit && self.selection.is_none());
         if commit
-            && !texts.layers.is_empty()
+            && !(texts.layers.is_empty() && texts.shapes.is_empty())
             && let Some((kept, shown)) = text_moved
         {
             let before = self.doc.clone();
             match kept {
                 Some(m) => {
+                    let shapes = self.carry_shapes(&texts.shapes, m, shown);
                     let drawn = self.carry_texts(&texts.layers, m, shown);
+                    let drawn = drawn.into_iter().chain(shapes).reduce(IRect::union);
                     within = within.map(|w| drawn.map_or(w, |d| w.union(d)));
                 }
                 None => {
                     let rasterized = texts.layers.iter().filter(|&&id| self.doc.rasterize(id)).count();
                     self.transform_told |= rasterized > 0;
+                    texts.shapes.iter().for_each(|(id, _)| _ = self.doc.set_shape(*id, None));
                 }
             }
             if self.doc != before {
@@ -611,6 +621,13 @@ impl State {
         let bend = if t.warp().is_some() { bend_of(t) } else { None };
         let flat = Homography::quad_to_quad(t.source(), t.placed());
         for e in &mut effects {
+            // (a warp's grid, as its layer is moved, sized and turned)
+            if procraft_engine::mesh_warp::MeshWarp::kept(&e.filter).is_some() {
+                if let Some(m) = corners_affine(t.source(), t.placed()).filter(|_| bend.is_none()) {
+                    e.filter.carried(m);
+                }
+                continue;
+            }
             let Some((array, middle)) = Array::kept(&e.filter) else { continue };
             let to = match &bend {
                 Some((forward, _)) => forward(middle),
@@ -816,10 +833,15 @@ impl CanvasSession {
             return None;
         }
         st.transform_texts = TextMoved {
+            shapes: Vec::new(),
             layers: targets.iter().copied().filter(|&id| text(id)).collect(),
             cut: st.selection.is_some() || taken_pixels.is_some(),
         };
         st.flush();
+        // (part of one moved, what is left is no shape)
+        if !st.transform_texts.cut {
+            st.transform_texts.shapes = targets.iter().filter_map(|&id| Some((id, st.shape_of(id)?))).collect();
+        }
         if let Some((layer, ..)) = st.transform_items {
             let laid = st.laid_current(layer);
             if let Some(items) = st.transform_items.as_mut() {
@@ -875,9 +897,7 @@ impl CanvasSession {
         canvas.begin_transform_layers(&moved);
         let mut t = Transform::new(whole.x0 as f32, whole.y0 as f32, whole.width() as f32, whole.height() as f32, hull);
         st.transform_visible = painted;
-        let arrayed = |id: &LayerId| {
-            st.doc.layer(*id).is_some_and(|l| l.effects.iter().any(|e| Array::kept(&e.filter).is_some()))
-        };
+        let arrayed = |id: &LayerId| st.doc.layer(*id).is_some_and(|l| l.effects.iter().any(|e| carries(&e.filter)));
         st.transform_arrays =
             if st.selection.is_none() { moved.iter().copied().filter(arrayed).collect() } else { Vec::new() };
         t.set_snap_targets(&bounds);

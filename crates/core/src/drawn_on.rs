@@ -4,7 +4,6 @@
 
 use procraft_engine::array;
 use procraft_engine::document::{LayerFilter, LayerId, LayerKind};
-use procraft_engine::figure::{Figure, Paint};
 use procraft_engine::geom::{Affine, IRect, Vec2};
 use procraft_engine::gradient_fill::Gradient;
 
@@ -28,7 +27,7 @@ impl DrawnReach {
     }
 }
 
-fn cut(pixels: &mut [u8], by: &[u8]) {
+pub(crate) fn cut(pixels: &mut [u8], by: &[u8]) {
     for (px, &m) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(by) {
         for c in px {
             *c = ((u16::from(*c) * u16::from(m) + 127) / 255) as u8;
@@ -106,53 +105,6 @@ impl CanvasSession {
         !st.doc.is_locked(id) && st.doc.layer(id).is_some_and(|l| l.kind != LayerKind::Group && !l.drawn_from_data())
     }
 
-    /// `figure` painted with `paint` on a new layer called `name`, over the current one; its id, or
-    /// none if there is no room for the layer or nothing of it is on the canvas. With a `gradient` it is
-    /// filled with that (only outlined, its outline is), kept as the layer's effect to be changed later,
-    /// and an outline round a fill goes on a layer over it called `outline`.
-    pub fn draw_figure(
-        &self,
-        figure: &Figure,
-        paint: &Paint,
-        name: &str,
-        gradient: Option<(&Gradient, &str)>,
-    ) -> Option<u64> {
-        self.keep_text_and_fill();
-        let (mask, full) = {
-            let mut st = self.shared.lock();
-            (st.reach_selection(), IRect::from_size(st.doc.width(), st.doc.height()))
-        };
-        let (lo, hi) = figure.bounds(paint);
-        let rect = IRect::new(
-            lo.x.floor() as i32 - 1,
-            lo.y.floor() as i32 - 1,
-            hi.x.ceil() as i32 + 1,
-            hi.y.ceil() as i32 + 1,
-        )
-        .intersect(full);
-        let rect = mask.as_ref().map_or(Some(rect), |m| mask_rect(m).map(|m| m.intersect(rect)));
-        let rect = rect.filter(|r| !r.is_empty())?;
-        let from = Vec2::new(rect.x0 as f32, rect.y0 as f32);
-        let drawn = |paint: &Paint| {
-            let mut part = figure.draw(paint, from, 1.0, rect.width(), rect.height());
-            if let Some(mask) = &mask {
-                cut(&mut part, &mask_part(mask, rect));
-            }
-            part
-        };
-        let mut layers = Vec::new();
-        match gradient {
-            Some((gradient, outline)) => {
-                let (filled, over) = paint.apart();
-                let filter = crate::layer_effects::gradient_filter(gradient, true);
-                layers.push(NewLayer { name: name.to_owned(), part: drawn(&filled), effect: Some(filter) });
-                layers.extend(over.map(|p| NewLayer { name: outline.to_owned(), part: drawn(&p), effect: None }));
-            }
-            None => layers.push(NewLayer { name: name.to_owned(), part: drawn(paint), effect: None }),
-        }
-        self.draw_on_new_layers(crate::message!("add shape"), rect, layers)
-    }
-
     /// `gradient` over what the current layer holds, or (`new_layer`, its name) on one of its own;
     /// false if it took nothing.
     pub fn draw_gradient(&self, gradient: &Gradient, new_layer: Option<&str>) -> bool {
@@ -187,7 +139,7 @@ impl CanvasSession {
             cut(&mut part, &mask_part(mask, rect));
         }
         if let Some(name) = new_layer {
-            let layer = NewLayer { name: name.to_owned(), part, effect: None };
+            let layer = NewLayer { name: name.to_owned(), part, effect: None, shape: None };
             return self.draw_on_new_layers(step, rect, vec![layer]).is_some();
         }
         let mut guard = self.shared.lock();
@@ -218,7 +170,7 @@ impl CanvasSession {
 
     /// `layers` added over the current layer, the first the lowest and made current, each with what is
     /// painted on it at `rect`: one step; the first's id.
-    fn draw_on_new_layers(&self, step: &str, rect: IRect, layers: Vec<NewLayer>) -> Option<u64> {
+    pub(crate) fn draw_on_new_layers(&self, step: &str, rect: IRect, layers: Vec<NewLayer>) -> Option<u64> {
         let ids = self.change(step, |d| {
             d.has_room(layers.len()).then(|| {
                 let add = |l: &NewLayer| {
@@ -227,6 +179,7 @@ impl CanvasSession {
                     if let Some(effect) = &l.effect {
                         d.add_effect(id, effect.clone());
                     }
+                    d.set_shape(id, l.shape.clone());
                     id
                 };
                 let ids: Vec<LayerId> = layers.iter().map(add).collect();
@@ -250,10 +203,11 @@ impl CanvasSession {
 }
 
 /// A layer to be added: what it is called, what is painted on it (premultiplied RGBA8), and its effect.
-struct NewLayer {
-    name: String,
-    part: Vec<u8>,
-    effect: Option<LayerFilter>,
+pub(crate) struct NewLayer {
+    pub name: String,
+    pub part: Vec<u8>,
+    pub effect: Option<LayerFilter>,
+    pub shape: Option<procraft_engine::shape::LayerShape>,
 }
 
 /// What an array repeats: what is painted on the current layer (where something is selected, only

@@ -39,6 +39,7 @@ impl CanvasSession {
     /// (which stays on) or a dropped colour's. Their steps would otherwise come after what was done,
     /// and text whose layer was deleted or merged would leave none: undone past it, its layer stayed.
     pub(crate) fn keep_text_and_fill(&self) {
+        self.shape_end(true);
         let (typing, filling, recolor) = {
             let st = self.shared.lock();
             let filling = st.pour.as_ref().is_some_and(|pour| pour.finishing.is_none());
