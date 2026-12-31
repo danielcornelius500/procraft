@@ -1402,7 +1402,15 @@ impl State {
     pub(crate) fn brush_snapshot(&self, tool: crate::ToolKind) -> Vec<u8> {
         let (set, index) = self.brush_ref(tool);
         let origin = self.library.get(set).and_then(|s| s.origin(index));
-        let brush = self.brush(tool);
+        self.snapshot(self.brush(tool), origin)
+    }
+
+    /// `brush` whole, as a snapshot, whatever it came from.
+    pub(crate) fn snapshot_of(&self, brush: &Brush) -> Vec<u8> {
+        self.snapshot(brush, None)
+    }
+
+    fn snapshot(&self, brush: &Brush, origin: Option<(usize, usize)>) -> Vec<u8> {
         let bare = |b: &Brush| Brush {
             thumbnail: None,
             author: None,

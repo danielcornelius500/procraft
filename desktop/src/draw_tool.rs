@@ -30,7 +30,7 @@ const TITLE: Themed = Themed(0xFFD8D8D8, 0xFF3A3A3A);
 const TILE: Themed = Themed(0xFF3A3A3A, 0xFFFFFFFF);
 const DONE: u32 = 0xFF0190FF;
 const BAND: f32 = 82.0;
-const ROOMY: f32 = 96.0;
+pub(crate) const ROOMY: f32 = 96.0;
 /// How near a handle a press takes it, and how far past a corner one turns the shape (points).
 const NEAR: f32 = 13.0;
 const TURNS: f32 = 34.0;
@@ -162,7 +162,7 @@ pub const TEXT_ICON: Icon = line_icon!(
     "M5 4L19 4L19 8.2L17.4 8.2L16.8 6L13.1 6L13.1 18.2L15.3 18.8L15.3 20L8.7 20L8.7 18.8L10.9 18.2L10.9 6L7.2 6L6.6 8.2L5 8.2Z",
     solid
 );
-const FILL_COLOUR: Icon = line_icon!(
+pub(crate) const FILL_COLOUR: Icon = line_icon!(
     "fill colour",
     "M12 4C16.4 4 20 7.6 20 12C20 16.4 16.4 20 12 20C7.6 20 4 16.4 4 12C4 7.6 7.6 4 12 4Z",
     solid
@@ -172,7 +172,7 @@ const LINE_COLOUR: Icon = line_icon!(
     "M12 4C16.4 4 20 7.6 20 12C20 16.4 16.4 20 12 20C7.6 20 4 16.4 4 12C4 7.6 7.6 4 12 4ZM12 8C9.8 8 8 9.8 8 12C8 14.2 9.8 16 12 16C14.2 16 16 14.2 16 12C16 9.8 14.2 8 12 8Z",
     solid
 );
-const OPTIONS: Icon = line_icon!(
+pub(crate) const OPTIONS: Icon = line_icon!(
     "draw options",
     "M4 7.5L13 7.5M18 7.5L20 7.5M4 16.5L6 16.5M11 16.5L20 16.5M15.5 5C16.9 5 18 6.1 18 7.5C18 8.9 16.9 10 15.5 10C14.1 10 13 8.9 13 7.5C13 6.1 14.1 5 15.5 5ZM8.5 14C9.9 14 11 15.1 11 16.5C11 17.9 9.9 19 8.5 19C7.1 19 6 17.9 6 16.5C6 15.1 7.1 14 8.5 14Z"
 );
@@ -183,7 +183,7 @@ const TRANSFORM: Icon = line_icon!(
     "array transform",
     "M6 6L18 6L18 18L6 18ZM4 4L8 4L8 8L4 8ZM16 4L20 4L20 8L16 8ZM4 16L8 16L8 20L4 20ZM16 16L20 16L20 20L16 20Z"
 );
-const REMOVE_POINT: Icon =
+pub(crate) const REMOVE_POINT: Icon =
     line_icon!("curve point remove", "M3 18C6 8 10 8 12 12C14 16 18 16 21 6M15.5 19.5L21.5 19.5");
 const REMOVE: Icon = line_icon!(
     "gradient remove",
@@ -381,34 +381,100 @@ pub enum Ended {
 }
 
 /// The canvas on the window: its points to the window's, and back.
-struct View {
+pub(crate) struct View {
     m: [f32; 6],
     ppp: f32,
 }
 
 impl View {
-    fn of(ctx: &egui::Context, session: &CanvasSession) -> Option<View> {
+    pub(crate) fn of(ctx: &egui::Context, session: &CanvasSession) -> Option<View> {
         let m: [f32; 6] = session.view_matrix().try_into().ok()?;
         let [a, b, c, d, ..] = m;
         ((a * d - b * c).abs() > 1e-9).then(|| View { m, ppp: ctx.pixels_per_point() })
     }
 
-    fn out(&self, p: Point) -> Pos2 {
+    pub(crate) fn out(&self, p: Point) -> Pos2 {
         let [a, b, c, d, e, f] = self.m;
         pos2((a * p.x + c * p.y + e) / self.ppp, (b * p.x + d * p.y + f) / self.ppp)
     }
 
-    fn back(&self, p: Pos2) -> Point {
+    pub(crate) fn back(&self, p: Pos2) -> Point {
         let [a, b, c, d, e, f] = self.m;
         let (x, y) = (p.x * self.ppp - e, p.y * self.ppp - f);
         let det = a * d - b * c;
         Point::new((d * x - c * y) / det, (a * y - b * x) / det)
     }
 
+    pub(crate) fn pixels_per_point(&self) -> f32 {
+        self.ppp
+    }
+
     /// Window pixels a canvas pixel takes.
-    fn scale(&self) -> f32 {
+    pub(crate) fn scale(&self) -> f32 {
         let [a, b, c, d, ..] = self.m;
         (a * d - b * c).abs().sqrt()
+    }
+}
+
+/// The band over the canvas while one of these tools is open: its name `title`, what to do (`said`), Cancel
+/// and the tick. True once it is done, false once it is let go.
+pub(crate) fn header(ctx: &egui::Context, look: &mut Look, title: &str, said: &str) -> Option<bool> {
+    let screen = ctx.content_rect();
+    let mut done = None;
+    egui::Area::new(Id::unique("draw tool top")).fixed_pos(screen.min).order(Order::Foreground).show(ctx, |ui| {
+        let band = Rect::from_min_size(screen.min, vec2(screen.width(), BAND));
+        ui.allocate_rect(band, Sense::click());
+        ui.painter().rect_filled(band, 0, argb(TOP));
+        let at = band.min + vec2(32.0, 27.0);
+        text(ui.painter(), at, Align2::LEFT_TOP, title, 20.0, Weight::Bold, argb(TITLE));
+        if !said.is_empty() {
+            let faint = argb(TITLE).gamma_multiply(0.7);
+            text(ui.painter(), band.center(), Align2::CENTER_CENTER, said, 15.0, Weight::Regular, faint);
+        }
+        let tick = Rect::from_min_size(pos2(band.right() - 64.0, band.top() + 20.0), vec2(44.0, 44.0));
+        let cancel = Rect::from_min_size(pos2(tick.left() - 86.0, band.top() + 20.0), vec2(73.0, 43.0));
+        ui.painter().rect_filled(cancel, 21.5, argb(TOP_BUTTON));
+        ui.painter().rect_stroke(cancel, 21.5, Stroke::new(1.0, argb(TOP_EDGE)), egui::StrokeKind::Inside);
+        let ink = argb(TITLE);
+        text(ui.painter(), cancel.center(), Align2::CENTER_CENTER, tr("Cancel"), 17.0, Weight::Regular, ink);
+        ui.painter().circle_filled(tick.center(), 22.0, argb(DONE));
+        look.icon(ui, &icons::DONE_TICK, tick.center(), 40.0, Color32::WHITE);
+        if ui.interact(cancel, ui.scope_id().with("cancel"), Sense::click()).clicked() {
+            done = Some(false);
+        }
+        if ui.interact(tick, ui.scope_id().with("done"), Sense::click()).clicked() {
+            done = Some(true);
+        }
+    });
+    done
+}
+
+/// The wheel, the trackpad and two fingers move the canvas, as they do outside the tool.
+pub(crate) fn move_view(ui: &Ui, session: &CanvasSession, response: &egui::Response) {
+    if !response.contains_pointer() {
+        return;
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    let (events, at, fingers) =
+        ui.input(|i| (i.events.clone(), i.pointer.latest_pos().unwrap_or(response.rect.center()), i.multi_touch()));
+    for event in events {
+        let egui::Event::MouseWheel { unit, delta, modifiers, .. } = event else { continue };
+        let (x, y) = (at.x * ppp, at.y * ppp);
+        let notches = unit != egui::MouseWheelUnit::Point;
+        if modifiers.shift {
+            let turn = if delta.y == 0.0 { delta.x } else { delta.y };
+            let turn = turn * if notches { 5.0_f32.to_radians() } else { 0.003 };
+            session.view_gesture(x, y, 0.0, 0.0, 1.0, turn);
+        } else if notches || modifiers.command {
+            let zoom = if notches { 1.1_f32.powf(delta.y) } else { (delta.y * ppp * 0.005).exp() };
+            session.view_gesture(x, y, 0.0, 0.0, zoom, 0.0);
+        } else {
+            session.view_gesture(x, y, delta.x * ppp, delta.y * ppp, 1.0, 0.0);
+        }
+    }
+    if let Some(f) = fingers {
+        let (c, by) = (f.center_pos * ppp, f.translation_delta * ppp);
+        session.view_gesture(c.x, c.y, by.x, by.y, f.zoom_delta, f.rotation_delta);
     }
 }
 
@@ -768,47 +834,21 @@ impl DrawTool {
 
     /// The header: the tool's name, Cancel and the tick. True once it is done, false once it is let go.
     fn header(&mut self, ctx: &egui::Context, look: &mut Look) -> Option<bool> {
-        let screen = ctx.content_rect();
-        let mut done = None;
-        egui::Area::new(Id::unique("draw tool top")).fixed_pos(screen.min).order(Order::Foreground).show(ctx, |ui| {
-            let band = Rect::from_min_size(screen.min, vec2(screen.width(), BAND));
-            ui.allocate_rect(band, Sense::click());
-            ui.painter().rect_filled(band, 0, argb(TOP));
-            let title = match self.tool {
-                Tool::Shapes => tr("Shapes"),
-                Tool::Gradient => tr("Gradient fill"),
-                Tool::Array => tr("Array"),
-            };
-            let at = band.min + vec2(32.0, 27.0);
-            text(ui.painter(), at, Align2::LEFT_TOP, title, 20.0, Weight::Bold, argb(TITLE));
-            if !self.set_out() {
-                let said = match self.tool {
-                    Tool::Shapes => tr("Drag on the canvas to draw. Hold Shift to keep it even."),
-                    Tool::Gradient => tr("Drag across the canvas to lay the gradient."),
-                    Tool::Array if self.array.array.kind == Kind::Curve => {
-                        tr("Drag the points. Tap the line, or past its end, to add one.")
-                    }
-                    Tool::Array => tr("Drag anywhere to spread the copies."),
-                };
-                let faint = argb(TITLE).gamma_multiply(0.7);
-                text(ui.painter(), band.center(), Align2::CENTER_CENTER, said, 15.0, Weight::Regular, faint);
+        let title = match self.tool {
+            Tool::Shapes => tr("Shapes"),
+            Tool::Gradient => tr("Gradient fill"),
+            Tool::Array => tr("Array"),
+        };
+        let said = match self.tool {
+            _ if self.set_out() => "",
+            Tool::Shapes => tr("Drag on the canvas to draw. Hold Shift to keep it even."),
+            Tool::Gradient => tr("Drag across the canvas to lay the gradient."),
+            Tool::Array if self.array.array.kind == Kind::Curve => {
+                tr("Drag the points. Tap the line, or past its end, to add one.")
             }
-            let tick = Rect::from_min_size(pos2(band.right() - 64.0, band.top() + 20.0), vec2(44.0, 44.0));
-            let cancel = Rect::from_min_size(pos2(tick.left() - 86.0, band.top() + 20.0), vec2(73.0, 43.0));
-            ui.painter().rect_filled(cancel, 21.5, argb(TOP_BUTTON));
-            ui.painter().rect_stroke(cancel, 21.5, Stroke::new(1.0, argb(TOP_EDGE)), egui::StrokeKind::Inside);
-            let ink = argb(TITLE);
-            text(ui.painter(), cancel.center(), Align2::CENTER_CENTER, tr("Cancel"), 17.0, Weight::Regular, ink);
-            ui.painter().circle_filled(tick.center(), 22.0, argb(DONE));
-            look.icon(ui, &icons::DONE_TICK, tick.center(), 40.0, Color32::WHITE);
-            if ui.interact(cancel, ui.scope_id().with("cancel"), Sense::click()).clicked() {
-                done = Some(false);
-            }
-            if ui.interact(tick, ui.scope_id().with("done"), Sense::click()).clicked() {
-                done = Some(true);
-            }
-        });
-        done
+            Tool::Array => tr("Drag anywhere to spread the copies."),
+        };
+        header(ctx, look, title, said)
     }
 
     /// The canvas: what is dragged on it, and the view moved.
@@ -816,7 +856,7 @@ impl DrawTool {
         let screen = ctx.content_rect();
         egui::Area::new(Id::unique("draw tool canvas")).fixed_pos(screen.min).order(Order::Middle).show(ctx, |ui| {
             let response = ui.allocate_rect(screen, Sense::click_and_drag());
-            self.move_view(ui, session, &response);
+            move_view(ui, session, &response);
             let (shift, alt, space, primary, middle) = ui.input(|i| {
                 let p = &i.pointer;
                 (
@@ -856,35 +896,6 @@ impl DrawTool {
                 self.let_go(view, at);
             }
         });
-    }
-
-    /// The wheel, the trackpad and two fingers move the canvas, as they do outside the tool.
-    fn move_view(&self, ui: &Ui, session: &CanvasSession, response: &egui::Response) {
-        if !response.contains_pointer() {
-            return;
-        }
-        let ppp = ui.ctx().pixels_per_point();
-        let (events, at, fingers) =
-            ui.input(|i| (i.events.clone(), i.pointer.latest_pos().unwrap_or(response.rect.center()), i.multi_touch()));
-        for event in events {
-            let egui::Event::MouseWheel { unit, delta, modifiers, .. } = event else { continue };
-            let (x, y) = (at.x * ppp, at.y * ppp);
-            let notches = unit != egui::MouseWheelUnit::Point;
-            if modifiers.shift {
-                let turn = if delta.y == 0.0 { delta.x } else { delta.y };
-                let turn = turn * if notches { 5.0_f32.to_radians() } else { 0.003 };
-                session.view_gesture(x, y, 0.0, 0.0, 1.0, turn);
-            } else if notches || modifiers.command {
-                let zoom = if notches { 1.1_f32.powf(delta.y) } else { (delta.y * ppp * 0.005).exp() };
-                session.view_gesture(x, y, 0.0, 0.0, zoom, 0.0);
-            } else {
-                session.view_gesture(x, y, delta.x * ppp, delta.y * ppp, 1.0, 0.0);
-            }
-        }
-        if let Some(f) = fingers {
-            let (c, by) = (f.center_pos * ppp, f.translation_delta * ppp);
-            session.view_gesture(c.x, c.y, by.x, by.y, f.zoom_delta, f.rotation_delta);
-        }
     }
 
     /// A shape's box: its corners and the middles of its sides, on the window, each with which it is.

@@ -62,6 +62,7 @@ mod layers;
 mod library;
 mod licences;
 mod lighting;
+mod line_tool;
 mod liquify;
 mod live_link;
 mod locale;

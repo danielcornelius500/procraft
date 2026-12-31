@@ -15,6 +15,8 @@ use procraft_core::{
 
 use crate::actions::{Act, Actions};
 use crate::alert::{Alert, Answer, Asking};
+use procraft_core::line_edit::LineLayer;
+
 use crate::chrome::{BarButton, Lit, SideBar};
 use crate::colour_drop::{ColourDrop, Touch};
 use crate::colours::{Colours, hsv_to_rgb, of_hex, srgb, take_rgb, to_hex};
@@ -253,6 +255,7 @@ pub struct Interface {
     /// The drawing guide's editor.
     guide_editor: crate::guide_editor::GuideEditor,
     draw_tool: crate::draw_tool::DrawTool,
+    line_tool: crate::line_tool::LineTool,
     /// The artwork's folder in the gallery.
     pub artwork_dir: Option<String>,
     /// Layers lifted out of the layers panel, held by the pointer (across the gallery, into
@@ -417,6 +420,7 @@ impl Interface {
             crop: crate::crop::Crop::default(),
             guide_editor: crate::guide_editor::GuideEditor::default(),
             draw_tool: crate::draw_tool::DrawTool::default(),
+            line_tool: crate::line_tool::LineTool::default(),
             artwork_dir: None,
             held: None,
             gallery_button: None,
@@ -568,6 +572,7 @@ impl Interface {
             self.guide_editor.end(session, true);
         }
         self.draw_tool.close(session);
+        self.line_tool.close();
         self.crop.let_go(session);
         self.live.leave(session);
         self.save_folder.leave(session);
@@ -976,6 +981,24 @@ impl Interface {
             self.popover_open = true;
             return;
         }
+        // drawn lines, edited by their points: likewise
+        if self.line_tool.open {
+            self.canvas_rect = Rect::NOTHING;
+            crate::seamless::draw(ui.painter(), session, self.prefs.tile);
+            guide_lines(ui.painter(), session);
+            self.step_buttons(&ctx, session, STEPS_UNDER_HEADER);
+            let ended = self.line_tool.show(&ctx, &mut self.look, session, &self.colours, &self.prefs.plugins);
+            if let Some(crate::line_tool::Ended::Draw) = ended {
+                self.overlays.notice(tr("Draw your lines, then tap Edit Lines"), false);
+            }
+            if let Some(said) = self.line_tool.said.take() {
+                self.overlays.notice(said, true);
+            }
+            self.overlays.show(ui, &mut self.look, colour, false);
+            session.set_backdrops(Vec::new());
+            self.popover_open = true;
+            return;
+        }
         // the drawing guide over the canvas, under the bars (and shown full screen too)
         crate::seamless::draw(ui.painter(), session, self.prefs.tile);
         guide_lines(ui.painter(), session);
@@ -1082,6 +1105,7 @@ impl Interface {
                 self.open = None;
                 self.symmetry.tapped(session);
             }
+            Some(BarButton::Lines) => self.edit_lines(session),
             Some(BarButton::Shapes) => self.begin_drawing(&ctx, session, crate::draw_tool::Tool::Shapes),
             Some(BarButton::Gradient) => self.begin_drawing(&ctx, session, crate::draw_tool::Tool::Gradient),
             Some(BarButton::Text) => {
@@ -1726,6 +1750,20 @@ impl Interface {
         }
     }
 
+    /// Opens the line tool on the layer in use (what else is open ends first).
+    fn edit_lines(&mut self, session: &CanvasSession) {
+        // one that is hidden or locked says so
+        let is = session.line_layer(session.layer_in_use());
+        let drawn = matches!(is, LineLayer::Lines | LineLayer::Painted);
+        if drawn && !self.takes_changes(session) {
+            return;
+        }
+        self.switch_modes(session, ModeButton::Panel { colour: false });
+        self.open = None;
+        session.set_pick_next(false);
+        self.line_tool.begin(session, &self.prefs.plugins);
+    }
+
     /// Artworks saved in a folder too, or no longer; the folder asked for the first time, or to `pick`
     /// another.
     fn choose_save_folder(&mut self, session: &CanvasSession, pick: bool) {
@@ -2159,6 +2197,8 @@ impl Interface {
         let info = session.info();
         let can = if self.draw_tool.open {
             self.draw_tool.steps_left()
+        } else if self.line_tool.open {
+            self.line_tool.steps_left(session)
         } else if self.transform.on {
             session.transform_steps()
         } else if self.text.editing() {
@@ -2178,6 +2218,10 @@ impl Interface {
     /// Undo (`undo`) or redo with Crop and Resize or the guide editor open: the core steps the
     /// editor's own changes, the artwork under it staying as it is. False with neither open.
     fn step_editor(&mut self, session: &CanvasSession, undo: bool) -> bool {
+        if self.line_tool.open {
+            self.line_tool.step(session, undo);
+            return true;
+        }
         if !self.crop.open && !self.guide_editor.open && !self.draw_tool.open {
             return false;
         }
@@ -2508,7 +2552,12 @@ impl Interface {
         }
         self.library.add_brushes(session, brushes, true, &mut self.export_card);
         // (a picture isn't put on the artwork under Crop and Resize or the guide editor)
-        if !pictures.is_empty() && !self.crop.open && !self.guide_editor.open && !self.draw_tool.open {
+        if !pictures.is_empty()
+            && !self.crop.open
+            && !self.guide_editor.open
+            && !self.draw_tool.open
+            && !self.line_tool.open
+        {
             self.open = None;
             self.insert_files(session, pictures, false);
         }
@@ -4180,6 +4229,7 @@ impl Interface {
             Some(Act::Flip { horizontal }) => session.flip_canvas(horizontal),
             Some(Act::AddText) => self.add_text(ctx, session),
             Some(Act::Draw(tool)) => self.begin_drawing(ctx, session, tool),
+            Some(Act::Lines) => self.edit_lines(session),
             Some(Act::Tile) => self.toggle_tile(session),
             Some(Act::SaveFolder { pick }) => self.choose_save_folder(session, pick),
             Some(Act::LiveLink) => self.toggle_live_link(session),
@@ -4659,6 +4709,7 @@ impl Interface {
             || self.crop.open
             || self.guide_editor.open
             || self.draw_tool.open
+            || self.line_tool.open
             || self.gesture_controls.open
             || self.canvas_info.is_some()
             || self.actions_panel.store.window_open()
@@ -4668,7 +4719,7 @@ impl Interface {
     /// An editor that shows the canvas is open over it: Crop and Resize, the drawing guide's, the
     /// Lighting Studio. Of the shortcuts only those in [`Self::editor_takes`] go through.
     fn editor_open(&self) -> bool {
-        self.crop.open || self.guide_editor.open || self.draw_tool.open || self.lighting.open
+        self.crop.open || self.guide_editor.open || self.draw_tool.open || self.line_tool.open || self.lighting.open
     }
 
     /// Whether `shortcut` works with an editor open: the view's moves, and undo and redo where the
@@ -6590,6 +6641,78 @@ mod tests {
 
     /// Ctrl Z takes back each change made inside a tool, Ctrl Shift Z and Ctrl Y make it again: a shape's
     /// place and the shapes before it, a gradient's line and colors, an array, a transform, typed text.
+    #[test]
+    fn a_drawn_line_is_edited_by_its_points_with_a_pen_and_cancel_puts_it_back() {
+        let Some(mut w) = Window::open_canvas(vec2(1200.0, 900.0), (1000, 750), Default::default()) else { return };
+        let dir = std::env::temp_dir().join(format!("procraft-line-tool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        w.ui.prefs.plugins = procraft_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        w.session.use_plugins(Arc::clone(&w.ui.prefs.plugins));
+        let session = Arc::clone(&w.session);
+        let begin = |w: &mut Window| {
+            w.ui.edit_lines(&session);
+            // (an area shows from its second frame)
+            w.frame();
+            w.frame();
+        };
+        let tap = |w: &mut Window, words: &str| {
+            let at = w.text_at(words).unwrap_or_else(|| panic!("no {words}"));
+            w.pen_tap(at);
+            w.frame();
+            w.frame();
+        };
+        // nothing drawn yet: a layer for it, once its plugin has started
+        begin(&mut w);
+        tap(&mut w, "New vector layer");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while w.ui.line_tool.open && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            w.frame();
+        }
+        assert!(!w.ui.line_tool.open);
+        let layer = session.layer_in_use();
+        w.pen_stroke(pos2(300.0, 300.0), pos2(800.0, 300.0), 20);
+        w.pen_stroke(pos2(300.0, 500.0), pos2(800.0, 500.0), 20);
+        w.frame();
+        assert_eq!(session.lines(layer).len(), 2);
+        let line = |id: u32| session.line(layer, id).unwrap();
+        let id = session.lines(layer)[0].id;
+        let first = line(id);
+        begin(&mut w);
+        // picked, then a point put on it, dragged away and taken off
+        w.pen_tap(pos2(450.0, 300.0));
+        w.pen_tap(pos2(550.0, 300.0));
+        assert_eq!(line(id).anchors(), first.anchors() + 1);
+        w.pen_stroke(pos2(550.0, 300.0), pos2(560.0, 380.0), 12);
+        let tall = |l: &procraft_engine::line::Line| l.bounds().1.y - l.bounds().0.y;
+        let bent = tall(&line(id));
+        assert!(bent > 40.0, "{bent}");
+        w.ctrl_key(Key::Z, false);
+        w.frame();
+        assert!(tall(&line(id)) < 5.0, "the drag is one step");
+        w.ctrl_key(Key::Z, true);
+        w.frame();
+        assert!((tall(&line(id)) - bent).abs() < 1.0);
+        tap(&mut w, "Remove point");
+        assert_eq!(line(id).anchors(), first.anchors());
+        // pulled with nothing near, nothing changes; its look and the rest
+        tap(&mut w, "Pull");
+        let version = session.lines_version(layer);
+        w.pen_stroke(pos2(550.0, 650.0), pos2(560.0, 700.0), 6);
+        assert_eq!(session.lines_version(layer), version);
+        tap(&mut w, "Move");
+        tap(&mut w, "More");
+        tap(&mut w, "Duplicate line");
+        assert_eq!(session.lines(layer).len(), 3);
+        w.key(Key::Delete, false, false);
+        w.frame();
+        assert_eq!(session.lines(layer).len(), 2);
+        tap(&mut w, "Cancel");
+        assert!(!w.ui.line_tool.open);
+        assert_eq!((session.lines(layer).len(), line(id).nodes()), (2, first.nodes()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn every_tool_steps_back_and_on_through_what_was_changed_in_it() {
         use crate::draw_tool::Tool;

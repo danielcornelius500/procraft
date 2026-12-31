@@ -2282,6 +2282,48 @@ impl StrokeBuilder {
         line.placed.iter().map(|p| p.center - p.thrown).collect()
     }
 
+    /// Where a stroke of `samples` from this builder, as it began, goes: `samples` with each place that of
+    /// the path as it is smoothed, a pixel or so apart, and what the pen did as it was nearest there.
+    pub fn followed(&self, samples: &[Sample]) -> Vec<Sample> {
+        let mut line = self.fill_path();
+        line.brush.pen_taper = Taper::NONE;
+        line.brush.touch_taper = Taper::NONE;
+        line.add(samples);
+        line.finish();
+        let path = line.path();
+        let Some(last) = samples.len().checked_sub(1) else { return Vec::new() };
+        // (the path keeps behind the pen: looked for a little way on from where the last was found)
+        let ahead = (last / 12).max(6);
+        let mut at = 0;
+        path.iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let share = (i as f32 / (path.len() - 1).max(1) as f32 * last as f32) as usize;
+                let to = (at + ahead).max(share).min(last);
+                let mut near = (f32::MAX, at, 0.0f32);
+                for k in at..=to {
+                    let (a, b) = (samples.get(k)?, samples.get(k + 1));
+                    let b = b.unwrap_or(a);
+                    let along = b.pos - a.pos;
+                    let t = ((*p - a.pos).dot(along) / along.dot(along).max(1e-9)).clamp(0.0, 1.0);
+                    let far = p.distance(a.pos + along * t);
+                    if far < near.0 {
+                        near = (far, k, t);
+                    }
+                }
+                at = near.1;
+                let (a, t) = (samples.get(at)?, near.2);
+                let b = samples.get(at + 1).unwrap_or(a);
+                Some(Sample {
+                    pos: *p,
+                    pressure: a.pressure + (b.pressure - a.pressure) * t,
+                    time_ms: a.time_ms + (b.time_ms - a.time_ms) * f64::from(t),
+                    ..*a
+                })
+            })
+            .collect()
+    }
+
     /// A builder walking this one's path alone, made before any input, for a stroke that fills
     /// what its path encloses: smoothed as this one is (streamline, stabilisation, motion
     /// filtering), its points as close as stamps can lie (about a pixel apart, whatever the

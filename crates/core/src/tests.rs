@@ -25687,7 +25687,7 @@ const VECTOR_KIND: &str = "io.github.artcraftandroid.vector-layers.vector";
 
 /// A session `side` pixels square on a headless GPU (its window as big), going through a plugin store
 /// of its own (`name`) with the vector layers plugin imported and on; and the store's folder.
-fn vector_session(
+pub(crate) fn vector_session(
     side: u32,
     name: &str,
 ) -> Option<(std::sync::Arc<CanvasSession>, std::sync::Arc<crate::Plugins>, String)> {
@@ -25704,7 +25704,7 @@ fn vector_session(
 }
 
 /// A stroke across the canvas at `y`, from `x0` to `x1` (window pixels, as the canvas here).
-fn stroke_across(s: &CanvasSession, y: f32, x0: f32, x1: f32) {
+pub(crate) fn stroke_across(s: &CanvasSession, y: f32, x0: f32, x1: f32) {
     let steps = 24;
     let at = |i: u32| x0 + (x1 - x0) * i as f32 / steps as f32;
     s.stroke_begin(PointerKind::Stylus, vec![sample(at(0), y, 0.0)]);
@@ -25722,12 +25722,12 @@ fn stroke_down(s: &CanvasSession, x: f32, y0: f32, y1: f32) {
 }
 
 /// Layer `id`'s pixels, as the canvas has them now.
-fn layer_rgba(s: &CanvasSession, id: u64) -> Vec<u8> {
+pub(crate) fn layer_rgba(s: &CanvasSession, id: u64) -> Vec<u8> {
     s.shared.lock().layer_pixels(procraft_engine::document::LayerId(id)).unwrap()
 }
 
 /// The alpha at canvas (`x`, `y`) in `rgba` (a canvas `side` wide).
-fn alpha_in(rgba: &[u8], side: u32, x: u32, y: u32) -> u8 {
+pub(crate) fn alpha_in(rgba: &[u8], side: u32, x: u32, y: u32) -> u8 {
     rgba[((y * side + x) * 4 + 3) as usize]
 }
 
@@ -25745,7 +25745,7 @@ fn vector_items(s: &CanvasSession, id: u64) -> Vec<crate::plugin_layers::Item> {
 }
 
 /// The largest difference between two pictures' bytes.
-fn most_apart(a: &[u8], b: &[u8]) -> u8 {
+pub(crate) fn most_apart(a: &[u8], b: &[u8]) -> u8 {
     assert_eq!(a.len(), b.len());
     a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
 }
