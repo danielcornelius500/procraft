@@ -403,7 +403,7 @@ pub use gestures::{
     modify_lit, stroke_turned_notice, tool_after_pick,
 };
 pub use gradients::{GradientInfo, GradientStop, Gradients};
-pub use guide::{GuideInfo, GuideType, GuideUnit, SymmetryType};
+pub use guide::{GuideInfo, GuideType, GuideUnit, RADIAL_PARTS, SymmetryType};
 pub use history::{COLOUR_HOLD_MS, ColourHistory};
 pub use hues::{HueControl, RING_HUES, SLIDER_HUES, hue_at, hue_position, hue_stops};
 pub use i18n::{

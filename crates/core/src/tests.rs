@@ -23801,9 +23801,10 @@ fn undo_while_transforming_takes_back_the_transforms_change_not_a_step_under_it(
     s.transform_grab(TransformHandle::Move, 30.0, 30.0);
     s.transform_drag(60.0, 60.0);
     s.transform_release();
-    // the move goes back; neither stroke does; nothing is redone meanwhile
+    // the move goes back, and is made again and taken back; neither stroke is
     assert_eq!(s.undo(), None);
-    assert_eq!(s.redo(), None);
+    assert_eq!((s.redo(), s.transform_steps()), (None, (true, false)));
+    assert_eq!((s.undo(), s.transform_steps()), (None, (false, true)));
     s.transform_end(true);
     assert!(dark(20, 20) && dark(30, 30), "both strokes where they were");
     assert!(!dark(50, 50) && !dark(40, 40), "nothing moved");
