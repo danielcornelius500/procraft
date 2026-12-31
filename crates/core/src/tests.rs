@@ -32272,6 +32272,62 @@ fn a_layer_s_effects_show_about_its_paint_and_leave_it_as_it_was() {
     assert_eq!((part[(60 * 128 + 60) * 4..][..4].to_vec(), part[(60 * 128 + 35) * 4 + 3]), (vec![255, 0, 0, 255], 0));
 }
 
+/// Outlines one round another lie where their widths and distances put them, near the paint and far from
+/// it, blend to the last one's colour and fade; one outline alone is as it always was.
+#[test]
+fn outlines_go_round_one_another_as_far_apart_as_they_are_set() {
+    use procraft_engine::geom::IRect;
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 400, 400);
+    let id = painted_block(&s, IRect::new(180, 180, 220, 220), [200, 120, 40, 255]);
+    let new = s.add_layer_effect(id, "effect.outline", 0xFF_00_00).unwrap();
+    let set = |key: &str, v: f32| assert!(s.set_layer_effect_value(id, new, key, v, true));
+    // (along the row through its middle, `far` pixels past its right edge)
+    let at = |far: usize| {
+        let px = picture(&s);
+        <[u8; 4]>::try_from(&px[(200 * 400 + 219 + far) * 4..][..4]).unwrap()
+    };
+    let paper = at(170);
+    set("size", 6.0);
+    let one = picture(&s);
+    assert_eq!((at(3), at(9)), ([255, 0, 0, 255], paper));
+    // the same line by the ways that find several, near and far
+    for (count, distance) in [(2.0, 20.0), (3.0, 60.0)] {
+        set("count", count);
+        set("distance", distance);
+        let px = picture(&s);
+        let inner = |px: &[u8]| (175..225).flat_map(|x| px[(178 * 400 + x) * 4..][..4].to_vec()).collect::<Vec<_>>();
+        assert!(most_apart(&inner(&one), &inner(&px)) < 6, "{count}");
+        for n in 0..count as usize {
+            let from = n * (6 + distance as usize);
+            assert_eq!(at(from + 3), [255, 0, 0, 255], "outline {n} of {count}");
+            assert_eq!(at(from + 6 + distance as usize / 2), paper, "past outline {n} of {count}");
+        }
+    }
+    // round, as far at a corner as beside an edge: 6 + 60 + 3 out from it aslant
+    let px = picture(&s);
+    let aslant = 219 + (69.0_f32 / 2.0_f32.sqrt()).round() as usize;
+    assert_eq!(px[(aslant * 400 + aslant) * 4..][..4], [255, 0, 0, 255]);
+    s.set_layer_effect_last_color(id, new, 0x00_00_FF, true);
+    assert_eq!((at(3), at(135)), ([255, 0, 0, 255], [0, 0, 255, 255]));
+    assert!(at(69)[0].abs_diff(128) < 3 && at(69)[2].abs_diff(128) < 3, "{:?}", at(69));
+    set("fade", 1.0);
+    assert!(at(135)[0] > 100, "{:?}", at(135));
+    set("fade", 0.0);
+    // off the paint, and inside it
+    set("count", 1.0);
+    set("away", 10.0);
+    assert_eq!((at(5), at(13)), (paper, [255, 0, 0, 255]));
+    set("inside", 1.0);
+    let px = picture(&s);
+    let inner = |deep: usize| <[u8; 4]>::try_from(&px[(200 * 400 + 220 - deep) * 4..][..4]).unwrap();
+    assert_eq!((inner(5), inner(13)), ([200, 120, 40, 255], [255, 0, 0, 255]));
+    let controls = |s: &CanvasSession| s.layer_effects()[&id][0].controls.len();
+    let few = controls(&s);
+    set("count", 4.0);
+    assert_eq!(controls(&s), few + 4, "more to set once there are several");
+}
+
 /// Every effect that can be added is one this GPU makes, draws without a word from it, and has
 /// settings that change what it makes; a filter shows with no plugin on.
 #[test]
@@ -32314,7 +32370,8 @@ fn every_effect_can_be_added_and_draws() {
         for c in &shown.controls {
             match c {
                 crate::layer_effects::EffectControl::Slider { key, most, starts, .. }
-                    if key != &"angle" && kind.id != "effect.array" =>
+                    // (an outline that far off would be off the canvas)
+                    if !["angle", "away"].contains(key) && kind.id != "effect.array" =>
                 {
                     let v = starts + (most - starts) * 0.7;
                     s.set_layer_effect_value(id, new, key, if of_its_panel { v.max(0.7) } else { *most }, true);
@@ -32582,6 +32639,33 @@ fn painting_a_layer_with_effects_shows_what_drawing_it_all_again_would() {
     assert_eq!(differ(&now, &again(&s)), (0, 0), "undone");
     s.redo();
     assert_eq!(picture(&s), before);
+}
+
+/// The same of several outlines, whose far ones are found another way: as good as the same picture.
+#[test]
+fn painting_a_layer_with_many_outlines_shows_what_drawing_it_all_again_would() {
+    let Ok(gpu) = Gpu::headless() else { return };
+    let s = session_on(gpu, 400, 400);
+    no_streamline(&s);
+    s.set_brush_size(0.05);
+    s.set_color(0.8, 0.2, 0.1);
+    let id = s.layers().iter().find(|l| l.current).unwrap().id;
+    let new = s.add_layer_effect(id, "effect.outline", 0x20_40_FF).unwrap();
+    for (key, v) in [("size", 4.0), ("count", 3.0), ("away", 3.0)] {
+        assert!(s.set_layer_effect_value(id, new, key, v, true));
+    }
+    for (distance, y) in [(6.0, 80.0), (22.0, 200.0)] {
+        assert!(s.set_layer_effect_value(id, new, "distance", distance, true));
+        s.stroke_begin(PointerKind::Stylus, vec![sample(60.0, y, 0.0)]);
+        for k in 1..8 {
+            s.stroke_add(vec![sample(60.0 + k as f32 * 12.0, y + k as f32 * 4.0, f64::from(k) * 10.0)]);
+            let now = picture(&s);
+            s.shared.lock().canvas.as_mut().unwrap().composite_again();
+            let (most, _) = differ(&now, &picture(&s));
+            assert!(most <= 2, "{distance} apart, at {k}: {most}");
+        }
+        s.stroke_end(vec![sample(170.0, y + 40.0, 130.0)]);
+    }
 }
 
 /// Merged down, or their effects flattened, layers show what they did, in one step that brings the

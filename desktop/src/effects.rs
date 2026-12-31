@@ -18,7 +18,9 @@ use crate::layers::check_box;
 use crate::look::{Look, Themed, Weight, argb, pc, text, text_in};
 use crate::menu::{self, Entry, Menu};
 use crate::panel::{self, PANEL_TITLE};
+use crate::sweep::Sweep;
 use crate::transform::{Slid, menu_slider_let_go, menu_slider_typed, switch};
+use procraft_core::layers::Shown;
 
 const ROW: f32 = 34.0;
 /// The buttons beside a row slid aside, and how far it goes for them.
@@ -88,6 +90,7 @@ const NEAR: f32 = 16.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Color,
+    LastColor,
     /// Of a gradient map: what dark, middling or light paint takes.
     Tone(usize),
 }
@@ -160,6 +163,7 @@ fn control_height(c: &EffectControl) -> f32 {
     match c {
         EffectControl::Slider { .. } => SLIDER,
         EffectControl::Color { .. }
+        | EffectControl::LastColor { .. }
         | EffectControl::Switch { .. }
         | EffectControl::Shuffle { .. }
         | EffectControl::OnCanvas
@@ -251,6 +255,7 @@ impl EffectsList {
     }
 
     /// The effects of layer `layer`, laid out where `ui` has got to; whether others are clipped to it.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -259,6 +264,7 @@ impl EffectsList {
         layer: u64,
         effects: &[EffectInfo],
         clipped_to: bool,
+        sweep: &mut Sweep,
     ) {
         let mut middles = Vec::with_capacity(effects.len());
         let mut tops = Vec::with_capacity(effects.len() + 1);
@@ -277,7 +283,7 @@ impl EffectsList {
             let moved = row.translate(vec2(slide, 0.0));
             inner.painter().rect_filled(moved, 0, argb(if chosen { OPEN_FILL } else { FILL }));
             inner.painter().rect_filled(all.with_min_y(row.bottom()), 0, argb(OPEN_FILL));
-            self.row(&mut inner, look, session, layer, e, moved, clipped_to);
+            self.row(&mut inner, look, session, layer, e, moved, clipped_to, sweep);
             if chosen {
                 if std::mem::take(&mut self.reveal) {
                     ui.scroll_to_rect(all, None);
@@ -370,15 +376,20 @@ impl EffectsList {
         e: &EffectInfo,
         row: Rect,
         clipped_to: bool,
+        sweep: &mut Sweep,
     ) {
         let held = self.dragged.as_ref().is_some_and(|d| (d.layer, d.effect) == (layer, e.id));
         let ink = if e.on && !held { argb(PANEL_TITLE) } else { argb(FAINT) };
         let whole = ui.interact(row, ui.scope_id().with("row"), Sense::click_and_drag());
+        let check = Rect::from_center_size(pos2(row.right() - 30.0, row.center().y), vec2(44.0, row.height()));
+        let touch = ui.interact(check, ui.scope_id().with("on"), Sense::click_and_drag());
+        // (drawn sideways from its box, the row goes aside as from anywhere on it)
+        let drawn = if touch.dragged() { &touch } else { &whole };
         let aside = self.aside.is_some_and(|(l, id, _)| (l, id) == (layer, e.id));
         if whole.secondary_clicked() {
             self.aside = if aside { None } else { Some((layer, e.id, false)) };
-        } else if whole.dragged() && self.sliding.is_none() {
-            let far = whole.total_drag_delta().unwrap_or_default();
+        } else if drawn.dragged() && self.sliding.is_none() && !sweep.goes_on() {
+            let far = drawn.total_drag_delta().unwrap_or_default();
             if far.x.abs() > SLIDES && far.x.abs() > far.y.abs() {
                 let from = match self.aside {
                     Some((.., right)) if aside => {
@@ -393,7 +404,7 @@ impl EffectsList {
                 self.sliding = Some(Sliding { layer, effect: e.id, from, by: far.x });
             }
         } else if let Some(s) = self.sliding.as_mut().filter(|s| (s.layer, s.effect) == (layer, e.id)) {
-            s.by = whole.total_drag_delta().map_or(s.by, |far| far.x);
+            s.by = drawn.total_drag_delta().map_or(s.by, |far| far.x);
         }
         if whole.clicked() && aside {
             self.aside = None;
@@ -422,9 +433,9 @@ impl EffectsList {
         {
             self.dragged = Some(Dragged { layer, effect: e.id, y: p.y });
         }
-        let check = Rect::from_center_size(pos2(row.right() - 30.0, row.center().y), vec2(44.0, row.height()));
         check_box(ui, look, check.center(), e.on, argb(CHECK));
-        if ui.interact(check, ui.scope_id().with("on"), Sense::click()).clicked() {
+        let swept = self.sliding.is_none() && sweep.touch(ui, &touch, Shown::Effect(layer, e.id), check, e.on);
+        if !swept && touch.clicked() {
             session.set_layer_effect_on(layer, e.id, !e.on);
         }
         let mut right = check.left() - 4.0;
@@ -532,12 +543,16 @@ impl EffectsList {
                         session.set_layer_effect_value(layer, e.id, key, v.clamp(least, most), let_go);
                     }
                 }
-                &EffectControl::Color { rgb: color } => {
-                    named(ui, at, tr("Color"));
+                &(EffectControl::Color { rgb: color } | EffectControl::LastColor { rgb: color }) => {
+                    let (name, slot, salt) = match c {
+                        EffectControl::LastColor { .. } => (tr("Last color"), Slot::LastColor, "last color"),
+                        _ => (tr("Color"), Slot::Color, "color"),
+                    };
+                    named(ui, at, name);
                     let swatch =
                         Rect::from_center_size(pos2(at.right() - 13.0 - 20.0, at.center().y), vec2(40.0, 24.0));
-                    if tapped_swatch(ui, swatch, color, "color") {
-                        self.pick(ui, layer, e.id, Slot::Color, color, swatch);
+                    if tapped_swatch(ui, swatch, color, salt) {
+                        self.pick(ui, layer, e.id, slot, color, swatch);
                     }
                 }
                 &EffectControl::Switch { key, label, on } => {
@@ -708,6 +723,7 @@ impl EffectsList {
         };
         match p.slot {
             Slot::Color => _ = session.set_layer_effect_color(p.layer, p.effect, color, done),
+            Slot::LastColor => _ = session.set_layer_effect_last_color(p.layer, p.effect, color, done),
             Slot::Tone(n) => {
                 let effects = session.layer_effects();
                 let of = effects.get(&p.layer).and_then(|e| e.iter().find(|e| e.id == p.effect));

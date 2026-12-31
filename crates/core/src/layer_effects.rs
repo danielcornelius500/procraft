@@ -83,6 +83,10 @@ pub enum EffectControl {
     Color {
         rgb: u32,
     },
+    /// The colour the last of several ends in, those between on the way to it.
+    LastColor {
+        rgb: u32,
+    },
     Switch {
         key: &'static str,
         label: &'static str,
@@ -413,7 +417,10 @@ fn starting(kind: &str, rgb: u32, width: u32, height: u32) -> Option<(LayerFilte
             OwnEffect::InnerShadow => (0, 0.6, vec![("distance", round(10.0)), ("angle", 45.0), ("size", round(16.0))]),
             OwnEffect::OuterGlow => (0xFF_F0_B0, 1.0, vec![("size", round(48.0))]),
             OwnEffect::InnerGlow => (0xFF_F0_B0, 1.0, vec![("size", round(32.0))]),
-            OwnEffect::Outline => (rgb, 1.0, vec![("size", round(8.0)), ("inside", 0.0)]),
+            OwnEffect::Outline => {
+                let more = [("away", 0.0), ("count", 1.0), ("distance", round(8.0)), ("each", 1.0), ("fade", 0.0)];
+                (rgb, 1.0, [("size", round(8.0)), ("inside", 0.0)].into_iter().chain(more).collect())
+            }
             OwnEffect::ColorFill | OwnEffect::GradientFill => (rgb, 1.0, Vec::new()),
             OwnEffect::Blur | OwnEffect::Array => (0, 1.0, vec![("size", round(12.0))]),
         };
@@ -452,17 +459,51 @@ fn own_controls(own: OwnEffect, filter: &LayerFilter, width: u32, height: u32) -
             size(crate::message!("Softness"), 0.0),
         ],
         OwnEffect::OuterGlow | OwnEffect::InnerGlow => vec![color, size(crate::message!("Size"), 1.0)],
-        OwnEffect::Outline => vec![
-            color,
-            slider("size", crate::message!("Width"), 1.0, 100.0, 8.0, " px"),
-            EffectControl::Switch { key: "inside", label: crate::message!("Inside"), on: value("inside") >= 0.5 },
-        ],
+        OwnEffect::Outline => outline_controls(filter, color),
         OwnEffect::ColorFill => vec![color],
         OwnEffect::GradientFill => vec![EffectControl::OnCanvas],
         OwnEffect::Blur => vec![size(crate::message!("Amount"), 0.0)],
         OwnEffect::Array => array_controls(filter, width, height),
     }
 }
+
+fn outline_controls(filter: &LayerFilter, color: EffectControl) -> Vec<EffectControl> {
+    let value = |key: &str, none: f32| filter.value(key).unwrap_or(none);
+    let slider = |key, label, (least, most, starts): (f32, f32, f32), times, unit| EffectControl::Slider {
+        key,
+        label,
+        least,
+        most,
+        starts,
+        value: value(key, starts),
+        times,
+        unit,
+    };
+    let count = value("count", 1.0).round();
+    let mut out = vec![
+        color,
+        slider("size", crate::message!("Width"), (1.0, 100.0, 8.0), 1.0, " px"),
+        slider("away", crate::message!("Offset"), (0.0, 200.0, 0.0), 1.0, " px"),
+        slider("count", crate::message!("Outlines"), (1.0, procraft_gpu::MOST_OUTLINES, 1.0), 1.0, ""),
+    ];
+    if count > 1.0 {
+        out.push(slider("distance", crate::message!("Distance"), (0.0, 200.0, 8.0), 1.0, " px"));
+        out.push(slider("each", crate::message!("Thinner, Thicker"), (0.5, 1.5, 1.0), 100.0, "%"));
+        out.push(slider("fade", crate::message!("Fade"), (0.0, 1.0, 0.0), 100.0, "%"));
+        let byte = |[last, first]: [&str; 2]| (value(last, value(first, 0.0)).clamp(0.0, 1.0) * 255.0).round() as u32;
+        let rgb = LAST_COLOR.into_iter().fold(0, |rgb, keys| rgb << 8 | byte(keys));
+        out.push(EffectControl::LastColor { rgb });
+    }
+    out.push(EffectControl::Switch {
+        key: "inside",
+        label: crate::message!("Inside"),
+        on: value("inside", 0.0) >= 0.5,
+    });
+    out
+}
+
+/// The keys of the last outline's colour, each with the first's, which it is until it is set.
+const LAST_COLOR: [[&str; 2]; 3] = [["last_red", "red"], ["last_green", "green"], ["last_blue", "blue"]];
 
 fn array_controls(filter: &LayerFilter, width: u32, height: u32) -> Vec<EffectControl> {
     use procraft_engine::array::Kind;
@@ -901,6 +942,13 @@ impl CanvasSession {
     /// Effect `effect`'s colour, 0xRRGGBB.
     pub fn set_layer_effect_color(&self, layer: u64, effect: u32, rgb: u32, done: bool) -> bool {
         self.set_effect(layer, effect, done, |e| color_values(rgb).iter().all(|(k, v)| e.filter.set(k, *v)))
+    }
+
+    /// The colour the last of effect `effect`'s outlines ends in, 0xRRGGBB.
+    pub fn set_layer_effect_last_color(&self, layer: u64, effect: u32, rgb: u32, done: bool) -> bool {
+        self.set_effect(layer, effect, done, |e| {
+            LAST_COLOR.iter().zip(color_values(rgb)).all(|([key, _], (_, v))| e.filter.set(key, v))
+        })
     }
 
     /// Curve `channel` (0 all the colours, then red, green, blue) of effect `effect`.

@@ -6,6 +6,16 @@ use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind, Place, 
 use crate::CanvasSession;
 
 pub(crate) const BLEND_MODE_STEP: &str = crate::message!("blend mode");
+const TOGGLE_VISIBILITY: &str = crate::message!("Toggle visibility");
+
+/// What a visibility box in the layers panel shows or hides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    Layer(u64),
+    Background,
+    /// A layer's effect.
+    Effect(u64, u32),
+}
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct LayerInfo {
@@ -1145,7 +1155,7 @@ impl CanvasSession {
 
     /// Shows or hides layer `id`: one step, named as measured ("Undo Toggle visibility").
     pub fn set_layer_visible(&self, id: u64, visible: bool) -> bool {
-        self.change(crate::message!("Toggle visibility"), |d| {
+        self.change(TOGGLE_VISIBILITY, |d| {
             changed(d, id, |l| l.visible != visible)
                 .then(|| d.set_visible(LayerId(id), visible))
                 .filter(|ok| *ok)
@@ -1770,6 +1780,43 @@ impl CanvasSession {
         st.revision += 1;
         self.shared.frame(st);
         true
+    }
+}
+
+/// Several shown or hidden at once: Rust alone sees this.
+impl CanvasSession {
+    /// Each of `set` shown or hidden, as part of one change that [`CanvasSession::finish_shown`] ends. With
+    /// a layer shown alone, every layer shows as it is set again first.
+    pub fn show_or_hide(&self, set: &[(Shown, bool)]) -> bool {
+        !set.is_empty()
+            && self.change_live(TOGGLE_VISIBILITY, false, |d| {
+                let mut any = d.solo.take().is_some();
+                for &(which, on) in set {
+                    any |= match which {
+                        Shown::Layer(id) => changed(d, id, |l| l.visible != on) && d.set_visible(LayerId(id), on),
+                        Shown::Background => std::mem::replace(&mut d.background_visible, on) != on,
+                        Shown::Effect(id, effect) => {
+                            d.effect_mut(LayerId(id), effect).is_some_and(|e| std::mem::replace(&mut e.on, on) != on)
+                        }
+                    };
+                }
+                any
+            })
+    }
+
+    /// What was shown and hidden since is one undo step, or none if all of it is as it was.
+    pub fn finish_shown(&self) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        if st.pending_name.as_deref() != Some(TOGGLE_VISIBILITY) {
+            return;
+        }
+        if st.pending_doc.as_ref() == Some(&st.doc) {
+            (st.pending_doc, st.pending_name) = (None, None);
+        } else {
+            st.settle_but_beside();
+        }
+        self.shared.frame(st);
     }
 }
 

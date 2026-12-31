@@ -81,7 +81,7 @@ impl OwnEffect {
             OwnEffect::Array => return None,
             OwnEffect::DropShadow | OwnEffect::InnerShadow => v.size + v.offset[0].abs().max(v.offset[1].abs()) + 1.0,
             OwnEffect::OuterGlow | OwnEffect::InnerGlow | OwnEffect::Blur => v.size + 1.0,
-            OwnEffect::Outline => v.size.max(3.0) + 2.0,
+            OwnEffect::Outline => v.rings.as_ref().map_or(v.size, |r| r.reach).max(3.0) + 2.0,
             OwnEffect::ColorFill | OwnEffect::GradientFill => 0.0,
         };
         Some(r.ceil() as u32)
@@ -93,11 +93,68 @@ const MOST_SIZE: f32 = 200.0;
 /// The farthest a shadow is cast.
 const MOST_DISTANCE: f32 = 1000.0;
 
+/// The farthest outlines go from the paint, and how far they are found by looking at every pixel between.
+const MOST_RINGS: f32 = 1000.0;
+const NEAR_RINGS: f32 = 48.0;
+
+/// Outlines one round another, or one that stands off the paint.
+struct Rings {
+    /// How far the first is from the paint, how far apart they are, how wide the first is, how many.
+    shape: [f32; 4],
+    /// How wide each is beside the one before.
+    each: f32,
+    fade: f32,
+    last: [f32; 3],
+    /// How far from the paint the last ends.
+    reach: f32,
+}
+
+impl Rings {
+    /// Those of an outline, if it is more than the one against the paint.
+    fn of(filter: &LayerFilter) -> Option<Rings> {
+        let v = |key: &str, none: f32, least: f32, most: f32| {
+            filter.value(key).filter(|v| v.is_finite()).unwrap_or(none).clamp(least, most)
+        };
+        let count = v("count", 1.0, 1.0, MOST_OUTLINES).round();
+        let (away, apart, width) =
+            (v("away", 0.0, 0.0, 400.0), v("distance", 0.0, 0.0, 400.0), v("size", 0.0, 0.0, MOST_SIZE));
+        if count < 2.0 && away <= 0.0 {
+            return None;
+        }
+        let each = v("each", 1.0, 0.25, 4.0);
+        let (mut reach, mut wide) = (away - apart, width);
+        for _ in 0..count as u32 {
+            reach += apart + wide;
+            wide *= each;
+        }
+        let last = [("last_red", "red"), ("last_green", "green"), ("last_blue", "blue")];
+        Some(Rings {
+            shape: [away, apart, width, count],
+            each,
+            fade: v("fade", 0.0, 0.0, 1.0),
+            last: last.map(|(key, first)| v(key, v(first, 0.0, 0.0, 1.0), 0.0, 1.0)),
+            reach: reach.clamp(0.0, MOST_RINGS),
+        })
+    }
+
+    /// The strides the nearest paint is told in, where it can be far.
+    fn strides(&self) -> impl Iterator<Item = u32> {
+        let far = (self.reach.ceil() as u32 + 2).next_power_of_two();
+        // (and once more a pixel away, for what the wide strides passed over)
+        std::iter::successors(Some(far / 2), |s| (*s > 1).then_some(s / 2)).chain([1])
+    }
+}
+
+/// The most outlines round one layer.
+pub const MOST_OUTLINES: f32 = 20.0;
+
 struct Values {
     colour: [f32; 4],
     offset: [f32; 2],
     size: f32,
     inside: bool,
+    /// An outline's, where it is not only the one against the paint.
+    rings: Option<Rings>,
 }
 
 impl Values {
@@ -117,6 +174,7 @@ impl Values {
             offset: [distance * angle.cos(), distance * angle.sin()],
             size: v("size", 0.0, 0.0, MOST_SIZE),
             inside: v("inside", 0.0, 0.0, 1.0) >= 0.5,
+            rings: Rings::of(filter),
         }
     }
 }
@@ -126,6 +184,10 @@ pub(super) struct EffectPipelines {
     blur: wgpu::RenderPipeline,
     near: wgpu::RenderPipeline,
     outline: wgpu::RenderPipeline,
+    outlines: wgpu::RenderPipeline,
+    places: wgpu::RenderPipeline,
+    spread: wgpu::RenderPipeline,
+    outlines_far: wgpu::RenderPipeline,
     cast: wgpu::RenderPipeline,
     colour: wgpu::RenderPipeline,
     gradient: wgpu::RenderPipeline,
@@ -147,6 +209,10 @@ impl EffectPipelines {
             blur: make("fs_blur"),
             near: make("fs_near"),
             outline: make("fs_outline"),
+            outlines: make("fs_outlines"),
+            places: make("fs_places"),
+            spread: make("fs_spread"),
+            outlines_far: make("fs_outlines_far"),
             cast: make("fs_cast"),
             colour: make("fs_colour"),
             gradient: make("fs_gradient_fill"),
@@ -242,7 +308,12 @@ impl Effects {
 /// The most uniform slots a composite of a layer with `effects` takes beyond those of one without.
 pub(super) fn slots(effects: &[LayerEffect]) -> usize {
     // (three passes at most, a blurred adjustment's eight, and one that mixes what they make)
-    let of = |e: &LayerEffect| if is_adjustment(&e.filter.filter) { 10 } else { 4 };
+    // (outlines far from the paint: one for each stride, one before and one after)
+    let of = |e: &LayerEffect| match OwnEffect::named(&e.filter.filter) {
+        Some(OwnEffect::Outline) => 4 + Rings::of(&e.filter).map_or(0, |r| r.strides().count()),
+        _ if is_adjustment(&e.filter.filter) => 10,
+        _ => 4,
+    };
     if effects.is_empty() { 0 } else { 4 + effects.iter().map(of).sum::<usize>() }
 }
 
@@ -432,6 +503,10 @@ impl Canvas {
             return;
         }
         let v = Values::of(filter);
+        if let (OwnEffect::Outline, Some(rings)) = (own, &v.rings) {
+            self.rings(gpu, encoder, uniforms, rects, passes, (&v, rings), from, target);
+            return;
+        }
         let nothing = self.filter_before(&gpu.device, None);
         let mut pass = |pipeline: &wgpu::RenderPipeline,
                         source: &wgpu::TextureView,
@@ -480,6 +555,54 @@ impl Canvas {
             OwnEffect::ColorFill => pass(&passes.colour, from, none, target, across),
             OwnEffect::Array | OwnEffect::GradientFill => {}
         }
+    }
+
+    /// Outlines one round another, about what `from` shows or inside it.
+    #[allow(clippy::too_many_arguments)]
+    fn rings(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        rects: &[IRect],
+        passes: &EffectPipelines,
+        (v, rings): (&Values, &Rings),
+        from: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+    ) {
+        let nothing = self.filter_before(&gpu.device, None);
+        let inside = if v.inside { 1.0 } else { 0.0 };
+        let [r, g, b] = rings.last;
+        let mut pass = |pipeline: &wgpu::RenderPipeline, other: &wgpu::TextureView, into: &wgpu::TextureView, shape| {
+            let offset = uniforms.push(&FilterUniform {
+                a: v.colour,
+                b: shape,
+                size: [self.width as f32, self.height as f32, rings.each, rings.fade],
+                c: [r, inside, g, b],
+            });
+            let bind = self.filter_source_with(&gpu.device, from, other);
+            let mut pass = render_pass(encoder, "layer effect", into, wgpu::LoadOp::Load);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+            pass.set_bind_group(2, &nothing, &[]);
+            draw_within(&mut pass, rects);
+        };
+        let [one, two] = &self.effects.between;
+        let none = &self.everything;
+        if rings.reach <= NEAR_RINGS {
+            let one = one.get(gpu).1;
+            pass(&passes.near, none, one, [0.0, 0.0, rings.reach, 0.0]);
+            pass(&passes.outlines, one, target, rings.shape);
+            return;
+        }
+        let (mut read, mut write) = (two.get(gpu).1, one.get(gpu).1);
+        pass(&passes.places, none, write, [0.0; 4]);
+        for stride in rings.strides() {
+            std::mem::swap(&mut read, &mut write);
+            pass(&passes.spread, read, write, [0.0, 0.0, stride as f32, 0.0]);
+        }
+        pass(&passes.outlines_far, write, target, rings.shape);
     }
 
     /// One pass of an effect's over `views` into `target`, given `values`.
