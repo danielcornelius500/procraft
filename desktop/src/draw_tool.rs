@@ -16,6 +16,7 @@ use procraft_engine::shape::{Combine, LayerShape, MOST_PARTS, Part as Piece};
 use crate::array_tool::{ArrayTool, KINDS};
 use crate::colours::Colours;
 use crate::compact_colours::{CompactColours, Picked};
+use crate::fingers::{Fingers, Press};
 use crate::icons::{self, Icon, Part};
 use crate::look::{Look, Themed, Weight, argb, pc, text};
 use crate::mesh_tool::{self, MeshTool};
@@ -389,6 +390,11 @@ pub struct DrawTool {
     hold: Option<Hold>,
     /// A new shape has been dragged out.
     begun: bool,
+    fingers: Fingers,
+    /// What was set out as the press began, and of which layer.
+    before: Option<(Option<u64>, Set)>,
+    /// Shapes are drawn and sized even, as with Shift held.
+    even: bool,
     /// Where the pointer was last.
     last: Option<Pos2>,
     popup: Option<Popup>,
@@ -446,6 +452,9 @@ impl Default for DrawTool {
             transforms: false,
             hold: None,
             begun: false,
+            fingers: Fingers::default(),
+            before: None,
+            even: false,
             last: None,
             popup: None,
             picking: None,
@@ -472,13 +481,15 @@ pub enum Ended {
 pub(crate) struct View {
     m: [f32; 6],
     ppp: f32,
+    /// How near a press takes what is near it, by what presses.
+    reach: f32,
 }
 
 impl View {
     pub(crate) fn of(ctx: &egui::Context, session: &CanvasSession) -> Option<View> {
         let m: [f32; 6] = session.view_matrix().try_into().ok()?;
         let [a, b, c, d, ..] = m;
-        ((a * d - b * c).abs() > 1e-9).then(|| View { m, ppp: ctx.pixels_per_point() })
+        ((a * d - b * c).abs() > 1e-9).then(|| View { m, ppp: ctx.pixels_per_point(), reach: 1.0 })
     }
 
     pub(crate) fn out(&self, p: Point) -> Pos2 {
@@ -497,7 +508,16 @@ impl View {
     fn on(&self, m: Affine) -> View {
         let [a, b, c, d, e, f] = self.m;
         let to = m.then(Affine { a, b, c, d, e, f });
-        View { m: [to.a, to.b, to.c, to.d, to.e, to.f], ppp: self.ppp }
+        View { m: [to.a, to.b, to.c, to.d, to.e, to.f], ppp: self.ppp, reach: self.reach }
+    }
+
+    /// The same, pressed by what reaches `reach` times as far as a pen.
+    pub(crate) fn reaching(&self, reach: f32) -> View {
+        View { reach, ..*self }
+    }
+
+    pub(crate) fn near(&self, by: f32) -> f32 {
+        by * self.reach
     }
 
     pub(crate) fn pixels_per_point(&self) -> f32 {
@@ -834,7 +854,7 @@ impl DrawTool {
     }
 
     /// The shape set out: its figures, and what it is painted with.
-    fn whole(&self) -> Option<LayerShape> {
+    pub(crate) fn whole(&self) -> Option<LayerShape> {
         let f = self.figure?;
         let mut parts = self.pieces.clone();
         match parts.get_mut(self.piece) {
@@ -1145,6 +1165,10 @@ impl DrawTool {
     ) -> Option<Ended> {
         let view = View::of(ctx, session)?;
         let mut kept = true;
+        if let Some(undo) = self.fingers.read(ctx) {
+            self.take_back(session);
+            self.step(session, undo);
+        }
         self.canvas(ctx, session, &view, &mut kept);
         self.see(ctx, session, &view);
         self.marks(ctx, &view);
@@ -1248,23 +1272,43 @@ impl DrawTool {
             });
             // (a pen or a finger lifted takes its pointer with it, in the same frame: what it held is
             // let go of where it last was)
-            let at = ui.input(|i| i.pointer.latest_pos()).or(self.last.filter(|_| self.hold.is_some()));
+            let at = ui
+                .input(|i| i.pointer.latest_pos())
+                .or(self.last.filter(|_| self.hold.is_some() || self.fingers.waiting()));
             self.last = at;
             let Some(at) = at else { return };
             let p = view.back(at);
+            let even = self.even && self.tool == Tool::Shapes && !matches!(self.hold, Some(Hold::Turn(..)));
+            let shift = shift || even;
+            let on = response.is_pointer_button_down_on() && (primary || middle);
+            let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
+            let view = &view.reaching(self.fingers.reach());
+            let press = self.fingers.press(ui.ctx(), on.then_some(from), self.hold.is_some());
+            match press {
+                Press::Waits => return,
+                Press::Aside => {
+                    self.take_back(session);
+                    return;
+                }
+                Press::Goes | Press::Tapped(_) => {}
+            }
             if self.hold.is_none() {
                 if response.contains_pointer() && !primary && !middle {
                     ui.ctx().set_cursor_icon(if space { CursorIcon::Grab } else { self.cursor(view, at) });
                 }
-                if response.is_pointer_button_down_on() && (primary || middle) {
+                let from = if let Press::Tapped(from) = press { from } else { from };
+                if on || press != Press::Goes {
+                    self.before = Some((self.edits.as_ref().map(|e| e.0), self.set()));
                     self.hold = Some(if self.popup.take().is_some() || self.picking.take().is_some() {
                         Hold::Nothing
                     } else if middle || space {
                         Hold::Pan
                     } else {
-                        let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
                         self.pressed(session, view, from, kept, shift)
                     });
+                }
+                if press != Press::Goes {
+                    self.let_go(session, view, from);
                 }
                 return;
             }
@@ -1275,6 +1319,20 @@ impl DrawTool {
                 self.let_go(session, view, at);
             }
         });
+    }
+
+    /// What a finger took before a second landed beside it is as it was.
+    fn take_back(&mut self, session: &CanvasSession) {
+        if self.hold.take().is_none() {
+            return;
+        }
+        (self.begun, self.changed) = (false, true);
+        // (a shape added to meanwhile is another's: that stays)
+        if let Some((layer, was)) = self.before.take()
+            && layer == self.edits.as_ref().map(|e| e.0)
+        {
+            self.put(session, was);
+        }
     }
 
     /// A shape's box: its corners and the middles of its sides, on the window, each with which it is.
@@ -1303,18 +1361,20 @@ impl DrawTool {
             }
             found.map(|(_, h)| h)
         };
-        if let Some((x, y)) = near(NEAR) {
+        // (a small one leaves its middle to be moved by)
+        let side = view.scale() / view.ppp * f.half.x.min(if is_line(f.kind) { f.half.x } else { f.half.y }) * 2.0;
+        if let Some((x, y)) = near(view.near(NEAR).min((side / 3.0).max(NEAR))) {
             return Some(if is_line(f.kind) { Hold::End(usize::from(x > 0.0)) } else { Hold::Size(x, y, *f) });
         }
         let q = turned(p - f.centre, -f.angle);
         // a line is taken within reach of it, a shape anywhere in its box
-        let slack = NEAR * view.ppp / view.scale();
+        let slack = view.near(NEAR) * view.ppp / view.scale();
         let (w, h) = if is_line(f.kind) { (f.half.x, slack) } else { (f.half.x, f.half.y) };
         if q.x.abs() <= w && q.y.abs() <= h {
             return Some(Hold::Move(p, f.centre));
         }
         // just past a corner, it turns
-        let corner = !is_line(f.kind) && near(TURNS).is_some_and(|(x, y)| x != 0.0 && y != 0.0);
+        let corner = !is_line(f.kind) && near(view.near(TURNS)).is_some_and(|(x, y)| x != 0.0 && y != 0.0);
         corner.then(|| Hold::Turn(f.angle, (p - f.centre).y.atan2((p - f.centre).x)))
     }
 
@@ -1334,12 +1394,12 @@ impl DrawTool {
         let (a, b, side, places) = self.colour_places(view)?;
         let nearest = places.iter().enumerate().map(|(i, p)| (p.distance(at), i)).min_by(|x, y| x.0.total_cmp(&y.0));
         if let Some((far, i)) = nearest
-            && far < NEAR
+            && far < view.near(NEAR)
         {
             return Some(Ok(Hold::Colour(i, false)));
         }
         for (i, end) in [a, b].into_iter().enumerate() {
-            if end.distance(at) < NEAR {
+            if end.distance(at) < view.near(NEAR) {
                 return Some(Ok(Hold::End(i)));
             }
         }
@@ -1348,7 +1408,7 @@ impl DrawTool {
         let off = (at - (a + along * t)).length();
         // on the line, or among the colours beside it
         let among = (at - (a + along * t + side)).length();
-        ((0.0..=1.0).contains(&t) && off.min(among) < 9.0).then_some(Err(t))
+        ((0.0..=1.0).contains(&t) && off.min(among) < view.near(9.0)).then_some(Err(t))
     }
 
     /// The point of an array's curve a press at `at` takes, or, on the curve between two, which one
@@ -1357,7 +1417,7 @@ impl DrawTool {
         let points = self.array.points();
         let near = points.iter().enumerate().map(|(i, p)| (view.out(*p).distance(at), i));
         if let Some((d, i)) = near.min_by(|a, b| a.0.total_cmp(&b.0))
-            && d <= NEAR * 1.3
+            && d <= view.near(NEAR) * 1.3
         {
             return Some(Ok(i));
         }
@@ -1368,7 +1428,7 @@ impl DrawTool {
             let t = ((at - a).dot(b - a) / (b - a).length_sq().max(1e-6)).clamp(0.0, 1.0);
             Some(((a + (b - a) * t).distance(at), *stretch))
         });
-        near.min_by(|a, b| a.0.total_cmp(&b.0)).filter(|(d, _)| *d <= NEAR).map(|(_, i)| Err(i))
+        near.min_by(|a, b| a.0.total_cmp(&b.0)).filter(|(d, _)| *d <= view.near(NEAR)).map(|(_, i)| Err(i))
     }
 
     fn cursor(&self, view: &View, at: Pos2) -> CursorIcon {
@@ -1423,7 +1483,7 @@ impl DrawTool {
                 held.map_or(Hold::Nothing, Hold::CurvePoint)
             }
             Tool::Warp => {
-                self.mesh.pressed(at, p, shift, |p| view.out(p));
+                self.mesh.pressed(at, p, shift, view.reach, |p| view.out(p));
                 Hold::Mesh
             }
             Tool::Array => self.array.handle().map_or(Hold::Nothing, |(_, at)| Hold::Array(p, at)),
@@ -1593,7 +1653,7 @@ impl DrawTool {
             && !std::mem::take(&mut self.begun)
         {
             // tapped: the shape there is taken up
-            let slack = NEAR * view.ppp / view.scale();
+            let slack = view.near(NEAR) * view.ppp / view.scale();
             if self.figure.is_some() {
                 self.next_shape(session);
             }
@@ -2046,7 +2106,7 @@ impl DrawTool {
             Popup::Options if arrays => {
                 44.0 + 59.0 * self.array.sliders().len() as f32 + 48.0 * self.array.switches().len() as f32 + 12.0
             }
-            Popup::Options if shapes => 44.0 + 59.0 * self.sliders().len() as f32 + 16.0,
+            Popup::Options if shapes => 44.0 + 59.0 * self.sliders().len() as f32 + 48.0 + 16.0,
             Popup::Options => 44.0 + 59.0 * 2.0 + if self.is_effect() { 5.0 } else { 4.0 } * 48.0 + 8.0,
         } + 20.0;
         let roomy = if arrays { ROOMY * 1.7 } else { ROOMY };
@@ -2252,6 +2312,9 @@ impl DrawTool {
                 if let Some(v) = typed.or(slid.at) {
                     self.slid(name, v);
                 }
+            }
+            if switch_row(ui, group, row(self.sliders().len()).top() + 4.0, 0, tr("Keep even"), self.even) {
+                self.even = !self.even;
             }
             return;
         }

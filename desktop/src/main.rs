@@ -38,6 +38,7 @@ mod files;
 mod filter_list;
 #[cfg(target_os = "macos")]
 mod finder;
+mod fingers;
 #[cfg(test)]
 mod fit_audit;
 mod floating_panels;

@@ -69,12 +69,16 @@ const UNREAD_MOVES: u32 = 4;
 /// until it lifts, so a hand resting on the canvas would keep a finger off the panels and the side
 /// bar. A touch landing on the interface while the pointer's touch rests on the canvas takes the
 /// pointer over; the resting one is cancelled for the interface and unheard by it from then on
-/// (the canvas goes on hearing it as before).
+/// (the canvas goes on hearing it as before). A pen on the interface is followed alone, whatever hand
+/// rests beside it: a tool worked on the canvas is the interface's.
 #[derive(Default)]
 pub struct InterfaceTouches {
     /// The pointer's touch as it last came, and whether it landed on the canvas.
     pointer: Option<(Touch, bool)>,
     set_aside: Vec<u64>,
+    /// The fingers the interface hears, and the pen down on it.
+    fingers: Vec<Touch>,
+    pen: Option<u64>,
 }
 
 impl InterfaceTouches {
@@ -90,15 +94,40 @@ impl InterfaceTouches {
             return Vec::new();
         }
         let following = self.pointer.is_some_and(|(p, _)| p.id == touch.id);
+        match touch.phase {
+            TouchPhase::Moved => self.fingers.iter_mut().filter(|f| f.id == touch.id).for_each(|f| *f = touch),
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                self.fingers.retain(|f| f.id != touch.id);
+                self.pen = self.pen.filter(|id| *id != touch.id);
+            }
+            TouchPhase::Started => {}
+        }
         let mut heard = Vec::new();
         match touch.phase {
             TouchPhase::Started => {
                 let on_canvas = !on_interface((touch.location.x as f32, touch.location.y as f32));
+                if pen_pressure(&touch).is_none() {
+                    if self.pen.is_some() {
+                        self.set_aside.push(touch.id);
+                        return heard;
+                    }
+                    self.fingers.push(touch);
+                } else if !on_canvas {
+                    self.pen = Some(touch.id);
+                    for resting in std::mem::take(&mut self.fingers) {
+                        heard.push(WindowEvent::Touch(Touch { phase: TouchPhase::Cancelled, ..resting }));
+                        self.set_aside.push(resting.id);
+                    }
+                    if self.pointer.is_some_and(|(p, _)| self.set_aside.contains(&p.id)) {
+                        self.pointer = None;
+                    }
+                }
                 match self.pointer {
                     None => self.pointer = Some((touch, on_canvas)),
                     Some((resting, true)) if !on_canvas => {
                         heard.push(WindowEvent::Touch(Touch { phase: TouchPhase::Cancelled, ..resting }));
                         self.set_aside.push(resting.id);
+                        self.fingers.retain(|f| f.id != resting.id);
                         self.pointer = Some((touch, false));
                     }
                     Some(_) => {}
@@ -1123,6 +1152,36 @@ mod tests {
     fn view(session: &CanvasSession) -> (f32, f32, (f32, f32)) {
         let m = session.view_matrix();
         (m[0].hypot(m[1]), m[1].atan2(m[0]), (m[4], m[5]))
+    }
+
+    /// A hand resting on a tool's canvas, which is the interface's, keeps neither the pen from it nor moves
+    /// anything beside the pen.
+    #[test]
+    fn a_pen_on_the_interface_is_followed_alone_beside_a_resting_hand() {
+        let mut touches = InterfaceTouches::default();
+        let phases = |heard: Vec<WindowEvent>| -> Vec<(u64, TouchPhase)> {
+            let of = |e: &WindowEvent| if let WindowEvent::Touch(t) = e { Some((t.id, t.phase)) } else { None };
+            heard.iter().filter_map(of).collect()
+        };
+        let pen_at = self::pen;
+        let mut route = |event| phases(touches.route(event, |_| true));
+        let (palm, heel, pen, late) = (9101, 9102, 9103, 9104);
+        for id in [palm, heel, pen, late] {
+            crate::pen::pointer_kind(id, id == pen);
+        }
+        let (start, moved, ended) = (TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended);
+        route(finger(palm, start, 500.0, 500.0));
+        route(finger(heel, start, 540.0, 520.0));
+        let gone = TouchPhase::Cancelled;
+        assert_eq!(route(pen_at(pen, start, 300.0, 300.0)), [(palm, gone), (heel, gone), (pen, start)]);
+        assert_eq!(route(finger(palm, moved, 505.0, 500.0)), []);
+        assert_eq!(route(finger(late, start, 520.0, 510.0)), []);
+        assert_eq!(route(pen_at(pen, moved, 310.0, 300.0)), [(pen, moved)]);
+        assert_eq!(route(pen_at(pen, ended, 310.0, 300.0)), [(pen, ended)]);
+        for id in [palm, heel, late] {
+            assert_eq!(route(finger(id, ended, 500.0, 500.0)), []);
+        }
+        assert_eq!(route(finger(palm, start, 500.0, 500.0)), [(palm, start)]);
     }
 
     #[test]

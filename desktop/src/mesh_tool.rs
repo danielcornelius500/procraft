@@ -143,14 +143,14 @@ impl MeshTool {
         }
     }
 
-    fn point_at(&self, at: Pos2, out: &impl Fn(Point) -> Pos2) -> Option<usize> {
+    fn point_at(&self, at: Pos2, reach: f32, out: &impl Fn(Point) -> Pos2) -> Option<usize> {
         let all = self.warp.as_ref()?.points().iter().enumerate();
-        let near = all.map(|(i, p)| (out(*p).distance(at), i)).filter(|(d, _)| *d < NEAR);
+        let near = all.map(|(i, p)| (out(*p).distance(at), i)).filter(|(d, _)| *d < NEAR * reach);
         near.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, i)| i)
     }
 
     pub fn cursor(&self, at: Pos2, p: Point, out: impl Fn(Point) -> Pos2) -> egui::CursorIcon {
-        if self.point_at(at, &out).is_some() {
+        if self.point_at(at, 1.0, &out).is_some() {
             egui::CursorIcon::PointingHand
         } else if self.choosing || self.warp.as_ref().is_none_or(|w| w.locate(p).is_none()) {
             egui::CursorIcon::Crosshair
@@ -160,8 +160,8 @@ impl MeshTool {
     }
 
     /// A press at `at` on the window, `p` on the canvas; with Shift a point is chosen beside the others.
-    pub fn pressed(&mut self, at: Pos2, p: Point, shift: bool, out: impl Fn(Point) -> Pos2) {
-        let taken = self.point_at(at, &out);
+    pub fn pressed(&mut self, at: Pos2, p: Point, shift: bool, reach: f32, out: impl Fn(Point) -> Pos2) {
+        let taken = self.point_at(at, reach, &out);
         let Some(warp) = &self.warp else { return };
         if let Some(i) = taken {
             let had = self.chosen.contains(&i);

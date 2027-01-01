@@ -13,6 +13,7 @@ use procraft_engine::line::Line;
 use crate::colours::Colours;
 use crate::compact_colours::{CompactColours, Picked};
 use crate::draw_tool::{FILL_COLOUR, OPTIONS, REMOVE_POINT, ROOMY, View, header, move_view};
+use crate::fingers::{Fingers, Press};
 use crate::icons::{Icon, Part};
 use crate::look::{Look, Weight, argb, pc, text, text_in};
 use crate::steps;
@@ -133,6 +134,7 @@ pub struct LineTool {
     chosen: Option<(u32, Line)>,
     point: Option<usize>,
     hold: Option<Hold>,
+    fingers: Fingers,
     /// Where the press began (window points, canvas pixels), and whether it has become a drag.
     from: (Pos2, Point),
     dragged: bool,
@@ -168,6 +170,7 @@ impl Default for LineTool {
             chosen: None,
             point: None,
             hold: None,
+            fingers: Fingers::default(),
             from: (Pos2::ZERO, Point::ZERO),
             dragged: false,
             was: None,
@@ -286,6 +289,10 @@ impl LineTool {
             }
         }
         let edits = self.is == Some(LineLayer::Lines) && !self.lines.is_empty();
+        if let Some(undo) = self.fingers.read(ctx) {
+            self.take_back(session);
+            self.step(session, undo);
+        }
         self.canvas(ctx, session, &view, edits);
         if edits {
             self.marks(ctx, &view);
@@ -377,7 +384,7 @@ impl LineTool {
                     }
                     last = Some(p);
                     let far = (to_segment(at, a, p) - half).max(0.0);
-                    if far < NEAR && best.is_none_or(|b| far <= b.0) {
+                    if far < view.near(NEAR) && best.is_none_or(|b| far <= b.0) {
                         best = Some((far, line.id));
                     }
                 }
@@ -392,14 +399,14 @@ impl LineTool {
             for (k, c) in line.controls(i).into_iter().enumerate() {
                 let Some(c) = c.map(|c| view.out(c)) else { continue };
                 // (one lying on its point is taken by the point)
-                if c.distance(at) < NEAR && c.distance(view.out(line.anchor(i))) > NEAR * 0.8 {
+                if c.distance(at) < view.near(NEAR) && c.distance(view.out(line.anchor(i))) > NEAR * 0.8 {
                     return Some(Hold::Control(i, k == 1));
                 }
             }
         }
         (0..line.anchors())
             .map(|i| (view.out(line.anchor(i)).distance(at), i))
-            .filter(|(far, _)| *far < NEAR)
+            .filter(|(far, _)| *far < view.near(NEAR))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, i)| Hold::Anchor(i))
     }
@@ -409,7 +416,7 @@ impl LineTool {
         let (far, k, t) = line.nearest(view.back(at))?;
         let width = self.lines.iter().find(|l| l.id == *id).map_or(0.0, |l| l.width);
         let to_points = view.scale() / view.pixels_per_point();
-        ((far - width / 2.0) * to_points < NEAR).then_some((k, t))
+        ((far - width / 2.0) * to_points < view.near(NEAR)).then_some((k, t))
     }
 
     /// The box round the chosen line, its corners on the window.
@@ -452,10 +459,10 @@ impl LineTool {
             let across = places.get((near.1 + 2) % 4).copied().unwrap_or(Point::ZERO);
             let middle = places.iter().fold(Point::ZERO, |m, p| m + *p * 0.25);
             let inside = Rect::from_points(&corners).contains(at);
-            if near.0 < NEAR {
+            if near.0 < view.near(NEAR) {
                 return Hold::Size(across);
             }
-            if near.0 < TURNS && !inside {
+            if near.0 < view.near(TURNS) && !inside {
                 return Hold::Turn(middle);
             }
             if self.on_chosen(view, at).is_some() {
@@ -588,7 +595,9 @@ impl LineTool {
                 (i.modifiers.shift, i.key_down(Key::Space), p.primary_down(), p.middle_down() || p.secondary_down())
             });
             // (a pen lifted takes its pointer with it, in the same frame)
-            let at = ui.input(|i| i.pointer.latest_pos()).or(self.last.filter(|_| self.hold.is_some()));
+            let at = ui
+                .input(|i| i.pointer.latest_pos())
+                .or(self.last.filter(|_| self.hold.is_some() || self.fingers.waiting()));
             self.last = at;
             let Some(at) = at else { return };
             if self.mode == Mode::Pull && edits && response.contains_pointer() {
@@ -596,12 +605,24 @@ impl LineTool {
                 ring(1.0, Color32::from_black_alpha(120));
                 ring(0.0, Color32::WHITE);
             }
+            let on = response.is_pointer_button_down_on() && (primary || middle);
+            let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
+            let view = &view.reaching(self.fingers.reach());
+            let press = self.fingers.press(ui.ctx(), on.then_some(from), self.hold.is_some());
+            match press {
+                Press::Waits => return,
+                Press::Aside => {
+                    self.take_back(session);
+                    return;
+                }
+                Press::Goes | Press::Tapped(_) => {}
+            }
             if self.hold.is_none() {
                 if response.contains_pointer() && !primary && !middle {
                     ui.ctx().set_cursor_icon(if space { CursorIcon::Grab } else { self.cursor(view, at, edits) });
                 }
-                if response.is_pointer_button_down_on() && (primary || middle) {
-                    let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
+                let from = if let Press::Tapped(from) = press { from } else { from };
+                if on || press != Press::Goes {
                     self.from = (from, view.back(from));
                     self.dragged = false;
                     self.over = None;
@@ -615,6 +636,9 @@ impl LineTool {
                     };
                     self.hold = Some(hold);
                     self.was = self.chosen.as_ref().map(|c| c.1.clone());
+                }
+                if press != Press::Goes {
+                    self.let_go(session, view, from);
                 }
                 return;
             }
@@ -632,6 +656,22 @@ impl LineTool {
                 self.let_go(session, view, at);
             }
         });
+    }
+
+    /// What a finger moved before a second landed beside it is as it was: the step it made is undone.
+    fn take_back(&mut self, session: &CanvasSession) {
+        if self.hold.take().is_none() {
+            return;
+        }
+        if self.over.take().is_some() {
+            session.undo();
+        }
+        (self.dragged, self.waits, self.was) = (false, false, None);
+        let id = self.chosen.as_ref().map(|c| c.0);
+        self.read(session);
+        if let Some(id) = id {
+            self.choose(session, id);
+        }
     }
 
     fn cursor(&self, view: &View, at: Pos2, edits: bool) -> CursorIcon {

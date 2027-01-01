@@ -5432,11 +5432,19 @@ mod tests {
 
         /// [`Window::pen`], pressed as hard as `force` (0..1).
         fn pen_pressed(&mut self, phase: TouchPhase, at: Pos2, force: f64) {
-            const PEN: u64 = 77;
-            crate::pen::pointer_kind(PEN, true);
+            self.touched(77, true, phase, at, force);
+        }
+
+        /// Finger `id` on the touch screen.
+        fn finger(&mut self, id: u64, phase: TouchPhase, at: Pos2) {
+            self.touched(800 + id, false, phase, at, 0.5);
+        }
+
+        fn touched(&mut self, id: u64, pen: bool, phase: TouchPhase, at: Pos2, force: f64) {
+            crate::pen::pointer_kind(id, pen);
             let location = PhysicalPosition::new(f64::from(at.x), f64::from(at.y));
             let touch =
-                Touch { device_id: DeviceId::dummy(), phase, location, force: Some(Force::Normalized(force)), id: PEN };
+                Touch { device_id: DeviceId::dummy(), phase, location, force: Some(Force::Normalized(force)), id };
             let canvas = self.ui.canvas_rect;
             let ctx = &self.ctx;
             for heard in self.touches.route(WindowEvent::Touch(touch), |p| crate::screen::on_interface(ctx, p, canvas))
@@ -6586,10 +6594,115 @@ mod tests {
         let title = w.text_at("Layers").expect("its title");
         w.pen_tap(title);
         settle(&mut w);
-        let join = w.text_at("Join Shapes").expect("what shapes chosen can be made");
+        // (once the menu has come to rest)
+        let mut join = w.text_at("Join Shapes").expect("what shapes chosen can be made");
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            settle(&mut w);
+            let now = w.text_at("Join Shapes").expect("the menu stays");
+            if std::mem::replace(&mut join, now) == now {
+                break;
+            }
+        }
         w.pen_tap(join);
         settle(&mut w);
         assert_eq!((layers(&w), w.session.shape_on(first).unwrap().parts.len()), (start + 1, 3));
+    }
+
+    /// On a touch screen a finger works a tool as a pen does, two move the canvas with what is set out as it
+    /// was, two and three tapped undo and redo in it, and a hand resting there keeps no pen off it.
+    #[test]
+    fn fingers_work_a_tool_and_two_move_the_canvas_under_it() {
+        use crate::draw_tool::{Tool, View};
+        let Some(mut w) = Window::open_canvas(vec2(1000.0, 750.0), (1000, 750), Default::default()) else { return };
+        let (ctx, session) = (w.ctx.clone(), Arc::clone(&w.session));
+        w.ui.begin_drawing(&ctx, &session, Tool::Shapes);
+        w.frame();
+        w.frame();
+        w.frame();
+        let (start, moved, ended) = (TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended);
+        let settle = |w: &mut Window| (0..8).for_each(|_| w.frame());
+        let drag = |w: &mut Window, from: Pos2, to: Pos2| {
+            w.finger(1, start, from);
+            w.frame();
+            for k in 1..=12 {
+                w.finger(1, moved, from + (to - from) * (k as f32 / 12.0));
+                w.frame();
+            }
+            w.finger(1, ended, to);
+            settle(w);
+        };
+        let tap = |w: &mut Window, fingers: u64| {
+            for id in 1..=fingers {
+                w.finger(id, start, pos2(300.0 + 60.0 * id as f32, 300.0));
+            }
+            (0..3).for_each(|_| w.frame());
+            for id in 1..=fingers {
+                w.finger(id, ended, pos2(300.0 + 60.0 * id as f32, 300.0));
+            }
+            settle(w);
+        };
+        let layers = w.session.layers().len();
+        drag(&mut w, pos2(300.0, 200.0), pos2(460.0, 360.0));
+        assert!(w.ui.draw_tool.pending());
+        drag(&mut w, pos2(380.0, 280.0), pos2(420.0, 300.0));
+        assert_eq!(w.ui.draw_tool.steps_left(), (true, false));
+        // pinched on it and off it: the canvas alone
+        let set = w.ui.draw_tool.whole().unwrap();
+        for at in [pos2(420.0, 300.0), pos2(700.0, 500.0)] {
+            let was = View::of(&w.ctx, &w.session).unwrap().scale();
+            w.finger(1, start, at);
+            w.frame();
+            w.finger(2, start, at + vec2(60.0, 0.0));
+            w.frame();
+            for k in 1..=10 {
+                w.finger(1, moved, at - vec2(4.0 * k as f32, 0.0));
+                w.finger(2, moved, at + vec2(60.0 + 4.0 * k as f32, 0.0));
+                w.frame();
+            }
+            w.finger(2, ended, at + vec2(100.0, 0.0));
+            w.frame();
+            w.finger(1, moved, at + vec2(0.0, 50.0));
+            w.frame();
+            w.finger(1, ended, at + vec2(0.0, 50.0));
+            settle(&mut w);
+            assert!(View::of(&w.ctx, &w.session).unwrap().scale() > was * 1.3, "zoomed");
+            assert_eq!(w.ui.draw_tool.whole().as_ref(), Some(&set), "at {at:?}");
+        }
+        assert_eq!(w.session.layers().len(), layers, "and it is still in hand");
+        tap(&mut w, 2);
+        assert_ne!(w.ui.draw_tool.whole().as_ref(), Some(&set));
+        tap(&mut w, 3);
+        assert_eq!(w.ui.draw_tool.whole().as_ref(), Some(&set));
+        // a hand rests on the screen as the pen moves it
+        // (brought back to the middle of the window)
+        let seen = |w: &Window, s: &procraft_engine::shape::LayerShape| {
+            View::of(&w.ctx, &w.session).unwrap().out(s.parts[0].figure().centre)
+        };
+        let by = pos2(500.0, 320.0) - seen(&w, &set);
+        session.view_gesture(0.0, 0.0, by.x, by.y, 0.3, 0.0);
+        settle(&mut w);
+        let by = pos2(500.0, 320.0) - seen(&w, &set);
+        session.view_gesture(0.0, 0.0, by.x, by.y, 1.0, 0.0);
+        settle(&mut w);
+        let middle = seen(&w, &set);
+        assert!(middle.distance(pos2(500.0, 320.0)) < 5.0, "{middle:?}");
+        w.finger(5, start, pos2(900.0, 650.0));
+        w.frame();
+        w.pen_stroke(middle, middle + vec2(-50.0, 0.0), 6);
+        w.finger(5, ended, pos2(900.0, 650.0));
+        settle(&mut w);
+        let now = w.ui.draw_tool.whole().unwrap();
+        assert!(now.parts[0].centre[0] < set.parts[0].centre[0] - 5.0, "{:?} {:?}", now.parts, set.parts);
+        // a finger's tap beside it is done with it, and one on it takes it up
+        let at = seen(&w, &now);
+        for (at, pending) in [(pos2(800.0, 200.0), false), (at, true)] {
+            w.finger(1, start, at);
+            w.frame();
+            w.finger(1, ended, at);
+            settle(&mut w);
+            assert_eq!((w.ui.draw_tool.pending(), w.session.layers().len()), (pending, layers + 1));
+        }
     }
 
     /// A grid laid over a layer from the Adjustments menu is bent by its points, more of them, and what is
